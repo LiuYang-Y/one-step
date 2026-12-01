@@ -1,0 +1,1275 @@
+package com.qingke.desk.hosting
+
+import android.app.ActivityManager
+import android.content.AttributionSource
+import android.content.Context
+import android.content.ContextWrapper
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.hardware.display.VirtualDisplayConfig
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import android.os.Looper
+import android.os.Parcel
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import android.view.Display
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Shizuku 用户服务：**它跑在 uid 2000（shell）下，不在本应用进程里**。
+ *
+ * 承担三项普通应用进程无权完成的底层能力：
+ * 1. **受信任独立焦点虚拟屏创建**：以 `com.android.shell`（UID 2000）身份通过 `DisplayManager`
+ *    创建带 `FLAG_TRUSTED | FLAG_OWN_FOCUS | FLAG_OWN_CONTENT_ONLY` 的虚拟屏，让微信/B站/抖音等
+ *    第三方应用在小窗内点击朋友圈、视频详情、设置页等二级 Activity 时天然通过系统权限与焦点校验，
+ *    直接留在虚拟屏内打开而不再被系统回退到主屏（display 0）。
+ * 2. **实时任务栈防逃逸兜底**：通过 `IActivityTaskManager.registerTaskStackListener` 监听任务变化，
+ *    若某些 ROM 路由策略或 `singleTask` 子页面仍短暂落到 display 0（且紧压在本宿主桌面之上），
+ *    在毫秒级内调用 `moveRootTaskToDisplay` 将其强制拉回对应虚拟屏小窗。
+ * 3. **Shell 命令执行**：供 `am start --display`、`input -d`、`wm` 等命令复用。
+ */
+class HostShellService : IHostShell.Stub {
+
+    private val injectedContext: Context?
+
+    constructor(context: Context) : super() {
+        this.injectedContext = context
+        unlockHiddenApis()
+    }
+
+    constructor() : super() {
+        this.injectedContext = null
+        unlockHiddenApis()
+    }
+
+    private fun unlockHiddenApis() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                HiddenApiBypass.addHiddenApiExemptions("")
+                Log.i(TAG, "HiddenApiBypass enabled for UID ${Process.myUid()}")
+            }.onFailure { t ->
+                Log.w(TAG, "HiddenApiBypass failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+    }
+
+    private class HeldDisplay(
+        val virtualDisplay: VirtualDisplay,
+        var surface: Surface?,
+    )
+
+    private data class SimpleTaskInfo(
+        val taskId: Int,
+        val displayId: Int,
+        val packageName: String,
+    )
+
+    private val virtualDisplays = ConcurrentHashMap<Int, HeldDisplay>()
+    private val hostedPackages = ConcurrentHashMap<String, Int>()
+    private val recentPullBackMs = ConcurrentHashMap<Int, Long>()
+
+    @Volatile
+    private var hostAppPackage: String = "com.qingke.desk"
+
+    @Volatile
+    private var boundClientToken: IBinder? = null
+
+    private val clientDeathRecipient = IBinder.DeathRecipient {
+        Log.i(TAG, "host client process died -> releasing all virtual displays and exiting")
+        releaseAllResources()
+        System.exit(0)
+    }
+
+    @Volatile
+    private var cachedShellContext: Context? = null
+
+    @Volatile
+    private var atmService: Any? = null
+
+    @Volatile
+    private var atmMoveTaskMethod: Method? = null
+
+    @Volatile
+    private var atmGetTasksMethod: Method? = null
+
+    @Volatile
+    private var taskListenerRegistered: Boolean = false
+
+    @Volatile
+    private var inputManagerObj: Any? = null
+
+    @Volatile
+    private var injectInputEventMethod: Method? = null
+
+    @Volatile
+    private var motionSetDisplayIdMethod: Method? = null
+
+    @Volatile
+    private var keySetDisplayIdMethod: Method? = null
+
+    private val inputInitAttempted = AtomicBoolean(false)
+
+    private val containmentInitialized = AtomicBoolean(false)
+    private val containmentExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "host-shell-containment").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var pendingCheck: ScheduledFuture<*>? = null
+
+    @Volatile
+    private var fallbackPoller: ScheduledFuture<*>? = null
+
+    private val checkLock = Any()
+
+    private val audioLock = Any()
+    @Volatile
+    private var audioRecord: AudioRecord? = null
+    @Volatile
+    private var audioPolicyObj: Any? = null
+    @Volatile
+    private var audioManagerObj: AudioManager? = null
+    @Volatile
+    private var audioCaptureRunning: Boolean = false
+    @Volatile
+    private var audioCaptureThread: Thread? = null
+    @Volatile
+    private var audioPipe: ParcelFileDescriptor? = null
+    @Volatile
+    private var audioFocusIgnoredPackage: String? = null
+
+    // ================================================================ 1. Shell 命令通道
+
+    override fun exec(command: String): Array<String> {
+        return try {
+            val process = Runtime.getRuntime().exec(
+                arrayOf(SH, "-c", command),
+                arrayOf(
+                    "PATH=$PATH_VALUE",
+                    "ANDROID_DATA=/data",
+                    "ANDROID_ROOT=/system",
+                    "HOME=/data/local/tmp",
+                ),
+            )
+            val stdout = StringBuilder()
+            val stderr = StringBuilder()
+            val outThread = Thread(
+                Runnable {
+                    runCatching { process.inputStream.bufferedReader().use { stdout.append(it.readText()) } }
+                },
+                "host-shell-stdout",
+            )
+            val errThread = Thread(
+                Runnable {
+                    runCatching { process.errorStream.bufferedReader().use { stderr.append(it.readText()) } }
+                },
+                "host-shell-stderr",
+            )
+            outThread.start()
+            errThread.start()
+
+            val exited = process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            if (!exited) {
+                process.destroyForcibly()
+                stderr.append("\n[hosting] command timed out after ${TIMEOUT_SECONDS}s")
+            }
+            outThread.join(1000L)
+            errThread.join(1000L)
+
+            val exitCode = runCatching { process.exitValue() }.getOrDefault(-1)
+            arrayOf(exitCode.toString(), stdout.toString(), stderr.toString())
+        } catch (t: Throwable) {
+            arrayOf("-1", "", "${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    // ================================================================ 2. 受信任虚拟屏管理
+
+    override fun createVirtualDisplay(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        surface: Surface?,
+    ): Int {
+        if (width <= 0 || height <= 0 || densityDpi <= 0) {
+            runCatching { surface?.release() }
+            return Display.INVALID_DISPLAY
+        }
+        val ctx = resolveShellContext()
+        val dm = ctx?.getSystemService(DisplayManager::class.java)
+        if (dm == null) {
+            Log.w(TAG, "createVirtualDisplay: DisplayManager unavailable (ctx=$ctx)")
+            runCatching { surface?.release() }
+            return Display.INVALID_DISPLAY
+        }
+
+        // 严格禁止添加 VIRTUAL_DISPLAY_FLAG_PRESENTATION 与 VIRTUAL_DISPLAY_FLAG_PUBLIC：
+        // 1. 携带 PRESENTATION 会让系统 MediaRouter 把虚拟屏广播成“无线投屏/电视演示屏”，
+        //    导致抖音直播/视频类 App 自动把新开的虚拟屏劫持为投屏画面；
+        // 2. 去掉 PUBLIC 后各虚拟屏对其它未托管应用不可见，杜绝跨槽位相互探测；
+        // 3. 保留 TRUSTED + OWN_FOCUS + OWN_CONTENT_ONLY + SUPPORTS_TOUCH，确保小窗内二级页面
+        //    （朋友圈/B站视频/抖音设置）仍具备完整受信任权限与独立焦点，不跳回主屏。
+        val flagTiers = intArrayOf(
+            // Tier 1: 隐私隔离 + 受信任 + 独立焦点（杜绝抖音直播自动投屏，同时允许小窗内二级页正常打开）
+            VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
+                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                VIRTUAL_DISPLAY_FLAG_TRUSTED or
+                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED or
+                VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED or
+                VIRTUAL_DISPLAY_FLAG_OWN_FOCUS,
+            // Tier 2: Android 13/14 兼容集（不含 OWN_FOCUS / TOUCH_FEEDBACK_DISABLED）
+            VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
+                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                VIRTUAL_DISPLAY_FLAG_TRUSTED or
+                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED,
+            // Tier 3: 精简 Trusted 集
+            VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
+                VIRTUAL_DISPLAY_FLAG_TRUSTED,
+        )
+
+        val targetRefreshRate = runCatching {
+            dm.getDisplay(Display.DEFAULT_DISPLAY)?.refreshRate?.coerceIn(60f, 144f) ?: 120f
+        }.getOrDefault(120f)
+
+        var created: VirtualDisplay? = null
+        for ((idx, flags) in flagTiers.withIndex()) {
+            created = tryCreateVd(dm, name, width, height, densityDpi, surface, flags, targetRefreshRate)
+            if (created != null) {
+                val id = created.display?.displayId ?: Display.INVALID_DISPLAY
+                Log.i(
+                    TAG,
+                    "createVirtualDisplay($name) succeeded on tier=${idx + 1} flags=0x${flags.toString(16)} displayId=$id ${width}x${height}@${densityDpi} ${targetRefreshRate}Hz",
+                )
+                break
+            }
+        }
+
+        if (created == null) {
+            runCatching { surface?.release() }
+            return Display.INVALID_DISPLAY
+        }
+
+        val displayId = created.display?.displayId ?: Display.INVALID_DISPLAY
+        if (displayId == Display.INVALID_DISPLAY) {
+            runCatching { created.release() }
+            runCatching { surface?.release() }
+            return Display.INVALID_DISPLAY
+        }
+
+        virtualDisplays[displayId] = HeldDisplay(created, surface)
+        // 默认将虚拟屏软键盘策略设为 FALLBACK_DISPLAY (1)：打字时键盘在主屏全宽弹出并回输到虚拟屏，
+        // 避免在窄竖屏小窗里弹出键盘挤爆或遮挡聊天/搜索内容（参考 Mi-Freeform）。
+        runCatching { setDisplayImePolicy(displayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY) }
+        return displayId
+    }
+
+    private fun tryCreateVd(
+        dm: DisplayManager,
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        surface: Surface?,
+        flags: Int,
+        requestedRefreshRate: Float,
+    ): VirtualDisplay? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val builder = VirtualDisplayConfig.Builder(name, width, height, densityDpi)
+                    .setSurface(surface)
+                    .setFlags(flags)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    runCatching { builder.setRequestedRefreshRate(requestedRefreshRate) }
+                }
+                dm.createVirtualDisplay(builder.build())
+            } else {
+                dm.createVirtualDisplay(name, width, height, densityDpi, surface, flags)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "tryCreateVd(flags=0x${flags.toString(16)}) failed: ${t.javaClass.simpleName}: ${t.message}")
+            null
+        }
+    }
+
+    override fun resizeVirtualDisplay(displayId: Int, width: Int, height: Int, densityDpi: Int): Boolean {
+        val held = virtualDisplays[displayId] ?: return false
+        if (width <= 0 || height <= 0 || densityDpi <= 0) return false
+        return runCatching {
+            held.virtualDisplay.resize(width, height, densityDpi)
+            true
+        }.getOrElse { t ->
+            Log.w(TAG, "resizeVirtualDisplay($displayId) failed: ${t.javaClass.simpleName}: ${t.message}")
+            false
+        }
+    }
+
+    override fun setVirtualDisplaySurface(displayId: Int, surface: Surface?): Boolean {
+        val held = virtualDisplays[displayId] ?: run {
+            runCatching { surface?.release() }
+            return false
+        }
+        return runCatching {
+            held.virtualDisplay.surface = surface
+            val prev = held.surface
+            held.surface = surface
+            if (prev != null && prev !== surface) {
+                runCatching { prev.release() }
+            }
+            true
+        }.getOrElse { t ->
+            Log.w(TAG, "setVirtualDisplaySurface($displayId) failed: ${t.javaClass.simpleName}: ${t.message}")
+            runCatching { surface?.release() }
+            false
+        }
+    }
+
+    override fun releaseVirtualDisplay(displayId: Int) {
+        val held = virtualDisplays.remove(displayId) ?: return
+        hostedPackages.entries.removeIf { it.value == displayId }
+        runCatching { held.virtualDisplay.release() }
+        runCatching { held.surface?.release() }
+        if (hostedPackages.isEmpty()) {
+            stopFallbackPoller()
+        }
+    }
+
+    // ================================================================ 3. 防子页面逃逸任务栈守卫
+
+    override fun setHostAppPackage(packageName: String) {
+        if (packageName.isNotBlank()) {
+            hostAppPackage = packageName
+        }
+    }
+
+    override fun bindClientToken(clientToken: IBinder?) {
+        if (clientToken == null) return
+        val prev = boundClientToken
+        if (prev != null && prev !== clientToken) {
+            runCatching { prev.unlinkToDeath(clientDeathRecipient, 0) }
+        }
+        boundClientToken = clientToken
+        runCatching {
+            clientToken.linkToDeath(clientDeathRecipient, 0)
+            Log.i(TAG, "bindClientToken linked to host death")
+        }.onFailure { t ->
+            Log.w(TAG, "bindClientToken linkToDeath failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    override fun setHostedPackageDisplay(packageName: String, displayId: Int) {
+        if (packageName.isBlank()) return
+        if (displayId <= Display.DEFAULT_DISPLAY) {
+            hostedPackages.remove(packageName)
+            if (hostedPackages.isEmpty()) {
+                stopFallbackPoller()
+            }
+            return
+        }
+        hostedPackages[packageName] = displayId
+        ensureContainmentActive()
+        scheduleContainmentCheck(delayMs = 30L)
+    }
+
+    private fun ensureContainmentActive() {
+        if (containmentInitialized.compareAndSet(false, true)) {
+            containmentExecutor.execute {
+                initActivityTaskManagerAndListener()
+                if (!taskListenerRegistered && hostedPackages.isNotEmpty()) {
+                    startFallbackPoller()
+                }
+            }
+        } else if (!taskListenerRegistered && hostedPackages.isNotEmpty()) {
+            startFallbackPoller()
+        }
+    }
+
+    private fun initActivityTaskManagerAndListener() {
+        try {
+            val atmClass = Class.forName("android.app.ActivityTaskManager")
+            val service = atmClass.getMethod("getService").invoke(null) ?: return
+            atmService = service
+
+            // 查找 moveRootTaskToDisplay(int, int) 或旧版 moveStackToDisplay(int, int)
+            atmMoveTaskMethod = service.javaClass.methods.firstOrNull { m ->
+                (m.name == "moveRootTaskToDisplay" || m.name == "moveStackToDisplay") &&
+                    m.parameterTypes.size == 2 &&
+                    m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                    m.parameterTypes[1] == Int::class.javaPrimitiveType
+            }
+
+            // 查找 getTasks 重载（兼容 Android 10~17 的 1/3/4 参版本）
+            atmGetTasksMethod = service.javaClass.methods
+                .filter { it.name == "getTasks" && it.parameterTypes.firstOrNull() == Int::class.javaPrimitiveType }
+                .sortedBy { it.parameterTypes.size }
+                .firstOrNull()
+
+            if (atmMoveTaskMethod == null || atmGetTasksMethod == null) {
+                Log.w(TAG, "ATM methods incomplete: move=$atmMoveTaskMethod getTasks=$atmGetTasksMethod")
+                return
+            }
+
+            // 通过 Proxy + 真实 Binder 注册 ITaskStackListener，零轮询实时感知子页面跳转事件
+            val listenerIface = Class.forName("android.app.ITaskStackListener")
+            val stubClass = Class.forName("android.app.ITaskStackListener\$Stub")
+            val txChanged = resolveTransactionCode(stubClass, "TRANSACTION_onTaskStackChanged")
+            val txCreated = resolveTransactionCode(stubClass, "TRANSACTION_onTaskCreated")
+            val txMovedToFront = resolveTransactionCode(stubClass, "TRANSACTION_onTaskMovedToFront")
+
+            val callbackBinder = object : Binder() {
+                override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                    if (code == IBinder.INTERFACE_TRANSACTION) {
+                        reply?.writeString("android.app.ITaskStackListener")
+                        return true
+                    }
+                    if (code == txChanged || code == txCreated || code == txMovedToFront) {
+                        if (hostedPackages.isNotEmpty()) {
+                            scheduleContainmentCheck(delayMs = 20L)
+                        }
+                    }
+                    // ITaskStackListener 全部回调均为 oneway，统一返回 true 防止系统端报异常
+                    return true
+                }
+            }
+
+            val proxy = Proxy.newProxyInstance(
+                listenerIface.classLoader,
+                arrayOf(listenerIface),
+            ) { _, method, _ ->
+                when (method.name) {
+                    "asBinder" -> callbackBinder
+                    "equals" -> false
+                    "hashCode" -> System.identityHashCode(callbackBinder)
+                    "toString" -> "DeskHostTaskStackListener"
+                    else -> null
+                }
+            }
+
+            val registerMethod = service.javaClass.methods.firstOrNull {
+                it.name == "registerTaskStackListener" && it.parameterTypes.size == 1
+            }
+            if (registerMethod != null) {
+                registerMethod.invoke(service, proxy)
+                taskListenerRegistered = true
+                Log.i(TAG, "registerTaskStackListener succeeded (txChanged=$txChanged txCreated=$txCreated txFront=$txMovedToFront)")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "initActivityTaskManagerAndListener failed: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun resolveTransactionCode(stubClass: Class<*>, fieldName: String): Int {
+        return runCatching {
+            val f = stubClass.getDeclaredField(fieldName)
+            f.isAccessible = true
+            f.getInt(null)
+        }.getOrDefault(-1)
+    }
+
+    private fun scheduleContainmentCheck(delayMs: Long) {
+        synchronized(checkLock) {
+            pendingCheck?.cancel(false)
+            pendingCheck = containmentExecutor.schedule(
+                { runCatching { enforceTaskContainment() } },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    private fun startFallbackPoller() {
+        synchronized(checkLock) {
+            if (fallbackPoller != null && fallbackPoller?.isCancelled == false) return
+            fallbackPoller = containmentExecutor.scheduleWithFixedDelay(
+                {
+                    if (hostedPackages.isNotEmpty()) {
+                        runCatching { enforceTaskContainment() }
+                    }
+                },
+                200L,
+                250L,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    private fun stopFallbackPoller() {
+        synchronized(checkLock) {
+            fallbackPoller?.cancel(false)
+            fallbackPoller = null
+        }
+    }
+
+    private fun enforceTaskContainment() {
+        if (hostedPackages.isEmpty()) return
+        val service = atmService ?: return
+        val getTasks = atmGetTasksMethod ?: return
+        val moveTask = atmMoveTaskMethod ?: return
+
+        val allTasks = queryRunningTasks(service, getTasks, 16)
+        if (allTasks.isEmpty()) return
+
+        // 按 Z 序自顶向下筛出位于主物理屏（display 0）的任务
+        val display0Tasks = allTasks.filter { it.displayId == Display.DEFAULT_DISPLAY }
+        if (display0Tasks.size < 2) return
+
+        // 找到宿主桌面（com.qingke.desk）在 display 0 上的位置
+        val deskIdx = display0Tasks.indexOfFirst { it.packageName == hostAppPackage }
+        // 若宿主桌面不在前 4 个任务里，说明用户已切回系统桌面或其它普通应用，绝不误拦
+        if (deskIdx <= 0 || deskIdx > 3) return
+
+        // 只有压在宿主桌面之上的**所有**任务都属于当前正在小窗托管的包名时，才确认为“小窗子页面逃逸”
+        val escapedTasks = display0Tasks.subList(0, deskIdx)
+        val allBelongToHosted = escapedTasks.all { task ->
+            val targetDisplay = hostedPackages[task.packageName]
+            targetDisplay != null && targetDisplay > Display.DEFAULT_DISPLAY
+        }
+        if (!allBelongToHosted) return
+
+        val now = System.currentTimeMillis()
+        // 自底向上依次拉回，确保最新打开的子页面（如朋友圈/视频详情/设置页）依然位于虚拟屏最顶层
+        for (task in escapedTasks.asReversed()) {
+            val targetDisplayId = hostedPackages[task.packageName] ?: continue
+            val lastPulled = recentPullBackMs[task.taskId] ?: 0L
+            if (now - lastPulled < PULL_BACK_COOLDOWN_MS) continue
+            recentPullBackMs[task.taskId] = now
+            runCatching {
+                moveTask.invoke(service, task.taskId, targetDisplayId)
+                Log.i(TAG, "containment pulled escaped task=${task.taskId} (${task.packageName}) from display 0 -> display $targetDisplayId")
+            }.onFailure { t ->
+                Log.w(TAG, "moveRootTaskToDisplay(${task.taskId} -> $targetDisplayId) failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+    }
+
+    private fun queryRunningTasks(service: Any, method: Method, maxNum: Int): List<SimpleTaskInfo> {
+        val raw = runCatching {
+            when (method.parameterTypes.size) {
+                1 -> method.invoke(service, maxNum)
+                2 -> method.invoke(service, maxNum, false)
+                3 -> method.invoke(service, maxNum, false, false)
+                4 -> method.invoke(service, maxNum, false, false, Display.INVALID_DISPLAY)
+                else -> null
+            }
+        }.getOrNull() as? List<*> ?: return emptyList()
+
+        val result = ArrayList<SimpleTaskInfo>(raw.size)
+        for (item in raw) {
+            val info = item as? ActivityManager.RunningTaskInfo ?: continue
+            val pkg = info.topActivity?.packageName ?: info.baseActivity?.packageName ?: continue
+            val taskId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.taskId else @Suppress("DEPRECATION") info.id
+            val displayId = extractTaskDisplayId(info)
+            result.add(SimpleTaskInfo(taskId = taskId, displayId = displayId, packageName = pkg))
+        }
+        return result
+    }
+
+    private fun extractTaskDisplayId(info: ActivityManager.RunningTaskInfo): Int {
+        return runCatching {
+            val field = info.javaClass.getField("displayId")
+            field.getInt(info)
+        }.getOrElse {
+            runCatching {
+                var cls: Class<*>? = info.javaClass
+                while (cls != null) {
+                    val f = runCatching { cls.getDeclaredField("displayId") }.getOrNull()
+                    if (f != null) {
+                        f.isAccessible = true
+                        return@getOrElse f.getInt(info)
+                    }
+                    cls = cls.superclass
+                }
+                Display.DEFAULT_DISPLAY
+            }.getOrDefault(Display.DEFAULT_DISPLAY)
+        }
+    }
+
+    // ================================================================ 4. 实时触摸与按键注入（Binder InputManager）
+
+    override fun injectTouchEvent(
+        displayId: Int,
+        action: Int,
+        x: Float,
+        y: Float,
+        downTimeMs: Long,
+        eventTimeMs: Long,
+    ) {
+        if (displayId <= Display.DEFAULT_DISPLAY) return
+        ensureInputInjectorReady()
+        val im = inputManagerObj ?: return
+        val inject = injectInputEventMethod ?: return
+        val safeDown = if (downTimeMs > 0L) downTimeMs else SystemClock.uptimeMillis()
+        val safeEvent = eventTimeMs.coerceAtLeast(safeDown)
+        val event = MotionEvent.obtain(safeDown, safeEvent, action, x, y, 0)
+        try {
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            motionSetDisplayIdMethod?.invoke(event, displayId)
+            inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC)
+        } catch (t: Throwable) {
+            Log.w(TAG, "injectTouchEvent(d=$displayId, action=$action) failed: ${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            event.recycle()
+        }
+    }
+
+    override fun injectMultiTouchEvent(
+        displayId: Int,
+        action: Int,
+        pointerCount: Int,
+        pointerIds: IntArray?,
+        xs: FloatArray?,
+        ys: FloatArray?,
+        downTimeMs: Long,
+        eventTimeMs: Long,
+    ) {
+        if (displayId <= Display.DEFAULT_DISPLAY || pointerCount <= 0) return
+        if (pointerIds == null || xs == null || ys == null) return
+        val count = minOf(pointerCount, pointerIds.size, xs.size, ys.size, MAX_POINTERS)
+        if (count <= 0) return
+
+        ensureInputInjectorReady()
+        val im = inputManagerObj ?: return
+        val inject = injectInputEventMethod ?: return
+
+        val safeDown = if (downTimeMs > 0L) downTimeMs else SystemClock.uptimeMillis()
+        val safeEvent = eventTimeMs.coerceAtLeast(safeDown)
+        val props = Array(count) { i ->
+            MotionEvent.PointerProperties().apply {
+                id = pointerIds[i]
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        }
+        val coords = Array(count) { i ->
+            MotionEvent.PointerCoords().apply {
+                x = xs[i]
+                y = ys[i]
+                pressure = 1.0f
+                size = 1.0f
+            }
+        }
+        val event = MotionEvent.obtain(
+            safeDown,
+            safeEvent,
+            action,
+            count,
+            props,
+            coords,
+            0,
+            0,
+            1.0f,
+            1.0f,
+            0,
+            0,
+            InputDevice.SOURCE_TOUCHSCREEN,
+            0,
+        )
+        try {
+            motionSetDisplayIdMethod?.invoke(event, displayId)
+            inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC)
+        } catch (t: Throwable) {
+            Log.w(TAG, "injectMultiTouchEvent(d=$displayId, action=$action, n=$count) failed: ${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            event.recycle()
+        }
+    }
+
+    override fun setDisplayImePolicy(displayId: Int, imePolicy: Int): Boolean {
+        if (displayId <= Display.DEFAULT_DISPLAY) return false
+        return try {
+            val wmgClass = Class.forName("android.view.WindowManagerGlobal")
+            val wmService = wmgClass.getMethod("getWindowManagerService").invoke(null) ?: return false
+            val setPolicy = wmService.javaClass.methods.firstOrNull { m ->
+                m.name == "setDisplayImePolicy" &&
+                    m.parameterTypes.size == 2 &&
+                    m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                    m.parameterTypes[1] == Int::class.javaPrimitiveType
+            } ?: return false
+            setPolicy.invoke(wmService, displayId, imePolicy)
+            Log.i(TAG, "setDisplayImePolicy(d=$displayId, policy=$imePolicy) succeeded")
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "setDisplayImePolicy(d=$displayId, policy=$imePolicy) failed: ${t.javaClass.simpleName}: ${t.message}")
+            false
+        }
+    }
+
+    override fun injectKeyEvent(displayId: Int, keyCode: Int) {
+        if (displayId <= Display.DEFAULT_DISPLAY) return
+        ensureInputInjectorReady()
+        val im = inputManagerObj ?: return
+        val inject = injectInputEventMethod ?: return
+        val now = SystemClock.uptimeMillis()
+        for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            val event = KeyEvent(now, now, action, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
+            runCatching {
+                keySetDisplayIdMethod?.invoke(event, displayId)
+                inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC)
+            }.onFailure { t ->
+                Log.w(TAG, "injectKeyEvent(d=$displayId, key=$keyCode) failed: ${t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun ensureInputInjectorReady() {
+        if (!inputInitAttempted.compareAndSet(false, true)) return
+        try {
+            // Android 14+ 使用 InputManagerGlobal.getInstance()，旧版回退 InputManager.getInstance()
+            val imInstance = runCatching {
+                val imgClass = Class.forName("android.hardware.input.InputManagerGlobal")
+                imgClass.getMethod("getInstance").invoke(null)
+            }.getOrNull() ?: runCatching {
+                val imClass = Class.forName("android.hardware.input.InputManager")
+                imClass.getMethod("getInstance").invoke(null)
+            }.getOrNull()
+
+            if (imInstance != null) {
+                val injectMethod = imInstance.javaClass.methods.firstOrNull { m ->
+                    m.name == "injectInputEvent" &&
+                        m.parameterTypes.size == 2 &&
+                        InputEvent::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                        m.parameterTypes[1] == Int::class.javaPrimitiveType
+                }
+                if (injectMethod != null) {
+                    inputManagerObj = imInstance
+                    injectInputEventMethod = injectMethod
+                }
+            }
+
+            motionSetDisplayIdMethod = runCatching {
+                MotionEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+            }.getOrNull()
+            keySetDisplayIdMethod = runCatching {
+                KeyEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+            }.getOrNull()
+
+            Log.i(
+                TAG,
+                "InputInjector ready: im=${inputManagerObj?.javaClass?.simpleName} inject=${injectInputEventMethod != null} setDisplayId=${motionSetDisplayIdMethod != null}",
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "ensureInputInjectorReady failed: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    // ================================================================ 4B. 系统内录音频采集（AudioPolicy Loopback / REMOTE_SUBMIX -> Pipe）
+
+    private data class CapturedAudioHandle(
+        val record: AudioRecord,
+        val policy: Any? = null,
+        val audioManager: AudioManager? = null,
+    )
+
+    override fun startAudioCapture(
+        writePipe: ParcelFileDescriptor?,
+        sampleRate: Int,
+        channelCount: Int,
+        targetUid: Int,
+        targetPackage: String?,
+    ): String {
+        if (writePipe == null) return "ERR:writePipe null"
+        unlockHiddenApis()
+        stopAudioCapture()
+        val rate = sampleRate.coerceIn(16_000, 48_000)
+        val chCount = if (channelCount == 1) 1 else 2
+
+        val errors = StringBuilder()
+        val handle = buildAudioPolicyLoopbackRecord(rate, chCount, targetUid, errors)
+            ?: if (targetUid <= 0) buildRemoteSubmixRecord(rate, chCount, errors) else null
+
+        if (handle == null || handle.record.state != AudioRecord.STATE_INITIALIZED) {
+            releaseCapturedAudioHandle(handle)
+            runCatching { writePipe.close() }
+            val msg = "ERR:${errors.toString().ifBlank { "init failed" }}"
+            Log.w(TAG, "startAudioCapture(uid=$targetUid) failed: $msg")
+            return msg
+        }
+
+        try {
+            handle.record.startRecording()
+        } catch (t: Throwable) {
+            val msg = "ERR:startRecording:${t.javaClass.simpleName}:${t.message}"
+            Log.w(TAG, "startAudioCapture $msg")
+            releaseCapturedAudioHandle(handle)
+            runCatching { writePipe.close() }
+            return msg
+        }
+
+        // 双音区并发防互停：仅针对当前副屏应用临时忽略音频焦点抢占，使主屏 QQ 音乐不被抖音打断；停止/切应用/进程退出时立刻还原
+        val cleanPkg = targetPackage?.trim()?.takeIf { it.matches(SAFE_PKG_REGEX) }
+        if (targetUid > 0 && cleanPkg != null) {
+            runCatching {
+                exec("/system/bin/cmd appops set $cleanPkg TAKE_AUDIO_FOCUS ignore >/dev/null 2>&1")
+                audioFocusIgnoredPackage = cleanPkg
+            }
+        }
+
+        synchronized(audioLock) {
+            audioRecord = handle.record
+            audioPolicyObj = handle.policy
+            audioManagerObj = handle.audioManager
+            audioPipe = writePipe
+            audioCaptureRunning = true
+        }
+
+        val chunkBytes = (rate / 50) * chCount * 2 // 20ms PCM 块（48kHz立体声 = 3840 bytes）
+        val worker = Thread(
+            {
+                val buf = ByteArray(chunkBytes)
+                val out = ParcelFileDescriptor.AutoCloseOutputStream(writePipe)
+                try {
+                    while (audioCaptureRunning) {
+                        val read = handle.record.read(buf, 0, buf.size)
+                        if (read > 0) {
+                            out.write(buf, 0, read)
+                        } else if (read < 0) {
+                            Log.w(TAG, "AudioRecord.read returned $read -> stopping capture")
+                            break
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (audioCaptureRunning) {
+                        Log.i(TAG, "audio capture pipe closed: ${t.javaClass.simpleName}")
+                    }
+                } finally {
+                    runCatching { out.close() }
+                    stopAudioCapture()
+                }
+            },
+            "host-shell-audio-capture",
+        ).apply {
+            priority = Thread.MAX_PRIORITY
+            isDaemon = true
+        }
+        audioCaptureThread = worker
+        worker.start()
+        val mode = when {
+            handle.policy != null && targetUid > 0 -> "AudioPolicy:UID=$targetUid"
+            handle.policy != null -> "AudioPolicy:ALL"
+            else -> "REMOTE_SUBMIX"
+        }
+        Log.i(TAG, "startAudioCapture succeeded: ${rate}Hz ch=$chCount chunk=${chunkBytes}B mode=$mode")
+        return "OK:$mode"
+    }
+
+    override fun stopAudioCapture() {
+        val handle: CapturedAudioHandle?
+        val pipe: ParcelFileDescriptor?
+        val prevFocusPkg: String?
+        synchronized(audioLock) {
+            audioCaptureRunning = false
+            handle = audioRecord?.let { CapturedAudioHandle(it, audioPolicyObj, audioManagerObj) }
+            audioRecord = null
+            audioPolicyObj = null
+            audioManagerObj = null
+            pipe = audioPipe
+            audioPipe = null
+            audioCaptureThread = null
+            prevFocusPkg = audioFocusIgnoredPackage
+            audioFocusIgnoredPackage = null
+        }
+        releaseCapturedAudioHandle(handle)
+        runCatching { pipe?.close() }
+        if (!prevFocusPkg.isNullOrBlank()) {
+            runCatching {
+                exec("/system/bin/cmd appops set $prevFocusPkg TAKE_AUDIO_FOCUS default >/dev/null 2>&1")
+            }
+        }
+    }
+
+    private fun releaseCapturedAudioHandle(handle: CapturedAudioHandle?) {
+        if (handle == null) return
+        runCatching { handle.record.stop() }
+        runCatching { handle.record.release() }
+        val policy = handle.policy
+        val am = handle.audioManager
+        if (policy != null && am != null) {
+            runCatching {
+                val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
+                val unreg = am.javaClass.methods.firstOrNull { m ->
+                    (m.name == "unregisterAudioPolicy" || m.name == "unregisterAudioPolicyAsync") &&
+                        m.parameterTypes.size == 1 &&
+                        m.parameterTypes[0].isAssignableFrom(policyClass)
+                }
+                unreg?.invoke(am, policy)
+            }.onFailure { t ->
+                Log.w(TAG, "unregisterAudioPolicy failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+    }
+
+    /**
+     * 构造归属为 `com.android.shell`（UID 2000）的 Audio Context（参考 scrcpy FakeContext）：
+     * Android 12~17 的 AudioFlinger 强校验 `AttributionSource(uid, packageName)`，
+     * Shizuku 用户服务进程默认的 opPackageName 为宿主包名，与 UID 2000 冲突会导致
+     * `UnsupportedOperationException: Cannot create AudioRecord`。
+     */
+    private fun buildShellAudioContext(base: Context): Context {
+        val targetPkg = if (Process.myUid() == 0) "android" else "com.android.shell"
+        return object : ContextWrapper(base) {
+            override fun getPackageName(): String = targetPkg
+            override fun getOpPackageName(): String = targetPkg
+            override fun getAttributionTag(): String? = null
+            override fun getApplicationContext(): Context = this
+            override fun getAttributionSource(): AttributionSource {
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    AttributionSource.Builder(Process.myUid())
+                        .setPackageName(targetPkg)
+                        .build()
+                } else {
+                    super.getAttributionSource()
+                }
+            }
+        }
+    }
+
+    /**
+     * 主路径（Android 11~17 UID 2000 标准方案）：
+     * 利用 `com.android.shell` 自带的 `MODIFY_AUDIO_ROUTING + CAPTURE_AUDIO_OUTPUT` 权限，
+     * 通过 `AudioPolicy + AudioMix(ROUTE_FLAG_LOOP_BACK)` 动态注册 48kHz 立体声系统回环混音，
+     * 并用归属 `com.android.shell` 的 `AttributionSource` 创建 `AudioRecord` 捕获音频，零弹窗、真有声。
+     */
+    private fun buildAudioPolicyLoopbackRecord(
+        sampleRate: Int,
+        channelCount: Int,
+        targetUid: Int,
+        errors: StringBuilder,
+    ): CapturedAudioHandle? {
+        val rawCtx = resolveShellContext() ?: run {
+            errors.append("shellCtx=null; ")
+            return null
+        }
+        val ctx = buildShellAudioContext(rawCtx)
+        val am = ctx.getSystemService(AudioManager::class.java) ?: run {
+            errors.append("AudioManager=null; ")
+            return null
+        }
+
+        val outChannelMask = if (channelCount == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val inChannelMask = if (channelCount == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
+        val mixFormat = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(outChannelMask)
+            .build()
+        val recordFormat = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(inChannelMask)
+            .build()
+        val minBuf = AudioRecord.getMinBufferSize(sampleRate, inChannelMask, AudioFormat.ENCODING_PCM_16BIT)
+            .coerceAtLeast(sampleRate * channelCount * 2 / 25)
+        val bufferBytes = (minBuf * 2).coerceAtLeast(7_680)
+
+        // 优先 ROUTE_FLAG_LOOP_BACK (0x2：声音专走投屏接收端，避免手机+平板双重回声)，失败再试 LOOP_BACK_RENDER (0x3)
+        for (routeFlags in intArrayOf(AUDIO_MIX_ROUTE_FLAG_LOOP_BACK, AUDIO_MIX_ROUTE_FLAG_LOOP_BACK_RENDER)) {
+            var registeredPolicy: Any? = null
+            try {
+                val ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
+                val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+                val ruleBuilder = ruleBuilderClass.getDeclaredConstructor().newInstance()
+                val addRuleMethod = ruleBuilderClass.getMethod(
+                    "addRule",
+                    AudioAttributes::class.java,
+                    Int::class.javaPrimitiveType,
+                )
+                val usages = intArrayOf(
+                    AudioAttributes.USAGE_MEDIA,
+                    AudioAttributes.USAGE_GAME,
+                    AudioAttributes.USAGE_UNKNOWN,
+                    AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
+                    AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+                    AudioAttributes.USAGE_ASSISTANT,
+                )
+                for (u in usages) {
+                    val attr = AudioAttributes.Builder().setUsage(u).build()
+                    addRuleMethod.invoke(ruleBuilder, attr, AUDIO_MIXING_RULE_MATCH_ATTRIBUTE_USAGE)
+                }
+                // 按应用 UID 精准分离音频：仅匹配副屏托管应用的 UID，主屏 QQ 音乐/系统导航继续走本机扬声器
+                if (targetUid > 0) {
+                    ruleBuilderClass.getMethod(
+                        "addMixRule",
+                        Int::class.javaPrimitiveType,
+                        Any::class.java,
+                    ).invoke(ruleBuilder, AUDIO_MIXING_RULE_MATCH_UID, Integer.valueOf(targetUid))
+                }
+                // 注意：绝不能调用 allowPrivilegedPlaybackCapture(true)，AOSP 硬编码限制其采样率不得超过 16kHz 单声道！
+                val mixingRule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder)
+
+                val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
+                val mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+                val mixBuilder = mixBuilderClass.getDeclaredConstructor(ruleClass).newInstance(mixingRule)
+                mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, mixFormat)
+                mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeFlags)
+                val audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder)
+
+                val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
+                val policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+                val policyBuilder = policyBuilderClass.getDeclaredConstructor(Context::class.java).newInstance(ctx)
+                policyBuilderClass.getMethod("addMix", mixClass).invoke(policyBuilder, audioMix)
+                runCatching {
+                    val mainLooper = Looper.getMainLooper()
+                    if (mainLooper != null) {
+                        policyBuilderClass.getMethod("setLooper", Looper::class.java).invoke(policyBuilder, mainLooper)
+                    }
+                }
+                val policy = policyBuilderClass.getMethod("build").invoke(policyBuilder)
+
+                val registerMethod = am.javaClass.getMethod("registerAudioPolicy", policyClass)
+                val status = registerMethod.invoke(am, policy) as? Int ?: -1
+                if (status != 0) {
+                    errors.append("AP(f=$routeFlags)reg=$status; ")
+                    Log.w(TAG, "registerAudioPolicy(routeFlags=$routeFlags) returned status=$status")
+                    continue
+                }
+                registeredPolicy = policy
+
+                // 方式 A：显式携带 shell AttributionSource Context + mix registration tag 创建 AudioRecord（最稳）
+                val mixReg = runCatching { mixClass.getMethod("getRegistration").invoke(audioMix) as? String }.getOrNull()
+                val explicitRecord = if (!mixReg.isNullOrBlank()) {
+                    runCatching {
+                        val attrBuilder = AudioAttributes.Builder()
+                        AudioAttributes.Builder::class.java
+                            .getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType)
+                            .invoke(attrBuilder, MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                        AudioAttributes.Builder::class.java
+                            .getMethod("addTag", String::class.java)
+                            .invoke(attrBuilder, "addr=$mixReg")
+                        val attrs = attrBuilder.build()
+
+                        val recBuilder = AudioRecord.Builder()
+                            .setAudioFormat(recordFormat)
+                            .setBufferSizeInBytes(bufferBytes)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            recBuilder.setContext(ctx)
+                        }
+                        AudioRecord.Builder::class.java
+                            .getMethod("setAudioAttributes", AudioAttributes::class.java)
+                            .invoke(recBuilder, attrs)
+                        recBuilder.build()
+                    }.onFailure { t ->
+                        val d = t.cause?.let { "${it.javaClass.simpleName}:${it.message}" } ?: "${t.javaClass.simpleName}:${t.message}"
+                        errors.append("AP(f=$routeFlags)explicit=$d; ")
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                if (explicitRecord != null && explicitRecord.state == AudioRecord.STATE_INITIALIZED) {
+                    Log.i(TAG, "buildAudioPolicyLoopbackRecord(explicit) succeeded (routeFlags=$routeFlags reg=$mixReg)")
+                    return CapturedAudioHandle(record = explicitRecord, policy = policy, audioManager = am)
+                }
+                runCatching { explicitRecord?.release() }
+
+                // 方式 B：回退 AudioPolicy.createAudioRecordSink(audioMix)
+                val createSinkMethod = policyClass.getMethod("createAudioRecordSink", mixClass)
+                val record = createSinkMethod.invoke(policy, audioMix) as? AudioRecord
+                if (record != null && record.state == AudioRecord.STATE_INITIALIZED) {
+                    Log.i(TAG, "buildAudioPolicyLoopbackRecord(sink) succeeded (routeFlags=$routeFlags)")
+                    return CapturedAudioHandle(record = record, policy = policy, audioManager = am)
+                }
+                errors.append("AP(f=$routeFlags)sinkState=${record?.state}; ")
+                runCatching { record?.release() }
+                runCatching {
+                    val unreg = am.javaClass.methods.firstOrNull { m ->
+                        (m.name == "unregisterAudioPolicy" || m.name == "unregisterAudioPolicyAsync") &&
+                            m.parameterTypes.size == 1 &&
+                            m.parameterTypes[0].isAssignableFrom(policyClass)
+                    }
+                    unreg?.invoke(am, registeredPolicy)
+                }
+            } catch (t: Throwable) {
+                val detail = t.cause?.let { "${it.javaClass.simpleName}:${it.message}" } ?: "${t.javaClass.simpleName}:${t.message}"
+                errors.append("AP(f=$routeFlags)=$detail; ")
+                Log.w(TAG, "buildAudioPolicyLoopbackRecord(routeFlags=$routeFlags) failed: $detail")
+                if (registeredPolicy != null) {
+                    runCatching {
+                        val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
+                        val unreg = am.javaClass.methods.firstOrNull { m ->
+                            (m.name == "unregisterAudioPolicy" || m.name == "unregisterAudioPolicyAsync") &&
+                                m.parameterTypes.size == 1 &&
+                                m.parameterTypes[0].isAssignableFrom(policyClass)
+                        }
+                        unreg?.invoke(am, registeredPolicy)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun buildRemoteSubmixRecord(
+        sampleRate: Int,
+        channelCount: Int,
+        errors: StringBuilder,
+    ): CapturedAudioHandle? {
+        val ctx = resolveShellContext()?.let(::buildShellAudioContext)
+        val inChannels = if (channelCount == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
+        val format = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(inChannels)
+            .build()
+        val minBuf = AudioRecord.getMinBufferSize(sampleRate, inChannels, AudioFormat.ENCODING_PCM_16BIT)
+            .coerceAtLeast(sampleRate * channelCount * 2 / 25)
+        val bufferBytes = (minBuf * 2).coerceAtLeast(7_680)
+
+        val viaAttrs = runCatching {
+            val attrBuilder = AudioAttributes.Builder()
+            val setPreset = AudioAttributes.Builder::class.java.getMethod(
+                "setInternalCapturePreset",
+                Int::class.javaPrimitiveType,
+            )
+            setPreset.invoke(attrBuilder, MediaRecorder.AudioSource.REMOTE_SUBMIX)
+            val attrs = attrBuilder.build()
+
+            val builder = AudioRecord.Builder()
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ctx != null) {
+                builder.setContext(ctx)
+            }
+            val setAttrsMethod = AudioRecord.Builder::class.java.getMethod(
+                "setAudioAttributes",
+                AudioAttributes::class.java,
+            )
+            setAttrsMethod.invoke(builder, attrs)
+            builder.build()
+        }.onFailure { t ->
+            val detail = t.cause?.let { "${it.javaClass.simpleName}:${it.message}" } ?: "${t.javaClass.simpleName}:${t.message}"
+            errors.append("RS(attrs)=$detail; ")
+            Log.w(TAG, "buildRemoteSubmixRecord(setInternalCapturePreset) failed: $detail")
+        }.getOrNull()
+        if (viaAttrs != null && viaAttrs.state == AudioRecord.STATE_INITIALIZED) {
+            return CapturedAudioHandle(record = viaAttrs)
+        }
+        runCatching { viaAttrs?.release() }
+
+        val viaSource = runCatching {
+            val builder = AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ctx != null) {
+                builder.setContext(ctx)
+            }
+            builder.build()
+        }.onFailure { t ->
+            val detail = t.cause?.let { "${it.javaClass.simpleName}:${it.message}" } ?: "${t.javaClass.simpleName}:${t.message}"
+            errors.append("RS(src)=$detail; ")
+            Log.w(TAG, "buildRemoteSubmixRecord(setAudioSource) failed: $detail")
+        }.getOrNull()
+        return viaSource?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }?.let { CapturedAudioHandle(record = it) }
+    }
+
+    // ================================================================ 5. Shell Context 解析
+
+    private fun resolveShellContext(): Context? {
+        cachedShellContext?.let { return it }
+        val targetPkg = if (Process.myUid() == 0) "android" else "com.android.shell"
+
+        val base = injectedContext ?: resolveActivityThreadSystemContext()
+        val resolved = runCatching {
+            when {
+                base == null -> null
+                base.packageName == targetPkg -> base
+                else -> base.createPackageContext(targetPkg, Context.CONTEXT_IGNORE_SECURITY)
+            }
+        }.getOrNull() ?: base
+
+        if (resolved != null) {
+            cachedShellContext = resolved
+        }
+        return resolved
+    }
+
+    private fun resolveActivityThreadSystemContext(): Context? {
+        return runCatching {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val current = atClass.getMethod("currentActivityThread").invoke(null)
+                ?: atClass.getMethod("systemMain").invoke(null)
+            current?.let { atClass.getMethod("getSystemContext").invoke(it) as? Context }
+        }.getOrNull()
+    }
+
+    // ================================================================ 5. 生命周期清理
+
+    private fun releaseAllResources() {
+        stopAudioCapture()
+        hostedPackages.clear()
+        stopFallbackPoller()
+        synchronized(checkLock) {
+            pendingCheck?.cancel(false)
+            pendingCheck = null
+        }
+        val ids = virtualDisplays.keys.toList()
+        ids.forEach { id ->
+            virtualDisplays.remove(id)?.let { held ->
+                runCatching { held.virtualDisplay.release() }
+                runCatching { held.surface?.release() }
+            }
+        }
+        runCatching { containmentExecutor.shutdownNow() }
+    }
+
+    override fun destroy() {
+        releaseAllResources()
+        System.exit(0)
+    }
+
+    override fun exit() {
+        releaseAllResources()
+        System.exit(0)
+    }
+
+    private companion object {
+        const val TAG = "HostShellService"
+        const val SH = "/system/bin/sh"
+        const val PATH_VALUE = "/system/bin:/system/xbin:/vendor/bin:/apex/com.android.runtime/bin"
+        const val TIMEOUT_SECONDS = 20L
+        const val PULL_BACK_COOLDOWN_MS = 120L
+        const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+        const val MAX_POINTERS = 10
+        const val DISPLAY_IME_POLICY_LOCAL = 0
+        const val DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1
+        const val AUDIO_MIXING_RULE_MATCH_ATTRIBUTE_USAGE = 0x1
+        const val AUDIO_MIXING_RULE_MATCH_UID = 0x4
+        const val AUDIO_MIX_ROUTE_FLAG_LOOP_BACK = 0x2
+        const val AUDIO_MIX_ROUTE_FLAG_LOOP_BACK_RENDER = 0x3
+        val SAFE_PKG_REGEX = Regex("^[A-Za-z0-9._]+$")
+
+        // DisplayManager 隐藏与公开虚拟屏标志位（与 AOSP DisplayManager.java 完全对齐）
+        const val VIRTUAL_DISPLAY_FLAG_PUBLIC = 1 shl 0
+        const val VIRTUAL_DISPLAY_FLAG_PRESENTATION = 1 shl 1
+        const val VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY = 1 shl 3
+        const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 1 shl 6
+        const val VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT = 1 shl 7
+        const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
+        const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 shl 10
+        const val VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 1 shl 12
+        const val VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
+        const val VIRTUAL_DISPLAY_FLAG_OWN_FOCUS = 1 shl 14
+    }
+}

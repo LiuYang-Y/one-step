@@ -1,0 +1,108 @@
+// 本应用进程  <->  Shizuku 用户服务进程 之间的唯一接口。
+//
+// 用户服务由 Shizuku 以 app_process 起在 **uid 2000（shell）** 下，
+// 因此这里既可以执行 shell 命令（am / input / wm），也可以直接以 shell 权限
+// 创建带 VIRTUAL_DISPLAY_FLAG_TRUSTED + VIRTUAL_DISPLAY_FLAG_OWN_FOCUS 的受信任虚拟屏，
+// 并监听任务栈防止小窗内应用的二级页面（朋友圈/视频详情/设置页等）逃逸回主物理屏。
+package com.qingke.desk.hosting;
+
+import android.os.ParcelFileDescriptor;
+import android.view.Surface;
+
+interface IHostShell {
+
+    /**
+     * 执行一条 shell 命令行。
+     *
+     * @return [exitCode, stdout, stderr]；exitCode 以字符串形式返回。
+     */
+    String[] exec(String command);
+
+    /**
+     * 以 shell（UID 2000）权限创建受信任、独立焦点的虚拟屏。
+     *
+     * @return 新建虚拟屏的 displayId（> 0），失败返回 -1。
+     */
+    int createVirtualDisplay(String name, int width, int height, int densityDpi, in Surface surface);
+
+    /** 动态调整由本服务创建的虚拟屏逻辑分辨率与密度。 */
+    boolean resizeVirtualDisplay(int displayId, int width, int height, int densityDpi);
+
+    /** 热切换由本服务创建的虚拟屏输出 Surface（传 null 可暂挂输出）。 */
+    boolean setVirtualDisplaySurface(int displayId, in Surface surface);
+
+    /** 释放由本服务创建的虚拟屏。 */
+    void releaseVirtualDisplay(int displayId);
+
+    /**
+     * 注册/注销「托管包名 -> 目标虚拟屏 displayId」防逃逸映射。
+     * displayId <= 0 表示注销该包名的防逃逸拦截（如关闭槽位或用户主动外发全屏时）。
+     */
+    void setHostedPackageDisplay(String packageName, int displayId);
+
+    /** 告知宿主桌面应用包名（用于精准区分“子页面逃逸”与“用户主动回桌面开应用”）。 */
+    void setHostAppPackage(String packageName);
+
+    /**
+     * 绑定宿主客户端生存令牌（linkToDeath）：
+     * 一旦宿主进程崩溃、被强杀或覆盖安装，服务端立刻释放全部虚拟屏并退出，杜绝僵尸虚拟屏残留。
+     */
+    void bindClientToken(IBinder clientToken);
+
+    /**
+     * 异步（oneway）向指定虚拟屏实时注入触摸事件（DOWN / MOVE / UP / CANCEL），
+     * 绕过 /system/bin/input 子进程 fork，实现原生级跟手滑动与长按拖拽。
+     */
+    oneway void injectTouchEvent(int displayId, int action, float x, float y, long downTimeMs, long eventTimeMs);
+
+    /**
+     * 异步（oneway）向指定虚拟屏注入多指触控事件（参考 scrcpy 多指针数组），
+     * 支持高德地图/图片浏览等应用的双指捏合缩放与多点触控。
+     * action 保留原始 MotionEvent.action（包含 ACTION_POINTER_DOWN / UP 指针索引位）。
+     */
+    oneway void injectMultiTouchEvent(
+        int displayId,
+        int action,
+        int pointerCount,
+        in int[] pointerIds,
+        in float[] xs,
+        in float[] ys,
+        long downTimeMs,
+        long eventTimeMs
+    );
+
+    /**
+     * 设置指定虚拟屏的输入法弹出策略（参考 Mi-Freeform / AOSP IWindowManager.setDisplayImePolicy）：
+     * 0 = LOCAL（虚拟屏内弹出），1 = FALLBACK_DISPLAY（主屏全宽弹出，避免遮挡窄竖屏小窗），2 = HIDE。
+     */
+    boolean setDisplayImePolicy(int displayId, int imePolicy);
+
+    /** 异步（oneway）向指定虚拟屏注入按键事件（如返回键 / 粘贴键 / 回车键）。 */
+    oneway void injectKeyEvent(int displayId, int keyCode);
+
+    /**
+     * 以 shell（UID 2000）权限通过 AudioPolicy Loopback / REMOTE_SUBMIX 捕获系统内录音频（48kHz 16-bit 立体声 PCM），
+     * 并将原始 PCM 流实时写入传入管道，供局域网无线投屏同步传声（零弹窗、免 Root）。
+     *
+     * targetUid > 0 时启用按应用 UID 音频分离（仅捕获该副屏应用的声音，主屏 QQ 音乐等其它应用继续走本机扬声器，
+     * 同时临时对 targetPackage 开启 TAKE_AUDIO_FOCUS 忽略以实现双音区并发播放，停止时自动恢复）；
+     * targetUid <= 0 时捕获全局系统音频。
+     *
+     * 返回 "OK:AudioPolicy" / "OK:REMOTE_SUBMIX" 或 "ERR:<详细原因>" 便于诊断。
+     */
+    String startAudioCapture(
+        in ParcelFileDescriptor writePipe,
+        int sampleRate,
+        int channelCount,
+        int targetUid,
+        String targetPackage
+    );
+
+    /** 停止系统内录音频采集并释放 AudioRecord（立刻恢复本机扬声器输出）。 */
+    void stopAudioCapture();
+
+    // 下面两个是 Shizuku 用户服务的约定方法：服务端在解绑/退出时会回调。
+    void destroy();
+
+    void exit();
+}

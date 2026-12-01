@@ -1,0 +1,293 @@
+package com.qingke.desk.hosting
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
+import android.view.Surface
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * 界面侧到 [VdHostService] 的控制器把手。
+ *
+ * 同时支持单槽位托管与 **MiStep 多槽位并发虚拟屏工作区**。
+ */
+class VdHostController(
+    context: Context,
+) {
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    init {
+        HostLog.init(appContext)
+    }
+
+    private var service: VdHostService? = null
+    private var connection: ServiceConnection? = null
+    private var forwardJob: Job? = null
+    private var slotsForwardJob: Job? = null
+    private var pendingTarget: HostTarget? = null
+
+    private data class AttachRequest(
+        val surface: Surface,
+        val width: Int,
+        val height: Int,
+        val densityDpi: Int,
+    )
+
+    private data class PendingSlotAction(
+        val slotId: String? = null,
+        val attachToken: Long? = null,
+        val action: (VdHostService) -> Unit,
+    )
+
+    private var pendingAttach: AttachRequest? = null
+    private val pendingSlotActions = ArrayDeque<PendingSlotAction>()
+
+    private val _state = MutableStateFlow<HostState>(HostState.Idle)
+    val state: StateFlow<HostState> = _state.asStateFlow()
+
+    private val _slotsState = MutableStateFlow<Map<String, HostedSlotSnapshot>>(emptyMap())
+    val slotsState: StateFlow<Map<String, HostedSlotSnapshot>> = _slotsState.asStateFlow()
+
+    private val _target = MutableStateFlow(HostTargets.AMAP)
+    val target: StateFlow<HostTarget> = _target.asStateFlow()
+
+    val currentTargetLabel: String get() = _target.value.label
+
+    fun bind() {
+        if (connection != null && service != null) return
+        if (connection != null) return
+        val intent = Intent(appContext, VdHostService::class.java)
+        runCatching {
+            ContextCompat.startForegroundService(appContext, intent)
+        }.onFailure {
+            HostLog.e("startForegroundService failed", it)
+        }
+
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                val svc = (binder as? VdHostService.LocalBinder)?.service ?: return
+                service = svc
+                HostLog.i("VdHostService connected")
+                forwardJob?.cancel()
+                forwardJob = scope.launch {
+                    svc.state.collect { _state.value = it }
+                }
+                slotsForwardJob?.cancel()
+                slotsForwardJob = scope.launch {
+                    svc.slotsState.collect { _slotsState.value = it }
+                }
+                pendingTarget?.let { t ->
+                    pendingTarget = null
+                    svc.switchTarget(t)
+                }
+                pendingAttach?.let {
+                    pendingAttach = null
+                    svc.attach(it.surface, it.width, it.height, it.densityDpi)
+                }
+                while (pendingSlotActions.isNotEmpty()) {
+                    val pending = pendingSlotActions.removeFirst()
+                    pending.action(svc)
+                }
+                svc.refreshShizuku()
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                HostLog.w("VdHostService disconnected")
+                service = null
+                connection = null
+                forwardJob?.cancel()
+                slotsForwardJob?.cancel()
+            }
+        }
+        connection = conn
+        appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+    }
+
+    fun unbind() {
+        val conn = connection ?: return
+        connection = null
+        forwardJob?.cancel()
+        forwardJob = null
+        slotsForwardJob?.cancel()
+        slotsForwardJob = null
+        service = null
+        runCatching { appContext.unbindService(conn) }
+            .onFailure { HostLog.w("unbind failed: ${it.javaClass.simpleName}") }
+    }
+
+    fun destroy() {
+        pendingAttach = null
+        pendingTarget = null
+        pendingSlotActions.clear()
+        unbind()
+        scope.cancel()
+    }
+
+    private fun withService(
+        slotId: String? = null,
+        attachToken: Long? = null,
+        action: (VdHostService) -> Unit,
+    ) {
+        val svc = service
+        if (svc != null) {
+            action(svc)
+        } else {
+            pendingSlotActions.addLast(PendingSlotAction(slotId, attachToken, action))
+            bind()
+        }
+    }
+
+    // ---------------------------------------------------------------- MiStep 多槽位操作
+
+    fun openOrUpdateSlot(slotId: String, targetApp: HostTarget, aspect: SlotAspect) {
+        withService(slotId = slotId) { it.openOrUpdateSlot(slotId, targetApp, aspect) }
+    }
+
+    fun attachSlotSurface(slotId: String, token: Long, surface: Surface) {
+        withService(slotId = slotId, attachToken = token) { it.attachSlotSurface(slotId, token, surface) }
+    }
+
+    fun detachSlotSurface(slotId: String, token: Long) {
+        pendingSlotActions.removeAll { it.slotId == slotId && it.attachToken == token }
+        service?.detachSlotSurface(slotId, token)
+    }
+
+    fun setSlotAspect(slotId: String, aspect: SlotAspect) {
+        withService(slotId = slotId) { it.setSlotAspect(slotId, aspect) }
+    }
+
+    fun updateViewportSpec(aspect: SlotAspect, spec: SlotViewportSpec) {
+        withService { it.updateViewportSpec(aspect, spec) }
+    }
+
+    fun touchSlot(slotId: String) {
+        service?.touchSlot(slotId)
+    }
+
+    fun closeSlot(slotId: String) {
+        service?.closeSlot(slotId)
+    }
+
+    fun closeAllSlots() {
+        service?.closeAllSlots()
+    }
+
+    fun injectSlotTouch(
+        slotId: String,
+        action: Int,
+        x: Float,
+        y: Float,
+        downTimeMs: Long,
+        eventTimeMs: Long,
+    ) {
+        service?.injectSlotTouch(slotId, action, x, y, downTimeMs, eventTimeMs)
+    }
+
+    fun injectSlotMultiTouch(
+        slotId: String,
+        action: Int,
+        pointerCount: Int,
+        pointerIds: IntArray,
+        xs: FloatArray,
+        ys: FloatArray,
+        downTimeMs: Long,
+        eventTimeMs: Long,
+    ) {
+        service?.injectSlotMultiTouch(slotId, action, pointerCount, pointerIds, xs, ys, downTimeMs, eventTimeMs)
+    }
+
+    fun commitTextToSlot(slotId: String, text: String, pressEnter: Boolean = false) {
+        service?.commitTextToSlot(slotId, text, pressEnter)
+    }
+
+    fun injectSlotTap(slotId: String, x: Int, y: Int) {
+        service?.injectSlotTap(slotId, x, y)
+    }
+
+    fun injectSlotSwipe(slotId: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) {
+        service?.injectSlotSwipe(slotId, x1, y1, x2, y2, durationMs)
+    }
+
+    fun injectSlotKey(slotId: String, code: Int) {
+        service?.injectSlotKey(slotId, code)
+    }
+
+    fun execShellAction(command: String, onResult: (ShellResult) -> Unit = {}) {
+        withService { it.execShellAction(command, onResult) }
+    }
+
+    // ---------------------------------------------------------------- Legacy 单槽位操作
+
+    fun switchTarget(newTarget: HostTarget) {
+        _target.value = newTarget
+        val svc = service
+        if (svc == null) {
+            pendingTarget = newTarget
+            bind()
+            return
+        }
+        svc.switchTarget(newTarget)
+    }
+
+    fun launchFreeformViaShell(targetApp: HostTarget, onResult: (Boolean) -> Unit = {}) {
+        withService { it.launchFreeformViaShell(targetApp, onResult) }
+    }
+
+    fun attach(surface: Surface, width: Int, height: Int, densityDpi: Int) {
+        val svc = service
+        if (svc == null) {
+            pendingAttach = AttachRequest(surface, width, height, densityDpi)
+            HostLog.i("attach buffered until service binds")
+            bind()
+            return
+        }
+        svc.attach(surface, width, height, densityDpi)
+    }
+
+    fun detachSurface() {
+        pendingAttach = null
+        service?.detachSurface()
+    }
+
+    fun resize(width: Int, height: Int, densityDpi: Int) {
+        service?.resize(width, height, densityDpi)
+    }
+
+    fun injectTap(x: Int, y: Int) = service?.injectTap(x, y)
+    fun injectSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) =
+        service?.injectSwipe(x1, y1, x2, y2, durationMs)
+    fun injectKey(code: Int) = service?.injectKey(code)
+
+    fun refresh() {
+        service?.refreshShizuku()
+    }
+
+    fun retryNow() {
+        service?.retryNow()
+    }
+
+    fun stopHosting() {
+        service?.stopHosting() ?: run {
+            val intent = Intent(appContext, VdHostService::class.java)
+            appContext.stopService(intent)
+        }
+        _state.value = HostState.Idle
+        _slotsState.value = emptyMap()
+    }
+
+    fun requestShizukuPermission() {
+        ShizukuGate.requestPermission()
+    }
+}
