@@ -3,9 +3,10 @@ package com.qingke.desk.hosting
 import android.content.Context
 import android.util.Log
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * :hosting 的日志出口。
@@ -18,7 +19,7 @@ import java.util.Locale
  * 正式包不会在用户的存储里留下任何日志。
  *
  * 取日志：
- *   adb pull /sdcard/Android/data/com.qingke.desk/files/hosting/hosting.log
+ *   adb pull /sdcard/Android/data/com.qingke.onestep/files/hosting/hosting.log
  */
 object HostLog {
 
@@ -29,7 +30,10 @@ object HostLog {
     /** 单文件上限，超过就从头覆写。真机实验一轮几十 KB 足够，不搞滚动归档。 */
     private const val MAX_BYTES = 512 * 1024
 
-    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT)
+    private val timeFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT)
+    private val writerExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "host-log-writer").apply { isDaemon = true }
+    }
 
     @Volatile
     private var logFile: File? = null
@@ -68,12 +72,15 @@ object HostLog {
     private fun append(level: String, message: String) {
         if (!BuildConfig.DEBUG) return
         val file = logFile ?: return
-        runCatching {
-            val line = "${timeFormat.format(Date())} $level $message\n"
-            if (file.exists() && file.length() > MAX_BYTES) {
-                file.writeText(line)
-            } else {
-                file.appendText(line)
+        val timestamp = timeFormat.format(LocalTime.now())
+        writerExecutor.execute {
+            runCatching {
+                val line = "$timestamp $level $message\n"
+                if (file.exists() && file.length() > MAX_BYTES) {
+                    file.writeText(line)
+                } else {
+                    file.appendText(line)
+                }
             }
         }
     }

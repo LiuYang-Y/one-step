@@ -39,4 +39,7 @@ dependencies {
     implementation(libs.rikka.shizuku.api)
     implementation(libs.rikka.shizuku.provider)
     implementation(libs.hiddenapibypass)
+    implementation(libs.libadb.android)
+    implementation(libs.conscrypt.android)
+    testImplementation(libs.junit)
 }

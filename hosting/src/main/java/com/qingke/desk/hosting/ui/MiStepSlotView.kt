@@ -8,6 +8,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.ViewConfiguration
+import android.view.ViewOutlineProvider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,17 +28,22 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.qingke.desk.hosting.BlockReason
 import com.qingke.desk.hosting.HostState
 import com.qingke.desk.hosting.SlotAspect
 import com.qingke.desk.hosting.SlotViewportSpec
 import com.qingke.desk.hosting.VdHostController
+import com.qingke.desk.hosting.computeAdaptiveViewportSpec
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import java.util.concurrent.atomic.AtomicLong
@@ -67,9 +73,10 @@ fun MiStepSlotView(
     compactStatus: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
+    val initialSnapshot = remember(controller, slotId) { controller.slotsState.value[slotId] }
     val snapshotState by remember(controller, slotId) {
         controller.slotsState.map { it[slotId] }.distinctUntilChanged()
-    }.collectAsState(initial = controller.slotsState.value[slotId])
+    }.collectAsState(initial = initialSnapshot)
     val snapshot = snapshotState
     val viewport: SlotViewportSpec = snapshot?.viewport ?: aspect.defaultSpec()
 
@@ -86,40 +93,117 @@ fun MiStepSlotView(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .clipToBounds()
             .background(Color(0xFF070B12)),
     ) {
         key(slotId) {
             val token = remember(slotId) { nextSurfaceToken.getAndIncrement() }
             val surfaceHolder = remember(slotId, token) { arrayOfNulls<Surface>(1) }
+            val textureViewRef = remember(slotId, token) { arrayOfNulls<TextureView>(1) }
+            val lastTransformState = remember(slotId, token) { IntArray(5) }
+            val needsResyncOnNextFrame = remember(slotId, token) { booleanArrayOf(false) }
+            val lifecycleOwner = LocalLifecycleOwner.current
+
+            DisposableEffect(lifecycleOwner, slotId, token) {
+                var pendingResync: Runnable? = null
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_STOP -> {
+                            needsResyncOnNextFrame[0] = true
+                        }
+                        Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
+                            val tv = textureViewRef[0] ?: return@LifecycleEventObserver
+                            pendingResync?.let { tv.removeCallbacks(it) }
+                            val resync = Runnable {
+                                val st = tv.surfaceTexture ?: return@Runnable
+                                val vp = currentViewport
+                                lastTransformState.fill(0)
+                                st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
+                                applyTextureTransform(
+                                    view = tv,
+                                    bufferWidth = vp.logicalWidth,
+                                    bufferHeight = vp.logicalHeight,
+                                    centerCrop = false,
+                                )
+                            }
+                            pendingResync = resync
+                            tv.post(resync)
+                            tv.postDelayed(resync, 120L)
+                        }
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                    pendingResync?.let { textureViewRef[0]?.removeCallbacks(it) }
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                }
+            }
+
             AndroidView(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds(),
                 factory = { ctx ->
                     TextureView(ctx).apply {
+                        textureViewRef[0] = this
                         isOpaque = true
+                        outlineProvider = ViewOutlineProvider.BOUNDS
+                        clipToOutline = true
 
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                val vp = currentViewport
+                                val hostDpi = resources.displayMetrics.densityDpi
+                                val vp = if (currentInteractive && width > 1 && height > 1) {
+                                    computeAdaptiveViewportSpec(width, height, hostDpi).also {
+                                        controller.updateSlotViewport(slotId, it)
+                                    }
+                                } else {
+                                    currentViewport
+                                }
                                 st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
                                 applyTextureTransform(
                                     view = this@apply,
                                     bufferWidth = vp.logicalWidth,
                                     bufferHeight = vp.logicalHeight,
-                                    centerCrop = !currentInteractive,
+                                    centerCrop = false,
                                 )
                                 val s = Surface(st)
+                                val maxFps = runCatching {
+                                    display?.supportedModes?.maxOfOrNull { it.refreshRate } ?: 120f
+                                }.getOrDefault(120f).coerceAtLeast(60f)
+                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                                    runCatching {
+                                        s.setFrameRate(
+                                            maxFps,
+                                            Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                            Surface.CHANGE_FRAME_RATE_ALWAYS,
+                                        )
+                                    }
+                                } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                                    runCatching {
+                                        s.setFrameRate(maxFps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                                    }
+                                }
                                 surfaceHolder[0] = s
                                 controller.attachSlotSurface(slotId, token, s)
                             }
 
                             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                                val vp = currentViewport
+                                val hostDpi = resources.displayMetrics.densityDpi
+                                val vp = if (currentInteractive && width > 1 && height > 1) {
+                                    computeAdaptiveViewportSpec(width, height, hostDpi).also {
+                                        controller.updateSlotViewport(slotId, it)
+                                    }
+                                } else {
+                                    currentViewport
+                                }
                                 st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
                                 applyTextureTransform(
                                     view = this@apply,
                                     bufferWidth = vp.logicalWidth,
                                     bufferHeight = vp.logicalHeight,
-                                    centerCrop = !currentInteractive,
+                                    centerCrop = false,
                                 )
                             }
 
@@ -130,7 +214,19 @@ fun MiStepSlotView(
                                 return true
                             }
 
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                if (needsResyncOnNextFrame[0]) {
+                                    needsResyncOnNextFrame[0] = false
+                                    val vp = currentViewport
+                                    st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
+                                    applyTextureTransform(
+                                        view = this@apply,
+                                        bufferWidth = vp.logicalWidth,
+                                        bufferHeight = vp.logicalHeight,
+                                        centerCrop = false,
+                                    )
+                                }
+                            }
                         }
 
                         val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop.toFloat()
@@ -140,44 +236,66 @@ fun MiStepSlotView(
                         var lastY = 0f
                         var moved = false
                         var tracking = false
+                        val touchIds = IntArray(10)
+                        val touchXs = FloatArray(10)
+                        val touchYs = FloatArray(10)
+                        val fitRect = RectF()
+                        var outMappedX = 0f
+                        var outMappedY = 0f
 
-                        fun mapToVirtualDisplay(view: android.view.View, vx: Float, vy: Float): Pair<Float, Float> {
+                        fun mapToVirtualDisplay(view: android.view.View, vx: Float, vy: Float) {
                             val vp = currentViewport
                             val vw = view.width.coerceAtLeast(1).toFloat()
                             val vh = view.height.coerceAtLeast(1).toFloat()
-                            val contentRect = computeFitCenterBounds(
+                            computeFitCenterBounds(
                                 viewWidth = vw,
                                 viewHeight = vh,
                                 bufferWidth = vp.logicalWidth,
                                 bufferHeight = vp.logicalHeight,
+                                out = fitRect,
                             )
-                            val cw = contentRect.width().coerceAtLeast(1f)
-                            val ch = contentRect.height().coerceAtLeast(1f)
-                            val sx = (((vx - contentRect.left) / cw) * vp.logicalWidth)
+                            val cw = fitRect.width().coerceAtLeast(1f)
+                            val ch = fitRect.height().coerceAtLeast(1f)
+                            outMappedX = (((vx - fitRect.left) / cw) * vp.logicalWidth)
                                 .coerceIn(0f, (vp.logicalWidth - 1).toFloat())
-                            val sy = (((vy - contentRect.top) / ch) * vp.logicalHeight)
+                            outMappedY = (((vy - fitRect.top) / ch) * vp.logicalHeight)
                                 .coerceIn(0f, (vp.logicalHeight - 1).toFloat())
-                            return sx to sy
                         }
 
                         fun dispatchMultiTouch(view: android.view.View, event: MotionEvent) {
                             val count = event.pointerCount.coerceIn(1, 10)
-                            val ids = IntArray(count)
-                            val xs = FloatArray(count)
-                            val ys = FloatArray(count)
+                            if (count == 1) {
+                                val masked = event.actionMasked
+                                if (masked == MotionEvent.ACTION_DOWN ||
+                                    masked == MotionEvent.ACTION_MOVE ||
+                                    masked == MotionEvent.ACTION_UP ||
+                                    masked == MotionEvent.ACTION_CANCEL
+                                ) {
+                                    mapToVirtualDisplay(view, event.getX(0), event.getY(0))
+                                    controller.injectSlotTouch(
+                                        slotId = slotId,
+                                        action = event.action,
+                                        x = outMappedX,
+                                        y = outMappedY,
+                                        downTimeMs = event.downTime,
+                                        eventTimeMs = event.eventTime,
+                                    )
+                                    return
+                                }
+                            }
                             for (i in 0 until count) {
-                                ids[i] = event.getPointerId(i)
-                                val (sx, sy) = mapToVirtualDisplay(view, event.getX(i), event.getY(i))
-                                xs[i] = sx
-                                ys[i] = sy
+                                touchIds[i] = event.getPointerId(i)
+                                mapToVirtualDisplay(view, event.getX(i), event.getY(i))
+                                touchXs[i] = outMappedX
+                                touchYs[i] = outMappedY
                             }
                             controller.injectSlotMultiTouch(
                                 slotId = slotId,
                                 action = event.action,
                                 pointerCount = count,
-                                pointerIds = ids,
-                                xs = xs,
-                                ys = ys,
+                                pointerIds = touchIds,
+                                xs = touchXs,
+                                ys = touchYs,
                                 downTimeMs = event.downTime,
                                 eventTimeMs = event.eventTime,
                             )
@@ -270,20 +388,35 @@ fun MiStepSlotView(
                     }
                 },
                 update = { view ->
-                    view.surfaceTexture?.setDefaultBufferSize(
-                        viewport.logicalWidth,
-                        viewport.logicalHeight,
-                    )
-                    applyTextureTransform(
-                        view = view,
-                        bufferWidth = viewport.logicalWidth,
-                        bufferHeight = viewport.logicalHeight,
-                        centerCrop = !interactive,
-                    )
+                    val bw = viewport.logicalWidth
+                    val bh = viewport.logicalHeight
+                    val vw = view.width
+                    val vh = view.height
+                    val cropFlag = if (!interactive) 1 else 0
+                    if (lastTransformState[0] != bw ||
+                        lastTransformState[1] != bh ||
+                        lastTransformState[2] != vw ||
+                        lastTransformState[3] != vh ||
+                        lastTransformState[4] != cropFlag
+                    ) {
+                        lastTransformState[0] = bw
+                        lastTransformState[1] = bh
+                        lastTransformState[2] = vw
+                        lastTransformState[3] = vh
+                        lastTransformState[4] = cropFlag
+                        view.surfaceTexture?.setDefaultBufferSize(bw, bh)
+                        applyTextureTransform(
+                            view = view,
+                            bufferWidth = bw,
+                            bufferHeight = bh,
+                            centerCrop = false,
+                        )
+                    }
                 },
                 onRelease = { view ->
                     view.setOnTouchListener(null)
                     view.surfaceTextureListener = null
+                    textureViewRef[0] = null
                     controller.detachSlotSurface(slotId, token)
                     surfaceHolder[0]?.release()
                     surfaceHolder[0] = null
@@ -345,7 +478,9 @@ fun MiStepSlotView(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(Color(0xFF0D1524).copy(alpha = 0.82f))
-                            .clickable { currentOnTapCard?.invoke() },
+                            .clickable {
+                                currentOnTapCard?.invoke() ?: controller.wakeSlot(slotId)
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -452,19 +587,21 @@ private fun computeFitCenterBounds(
     viewHeight: Float,
     bufferWidth: Int,
     bufferHeight: Int,
-): RectF {
+    out: RectF,
+) {
     if (viewWidth <= 1f || viewHeight <= 1f || bufferWidth <= 0 || bufferHeight <= 0) {
-        return RectF(0f, 0f, viewWidth.coerceAtLeast(1f), viewHeight.coerceAtLeast(1f))
+        out.set(0f, 0f, viewWidth.coerceAtLeast(1f), viewHeight.coerceAtLeast(1f))
+        return
     }
     val viewAspect = viewWidth / viewHeight
     val bufAspect = bufferWidth.toFloat() / bufferHeight.toFloat()
-    return if (viewAspect > bufAspect) {
+    if (viewAspect > bufAspect) {
         val contentW = viewWidth * (bufAspect / viewAspect)
         val left = (viewWidth - contentW) * 0.5f
-        RectF(left, 0f, left + contentW, viewHeight)
+        out.set(left, 0f, left + contentW, viewHeight)
     } else {
         val contentH = viewHeight * (viewAspect / bufAspect)
         val top = (viewHeight - contentH) * 0.5f
-        RectF(0f, top, viewWidth, top + contentH)
+        out.set(0f, top, viewWidth, top + contentH)
     }
 }

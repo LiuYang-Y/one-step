@@ -1,30 +1,51 @@
 package com.qingke.desk.hosting.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qingke.desk.core.ui.DeskDimens
 import com.qingke.desk.hosting.ShizukuGate
 import com.qingke.desk.hosting.ShizukuStatus
+import com.qingke.desk.hosting.adb.AutoSetupState
 
 /**
  * Shizuku 的状态展示与引导。
@@ -113,9 +134,36 @@ fun ShizukuGuideScreen(
     onOpenShizuku: () -> Unit,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
+    autoSetupState: AutoSetupState = AutoSetupState.Idle,
+    discoveredPairingPort: Int? = null,
+    a11yAutoReadEnabled: Boolean = false,
+    onStartAutoSetup: (() -> Unit)? = null,
+    onSubmitPairingCode: ((code: String, port: Int?) -> Unit)? = null,
+    onOpenDeveloperOptions: (() -> Unit)? = null,
+    onOpenAccessibilitySettings: (() -> Unit)? = null,
+    onResetAutoSetup: (() -> Unit)? = null,
 ) {
+    var preferManualGuide by remember(status) { mutableStateOf(false) }
+
     Box(modifier = modifier.fillMaxSize()) {
-        when (status) {
+        if (status != ShizukuStatus.READY && !preferManualGuide && onStartAutoSetup != null) {
+            EmbeddedAutoSetupCard(
+                status = status,
+                autoSetupState = autoSetupState,
+                discoveredPairingPort = discoveredPairingPort,
+                a11yAutoReadEnabled = a11yAutoReadEnabled,
+                onStartAutoSetup = onStartAutoSetup,
+                onSubmitPairingCode = onSubmitPairingCode ?: { _, _ -> },
+                onOpenDeveloperOptions = onOpenDeveloperOptions ?: {},
+                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onResetAutoSetup = onResetAutoSetup ?: {},
+                onSwitchToManual = { preferManualGuide = true },
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
+            )
+        } else {
+            when (status) {
             ShizukuStatus.NOT_INSTALLED -> HostingNotice(
                 title = "Shizuku 还没装",
                 steps = listOf(
@@ -172,6 +220,7 @@ fun ShizukuGuideScreen(
                 onSecondaryAction = onExit,
             )
         }
+        }
 
         // 返回单独放右上角，不占 HostingNotice 的两个操作位：
         // 那两个位留给"当前状态真正该做的动作"，混进来会让用户分不清主次。
@@ -180,6 +229,243 @@ fun ShizukuGuideScreen(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(12.dp),
+        )
+    }
+}
+
+@Composable
+private fun EmbeddedAutoSetupCard(
+    status: ShizukuStatus,
+    autoSetupState: AutoSetupState,
+    discoveredPairingPort: Int?,
+    a11yAutoReadEnabled: Boolean,
+    onStartAutoSetup: () -> Unit,
+    onSubmitPairingCode: (code: String, port: Int?) -> Unit,
+    onOpenDeveloperOptions: () -> Unit,
+    onOpenAccessibilitySettings: (() -> Unit)?,
+    onResetAutoSetup: () -> Unit,
+    onSwitchToManual: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var pairingCode by remember { mutableStateOf("") }
+    var manualPortText by remember { mutableStateOf("") }
+
+    Surface(
+        modifier = modifier
+            .widthIn(max = 480.dp)
+            .fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xFF111C33).copy(alpha = 0.94f),
+        tonalElevation = 6.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "内置无线调试自动配置（免装 Shizuku）",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+            Text(
+                text = "当前状态：${statusLabel(status)}。首次需在系统「无线调试」完成一次 6 位配对码配对，之后重启只需打开无线调试开关并点「一键自动配置」。",
+                fontSize = 13.sp,
+                color = Color.White.copy(alpha = 0.78f),
+                lineHeight = 18.sp,
+            )
+
+            when (autoSetupState) {
+                AutoSetupState.Idle -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = onStartAutoSetup) {
+                            Text("一键自动配置")
+                        }
+                        OutlinedButton(onClick = onOpenDeveloperOptions) {
+                            Text("打开开发者选项", color = Color.White)
+                        }
+                    }
+                }
+
+                AutoSetupState.Checking,
+                AutoSetupState.Connecting,
+                AutoSetupState.Pairing,
+                AutoSetupState.StartingService,
+                -> {
+                    val label = when (autoSetupState) {
+                        AutoSetupState.Checking -> "正在检测环境…"
+                        AutoSetupState.Connecting -> "正在连接本机无线调试…"
+                        AutoSetupState.Pairing -> "正在配对无线调试…"
+                        AutoSetupState.StartingService -> "正在启动内置托管服务（UID 2000）…"
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text(text = label, color = Color.White, fontSize = 14.sp)
+                    }
+                }
+
+                AutoSetupState.WaitingExternalAuth -> {
+                    Text(
+                        text = "检测到外部 Shizuku 已运行，请在系统弹窗中点击「允许」。",
+                        color = Color(0xFF93C5FD),
+                        fontSize = 13.sp,
+                    )
+                    Button(onClick = onStartAutoSetup) {
+                        Text("重新检测")
+                    }
+                }
+
+                is AutoSetupState.NeedWirelessDebug -> {
+                    Text(
+                        text = autoSetupState.detail,
+                        color = Color(0xFFFCA5A5),
+                        fontSize = 13.sp,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = onOpenDeveloperOptions) {
+                            Text(if (a11yAutoReadEnabled) "自动打开无线调试并获取配对码" else "去开启无线调试")
+                        }
+                        OutlinedButton(onClick = onStartAutoSetup) {
+                            Text("重试自动配置", color = Color.White)
+                        }
+                    }
+                }
+
+                is AutoSetupState.NeedPairing -> {
+                    Text(
+                        text = autoSetupState.hint,
+                        color = Color(0xFFBFDBFE),
+                        fontSize = 13.sp,
+                    )
+                    if (a11yAutoReadEnabled) {
+                        Text(
+                            text = "已开启自动读取配对码：前往系统打开「使用配对码配对设备」弹窗即可自动识别配对。",
+                            color = Color(0xFF3DDC84),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    } else if (onOpenAccessibilitySettings != null) {
+                        OutlinedButton(onClick = onOpenAccessibilitySettings) {
+                            Text("开启自动读取配对码（无障碍）", color = Color.White)
+                        }
+                    }
+                    val activePort = autoSetupState.pairingPort ?: discoveredPairingPort
+                    Text(
+                        text = if (activePort != null) "已发现配对端口：$activePort" else "未发现配对端口（可先打开系统配对弹窗，或手动填写端口）",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 12.sp,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CompactInputBox(
+                            value = pairingCode,
+                            onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) pairingCode = it },
+                            placeholder = "6 位配对码",
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (activePort == null) {
+                            CompactInputBox(
+                                value = manualPortText,
+                                onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) manualPortText = it },
+                                placeholder = "端口(可选)",
+                                modifier = Modifier.weight(0.75f),
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = {
+                                onSubmitPairingCode(pairingCode, manualPortText.toIntOrNull())
+                            },
+                            enabled = pairingCode.length == 6,
+                        ) {
+                            Text("配对并启动")
+                        }
+                        OutlinedButton(onClick = onOpenDeveloperOptions) {
+                            Text(if (a11yAutoReadEnabled) "自动打开无线调试并获取配对码" else "去查看配对码", color = Color.White)
+                        }
+                    }
+                }
+
+                is AutoSetupState.Failed -> {
+                    Text(
+                        text = autoSetupState.message,
+                        color = Color(0xFFFCA5A5),
+                        fontSize = 13.sp,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = onStartAutoSetup) {
+                            Text("重试自动配置")
+                        }
+                        OutlinedButton(onClick = onResetAutoSetup) {
+                            Text("重置", color = Color.White)
+                        }
+                    }
+                }
+
+                is AutoSetupState.Success -> {
+                    Text(
+                        text = "配置成功：${autoSetupState.modeLabel}",
+                        color = Color(0xFF3DDC84),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(2.dp))
+            TextButton(onClick = onSwitchToManual) {
+                Text(
+                    text = "改用手动 Shizuku 引导",
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactInputBox(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color.White.copy(alpha = 0.10f))
+            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+            cursorBrush = SolidColor(Color(0xFF60A5FA)),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth(),
+            decorationBox = { inner ->
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        color = Color.White.copy(alpha = 0.45f),
+                        fontSize = 13.sp,
+                    )
+                }
+                inner()
+            },
         )
     }
 }

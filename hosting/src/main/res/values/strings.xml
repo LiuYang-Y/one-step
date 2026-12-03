@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="adb_pairing_a11y_label">One Step 无线调试配对助手</string>
+    <string name="adb_pairing_a11y_desc">仅在主动配对无线调试时自动读取系统弹窗中的 6 位配对码与端口，完成后自动停止扫描。</string>
+</resources>

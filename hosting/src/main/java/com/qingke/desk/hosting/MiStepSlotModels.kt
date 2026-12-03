@@ -1,5 +1,7 @@
 package com.qingke.desk.hosting
 
+import kotlin.math.roundToInt
+
 /**
  * 虚拟屏逻辑视口尺寸与像素密度规格。
  */
@@ -51,3 +53,32 @@ data class HostedSlotSnapshot(
     val hibernated: Boolean = false,
     val lastActiveAtMs: Long = 0L,
 )
+
+/**
+ * 根据窗口容器真实像素尺寸与宿主物理屏 DPI 动态计算 1:1 像素对齐的虚拟屏逻辑分辨率与密度。
+ */
+fun computeAdaptiveViewportSpec(
+    viewWidthPx: Int,
+    viewHeightPx: Int,
+    hostDensityDpi: Int = 420,
+): SlotViewportSpec {
+    val wPx = viewWidthPx.coerceAtLeast(1)
+    val hPx = viewHeightPx.coerceAtLeast(1)
+    val maxSide = maxOf(wPx, hPx)
+    val minSide = minOf(wPx, hPx)
+    val scale = when {
+        maxSide > 2560 -> 2560f / maxSide.toFloat()
+        minSide < 720 -> 720f / minSide.toFloat()
+        else -> 1f
+    }
+    val rawW = (wPx * scale).roundToInt().coerceIn(720, 2560)
+    val rawH = (hPx * scale).roundToInt().coerceIn(720, 2560)
+    val evenW = ((rawW + 1) / 2) * 2
+    val evenH = ((rawH + 1) / 2) * 2
+
+    val safeHostDpi = hostDensityDpi.coerceIn(160, 640)
+    val scaledDpi = (safeHostDpi * (evenW.toFloat() / wPx.toFloat())).roundToInt()
+    val maxDpiForMinWidth = ((evenW * 160f) / 360f).roundToInt().coerceAtLeast(160)
+    val finalDpi = scaledDpi.coerceAtMost(maxDpiForMinWidth).coerceIn(160, 640)
+    return SlotViewportSpec(logicalWidth = evenW, logicalHeight = evenH, densityDpi = finalDpi)
+}

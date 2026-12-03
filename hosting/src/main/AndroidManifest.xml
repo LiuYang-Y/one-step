@@ -9,6 +9,8 @@
     -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!--
      托管第三方应用需要的包可见性。
@@ -37,6 +39,30 @@
             android:exported="true"
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <provider
+            android:name=".EmbeddedShellProvider"
+            android:authorities="${applicationId}.embedded_shell"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false" />
+
+        <receiver
+            android:name=".adb.AdbPairingReplyReceiver"
+            android:exported="false" />
+
+        <service
+            android:name=".adb.AdbPairingAccessibilityService"
+            android:exported="false"
+            android:label="@string/adb_pairing_a11y_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/adb_pairing_accessibility_config" />
+        </service>
 
         <!--
          虚拟屏持有者。不导出：它只服务本应用，Surface 也只能由本进程传进来。

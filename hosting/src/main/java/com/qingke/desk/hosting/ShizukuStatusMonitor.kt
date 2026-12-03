@@ -33,13 +33,19 @@ class ShizukuStatusMonitor(context: Context) {
         refresh()
     }
 
+    private val embeddedListener: () -> Unit = {
+        refresh()
+    }
+
     fun start() {
         Shizuku.addRequestPermissionResultListener(listener)
+        EmbeddedShellBridge.addListener(embeddedListener)
         refresh()
     }
 
     fun stop() {
         Shizuku.removeRequestPermissionResultListener(listener)
+        EmbeddedShellBridge.removeListener(embeddedListener)
     }
 
     /** 重新现查一次。回到前台、点「重新检测」、授权结果回来都要调它。 */

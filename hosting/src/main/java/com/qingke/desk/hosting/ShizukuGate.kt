@@ -3,6 +3,7 @@ package com.qingke.desk.hosting
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import rikka.shizuku.Shizuku
 
 /**
@@ -47,6 +48,8 @@ object ShizukuGate {
     fun status(context: Context): ShizukuStatus {
         // debug 验收用的假状态优先。发布构建里它恒为 null（见 ShizukuDebugOverride）。
         ShizukuDebugOverride.read(context)?.let { return it }
+
+        if (EmbeddedShellBridge.isAlive()) return ShizukuStatus.READY
 
         if (!isInstalled(context)) return ShizukuStatus.NOT_INSTALLED
 
@@ -95,15 +98,36 @@ object ShizukuGate {
     }.getOrNull()
 
     /**
+     * 跳转到系统「开发者选项」界面（不可用时回退系统设置首页），方便用户开启无线调试。
+     */
+    fun developerOptionsIntent(context: Context): Intent {
+        val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (devIntent.resolveActivity(context.packageManager) != null) {
+            devIntent
+        } else {
+            Intent(Settings.ACTION_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+    }
+
+    /**
      * 服务端身份。只是给提示页用的展示信息 —— adb 与 root 两种模式的
      * 权限集合和"重启后要不要重新激活"不一样，值得让用户看见。
      */
-    fun describeIdentity(): String = runCatching {
-        val uid = Shizuku.getUid()
-        when {
-            uid == 0 -> "root"
-            uid == 2000 -> "adb（无线调试）"
-            else -> "uid=$uid"
+    fun describeIdentity(): String {
+        if (EmbeddedShellBridge.isAlive()) {
+            return "内置无线调试（shell / 免 Shizuku）"
         }
-    }.getOrDefault("未知")
+        return runCatching {
+            val uid = Shizuku.getUid()
+            when {
+                uid == 0 -> "root"
+                uid == 2000 -> "adb（无线调试）"
+                else -> "uid=$uid"
+            }
+        }.getOrDefault("未知")
+    }
 }

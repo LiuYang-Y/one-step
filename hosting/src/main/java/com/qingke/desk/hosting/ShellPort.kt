@@ -267,6 +267,15 @@ class ShellPort(
             if (cached.asBinder().isBinderAlive && cached.asBinder().pingBinder()) return@withLock cached
         }
 
+        // 优先复用内置无线调试启动的 UID 2000 HostShellService
+        EmbeddedShellBridge.getShell()?.let { embedded ->
+            shell = embedded
+            runCatching { embedded.setHostAppPackage(hostPackageName) }
+            runCatching { embedded.bindClientToken(clientAliveToken) }
+            HostLog.i("host shell bound via embedded wireless adb bridge")
+            return@withLock embedded
+        }
+
         // ServiceConnection 的回调要在有 Looper 的线程上投递，所以绑定动作放主线程做，
         // 结果用 Deferred 接回来，调用方仍停在 IO 上等。
         val boundService = withContext(Dispatchers.Main.immediate) {

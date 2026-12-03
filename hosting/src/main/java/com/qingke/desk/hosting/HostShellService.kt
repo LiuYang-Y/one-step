@@ -1,5 +1,6 @@
 package com.qingke.desk.hosting
 
+import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.AttributionSource
 import android.content.Context
@@ -90,7 +91,13 @@ class HostShellService : IHostShell.Stub {
     private val recentPullBackMs = ConcurrentHashMap<Int, Long>()
 
     @Volatile
-    private var hostAppPackage: String = "com.qingke.desk"
+    private var hostAppPackage: String = "com.qingke.onestep"
+
+    @Volatile
+    private var lastBackInjectAtMs: Long = 0L
+
+    @Volatile
+    private var atmMoveTaskToFrontMethod: Method? = null
 
     @Volatile
     private var boundClientToken: IBinder? = null
@@ -129,6 +136,24 @@ class HostShellService : IHostShell.Stub {
     private var keySetDisplayIdMethod: Method? = null
 
     private val inputInitAttempted = AtomicBoolean(false)
+
+    @Volatile
+    private var taskDisplayIdField: java.lang.reflect.Field? = null
+    private val taskDisplayIdLookupDone = AtomicBoolean(false)
+
+    @Volatile
+    private var wmServiceObj: Any? = null
+
+    @Volatile
+    private var wmSetDisplayImePolicyMethod: Method? = null
+    private val wmInitAttempted = AtomicBoolean(false)
+
+    private val pointerPropsCache = ThreadLocal.withInitial {
+        Array(MAX_POINTERS) { MotionEvent.PointerProperties() }
+    }
+    private val pointerCoordsCache = ThreadLocal.withInitial {
+        Array(MAX_POINTERS) { MotionEvent.PointerCoords() }
+    }
 
     private val containmentInitialized = AtomicBoolean(false)
     private val containmentExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -253,7 +278,9 @@ class HostShellService : IHostShell.Stub {
         )
 
         val targetRefreshRate = runCatching {
-            dm.getDisplay(Display.DEFAULT_DISPLAY)?.refreshRate?.coerceIn(60f, 144f) ?: 120f
+            val defaultDisp = dm.getDisplay(Display.DEFAULT_DISPLAY)
+            val maxSupported = defaultDisp?.supportedModes?.maxOfOrNull { it.refreshRate }
+            (maxSupported ?: defaultDisp?.refreshRate ?: 120f).coerceAtLeast(60f)
         }.getOrDefault(120f)
 
         var created: VirtualDisplay? = null
@@ -548,9 +575,20 @@ class HostShellService : IHostShell.Stub {
             val targetDisplay = hostedPackages[task.packageName]
             targetDisplay != null && targetDisplay > Display.DEFAULT_DISPLAY
         }
+        if (deskIdx == 1 && !allBelongToHosted && (System.currentTimeMillis() - lastBackInjectAtMs) <= 1200L) {
+            lastBackInjectAtMs = 0L
+            val hostTaskId = display0Tasks[deskIdx].taskId
+            bringHostTaskToFront(service, hostTaskId)
+            Log.i(TAG, "containment blocked HOME hijack after BACK -> restored $hostAppPackage (task=$hostTaskId)")
+            return
+        }
         if (!allBelongToHosted) return
 
         val now = System.currentTimeMillis()
+        if (recentPullBackMs.size > 64) {
+            val cutoff = now - PULL_BACK_COOLDOWN_MS * 10
+            recentPullBackMs.entries.removeIf { it.value < cutoff }
+        }
         // 自底向上依次拉回，确保最新打开的子页面（如朋友圈/视频详情/设置页）依然位于虚拟屏最顶层
         for (task in escapedTasks.asReversed()) {
             val targetDisplayId = hostedPackages[task.packageName] ?: continue
@@ -562,6 +600,33 @@ class HostShellService : IHostShell.Stub {
                 Log.i(TAG, "containment pulled escaped task=${task.taskId} (${task.packageName}) from display 0 -> display $targetDisplayId")
             }.onFailure { t ->
                 Log.w(TAG, "moveRootTaskToDisplay(${task.taskId} -> $targetDisplayId) failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+    }
+
+    private fun bringHostTaskToFront(service: Any, hostTaskId: Int) {
+        val moveToFront = atmMoveTaskToFrontMethod ?: service.javaClass.methods.firstOrNull { m ->
+            m.name == "moveTaskToFront" && m.parameterTypes.size >= 3
+        }?.also { atmMoveTaskToFrontMethod = it }
+
+        val moved = if (moveToFront != null) {
+            runCatching {
+                when (moveToFront.parameterTypes.size) {
+                    5 -> moveToFront.invoke(service, null, hostAppPackage, hostTaskId, 0, null)
+                    4 -> moveToFront.invoke(service, null, hostAppPackage, hostTaskId, 0)
+                    3 -> moveToFront.invoke(service, hostTaskId, 0, null)
+                    else -> null
+                }
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (!moved) {
+            runCatching {
+                Runtime.getRuntime().exec(
+                    arrayOf("/system/bin/am", "start", "-f", "0x10020000", "-n", "$hostAppPackage/com.qingke.desk.onestep.MainActivity"),
+                )
             }
         }
     }
@@ -589,23 +654,29 @@ class HostShellService : IHostShell.Stub {
     }
 
     private fun extractTaskDisplayId(info: ActivityManager.RunningTaskInfo): Int {
-        return runCatching {
-            val field = info.javaClass.getField("displayId")
-            field.getInt(info)
-        }.getOrElse {
-            runCatching {
-                var cls: Class<*>? = info.javaClass
-                while (cls != null) {
-                    val f = runCatching { cls.getDeclaredField("displayId") }.getOrNull()
-                    if (f != null) {
-                        f.isAccessible = true
-                        return@getOrElse f.getInt(info)
+        if (taskDisplayIdLookupDone.compareAndSet(false, true)) {
+            taskDisplayIdField = runCatching {
+                info.javaClass.getField("displayId")
+            }.getOrElse {
+                runCatching {
+                    var cls: Class<*>? = info.javaClass
+                    var found: java.lang.reflect.Field? = null
+                    while (cls != null) {
+                        val f = runCatching { cls.getDeclaredField("displayId") }.getOrNull()
+                        if (f != null) {
+                            f.isAccessible = true
+                            found = f
+                            break
+                        }
+                        cls = cls.superclass
                     }
-                    cls = cls.superclass
-                }
-                Display.DEFAULT_DISPLAY
-            }.getOrDefault(Display.DEFAULT_DISPLAY)
+                    found
+                }.getOrNull()
+            }
         }
+        return runCatching {
+            taskDisplayIdField?.getInt(info) ?: Display.DEFAULT_DISPLAY
+        }.getOrDefault(Display.DEFAULT_DISPLAY)
     }
 
     // ================================================================ 4. 实时触摸与按键注入（Binder InputManager）
@@ -657,19 +728,17 @@ class HostShellService : IHostShell.Stub {
 
         val safeDown = if (downTimeMs > 0L) downTimeMs else SystemClock.uptimeMillis()
         val safeEvent = eventTimeMs.coerceAtLeast(safeDown)
-        val props = Array(count) { i ->
-            MotionEvent.PointerProperties().apply {
-                id = pointerIds[i]
-                toolType = MotionEvent.TOOL_TYPE_FINGER
-            }
-        }
-        val coords = Array(count) { i ->
-            MotionEvent.PointerCoords().apply {
-                x = xs[i]
-                y = ys[i]
-                pressure = 1.0f
-                size = 1.0f
-            }
+        val props = pointerPropsCache.get()!!
+        val coords = pointerCoordsCache.get()!!
+        for (i in 0 until count) {
+            props[i].clear()
+            props[i].id = pointerIds[i]
+            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER
+            coords[i].clear()
+            coords[i].x = xs[i]
+            coords[i].y = ys[i]
+            coords[i].pressure = 1.0f
+            coords[i].size = 1.0f
         }
         val event = MotionEvent.obtain(
             safeDown,
@@ -699,15 +768,24 @@ class HostShellService : IHostShell.Stub {
 
     override fun setDisplayImePolicy(displayId: Int, imePolicy: Int): Boolean {
         if (displayId <= Display.DEFAULT_DISPLAY) return false
+        if (wmInitAttempted.compareAndSet(false, true)) {
+            runCatching {
+                val wmgClass = Class.forName("android.view.WindowManagerGlobal")
+                val wmService = wmgClass.getMethod("getWindowManagerService").invoke(null)
+                if (wmService != null) {
+                    wmServiceObj = wmService
+                    wmSetDisplayImePolicyMethod = wmService.javaClass.methods.firstOrNull { m ->
+                        m.name == "setDisplayImePolicy" &&
+                            m.parameterTypes.size == 2 &&
+                            m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                            m.parameterTypes[1] == Int::class.javaPrimitiveType
+                    }
+                }
+            }
+        }
+        val wmService = wmServiceObj ?: return false
+        val setPolicy = wmSetDisplayImePolicyMethod ?: return false
         return try {
-            val wmgClass = Class.forName("android.view.WindowManagerGlobal")
-            val wmService = wmgClass.getMethod("getWindowManagerService").invoke(null) ?: return false
-            val setPolicy = wmService.javaClass.methods.firstOrNull { m ->
-                m.name == "setDisplayImePolicy" &&
-                    m.parameterTypes.size == 2 &&
-                    m.parameterTypes[0] == Int::class.javaPrimitiveType &&
-                    m.parameterTypes[1] == Int::class.javaPrimitiveType
-            } ?: return false
             setPolicy.invoke(wmService, displayId, imePolicy)
             Log.i(TAG, "setDisplayImePolicy(d=$displayId, policy=$imePolicy) succeeded")
             true
@@ -719,14 +797,26 @@ class HostShellService : IHostShell.Stub {
 
     override fun injectKeyEvent(displayId: Int, keyCode: Int) {
         if (displayId <= Display.DEFAULT_DISPLAY) return
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            lastBackInjectAtMs = System.currentTimeMillis()
+        }
         ensureInputInjectorReady()
-        val im = inputManagerObj ?: return
-        val inject = injectInputEventMethod ?: return
+        val im = inputManagerObj
+        val inject = injectInputEventMethod
+        val setDisp = keySetDisplayIdMethod
+        if (im == null || inject == null || setDisp == null) {
+            runCatching {
+                Runtime.getRuntime().exec(arrayOf("/system/bin/input", "-d", displayId.toString(), "keyevent", keyCode.toString()))
+            }.onFailure { t ->
+                Log.w(TAG, "fallback input keyevent(d=$displayId, key=$keyCode) failed: ${t.javaClass.simpleName}")
+            }
+            return
+        }
         val now = SystemClock.uptimeMillis()
         for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
             val event = KeyEvent(now, now, action, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
             runCatching {
-                keySetDisplayIdMethod?.invoke(event, displayId)
+                setDisp.invoke(event, displayId)
                 inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC)
             }.onFailure { t ->
                 Log.w(TAG, "injectKeyEvent(d=$displayId, key=$keyCode) failed: ${t.javaClass.simpleName}")
@@ -736,6 +826,7 @@ class HostShellService : IHostShell.Stub {
 
     private fun ensureInputInjectorReady() {
         if (!inputInitAttempted.compareAndSet(false, true)) return
+        unlockHiddenApis()
         try {
             // Android 14+ 使用 InputManagerGlobal.getInstance()，旧版回退 InputManager.getInstance()
             val imInstance = runCatching {
@@ -768,7 +859,7 @@ class HostShellService : IHostShell.Stub {
 
             Log.i(
                 TAG,
-                "InputInjector ready: im=${inputManagerObj?.javaClass?.simpleName} inject=${injectInputEventMethod != null} setDisplayId=${motionSetDisplayIdMethod != null}",
+                "InputInjector ready: im=${inputManagerObj?.javaClass?.simpleName} inject=${injectInputEventMethod != null} setDisplayId=${motionSetDisplayIdMethod != null} keySetDisplayId=${keySetDisplayIdMethod != null}",
             )
         } catch (t: Throwable) {
             Log.w(TAG, "ensureInputInjectorReady failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -952,6 +1043,7 @@ class HostShellService : IHostShell.Stub {
      * 通过 `AudioPolicy + AudioMix(ROUTE_FLAG_LOOP_BACK)` 动态注册 48kHz 立体声系统回环混音，
      * 并用归属 `com.android.shell` 的 `AttributionSource` 创建 `AudioRecord` 捕获音频，零弹窗、真有声。
      */
+    @SuppressLint("MissingPermission")
     private fun buildAudioPolicyLoopbackRecord(
         sampleRate: Int,
         channelCount: Int,
@@ -1120,6 +1212,7 @@ class HostShellService : IHostShell.Stub {
         return null
     }
 
+    @SuppressLint("MissingPermission", "WrongConstant")
     private fun buildRemoteSubmixRecord(
         sampleRate: Int,
         channelCount: Int,

@@ -168,12 +168,20 @@ class VdHostController(
         withService(slotId = slotId) { it.setSlotAspect(slotId, aspect) }
     }
 
+    fun updateSlotViewport(slotId: String, spec: SlotViewportSpec) {
+        withService(slotId = slotId) { it.updateSlotViewport(slotId, spec) }
+    }
+
     fun updateViewportSpec(aspect: SlotAspect, spec: SlotViewportSpec) {
         withService { it.updateViewportSpec(aspect, spec) }
     }
 
     fun touchSlot(slotId: String) {
         service?.touchSlot(slotId)
+    }
+
+    fun wakeSlot(slotId: String) {
+        withService(slotId = slotId) { it.wakeSlot(slotId) }
     }
 
     fun closeSlot(slotId: String) {
@@ -208,10 +216,6 @@ class VdHostController(
         service?.injectSlotMultiTouch(slotId, action, pointerCount, pointerIds, xs, ys, downTimeMs, eventTimeMs)
     }
 
-    fun commitTextToSlot(slotId: String, text: String, pressEnter: Boolean = false) {
-        service?.commitTextToSlot(slotId, text, pressEnter)
-    }
-
     fun injectSlotTap(slotId: String, x: Int, y: Int) {
         service?.injectSlotTap(slotId, x, y)
     }
@@ -222,6 +226,10 @@ class VdHostController(
 
     fun injectSlotKey(slotId: String, code: Int) {
         service?.injectSlotKey(slotId, code)
+    }
+
+    fun injectSlotBackOrDetectExit(slotId: String, onAppExited: () -> Unit) {
+        service?.injectSlotBackOrDetectExit(slotId, onAppExited)
     }
 
     fun execShellAction(command: String, onResult: (ShellResult) -> Unit = {}) {

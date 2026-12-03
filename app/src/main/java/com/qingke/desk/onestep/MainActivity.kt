@@ -16,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +35,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.qingke.desk.hosting.ShizukuGate
 import com.qingke.desk.hosting.ShizukuStatusMonitor
 import com.qingke.desk.hosting.VdHostController
+import com.qingke.desk.hosting.adb.AdbPairingAccessibilityService
+import com.qingke.desk.hosting.adb.AutoSetupState
+import com.qingke.desk.hosting.adb.ShizukuAutoSetup
 import com.qingke.desk.hosting.ui.ShizukuGuideScreen
 import com.qingke.desk.shell.AppCenterPage
 
@@ -57,6 +61,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         applyImmersiveSystemBars()
+        requestMaxRefreshRate()
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -65,9 +70,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        requestMaxRefreshRate()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyImmersiveSystemBars()
+        if (hasFocus) {
+            applyImmersiveSystemBars()
+            requestMaxRefreshRate()
+        }
+    }
+
+    private fun requestMaxRefreshRate() {
+        runCatching {
+            @Suppress("DEPRECATION")
+            val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                windowManager.defaultDisplay
+            } ?: return
+            val activeMode = currentDisplay.mode ?: return
+            val bestMode = currentDisplay.supportedModes
+                .filter { it.physicalWidth == activeMode.physicalWidth && it.physicalHeight == activeMode.physicalHeight }
+                .maxByOrNull { it.refreshRate } ?: return
+            val attrs = window.attributes
+            if (attrs.preferredDisplayModeId != bestMode.modeId || attrs.preferredRefreshRate != bestMode.refreshRate) {
+                attrs.preferredDisplayModeId = bestMode.modeId
+                attrs.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = attrs
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                runCatching { window.frameRateBoostOnTouchEnabled = true }
+                runCatching { window.decorView.requestedFrameRate = bestMode.refreshRate }
+            }
+        }
     }
 
     private fun applyImmersiveSystemBars() {
@@ -87,19 +125,30 @@ private fun OneStepStandaloneRoot() {
     val shizukuMonitor = remember(appContext) { ShizukuStatusMonitor(appContext) }
     val shizukuStatus by shizukuMonitor.state.collectAsState()
     val vdController = remember(appContext) { VdHostController(appContext) }
+    val autoSetup = remember(appContext) { ShizukuAutoSetup(appContext) }
+    val autoSetupState by autoSetup.state.collectAsState()
+    val discoveredPorts by autoSetup.ports.collectAsState()
+    val a11yAutoReadEnabled by autoSetup.a11yEnabled.collectAsState()
 
     DisposableEffect(shizukuMonitor) {
         shizukuMonitor.start()
         onDispose { shizukuMonitor.stop() }
     }
+    DisposableEffect(autoSetup) {
+        onDispose { autoSetup.close() }
+    }
     DisposableEffect(vdController) {
-        onDispose { vdController.destroy() }
+        onDispose {
+            vdController.stopHosting()
+            vdController.destroy()
+        }
     }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 shizukuMonitor.refresh()
                 vdController.refresh()
+                autoSetup.refreshA11yStatus()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -112,15 +161,23 @@ private fun OneStepStandaloneRoot() {
         { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
     }
 
+    LaunchedEffect(autoSetupState) {
+        if (autoSetupState is AutoSetupState.Success) {
+            shizukuMonitor.refresh()
+            vdController.refresh()
+            showToast("托管服务已就绪")
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
-                Brush.linearGradient(
+                Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFF070C18),
-                        Color(0xFF0E1B33),
-                        Color(0xFF091224),
+                        Color(0xFF050A14).copy(alpha = 0.42f),
+                        Color(0xFF091224).copy(alpha = 0.28f),
+                        Color(0xFF050A14).copy(alpha = 0.48f),
                     ),
                 ),
             ),
@@ -143,14 +200,27 @@ private fun OneStepStandaloneRoot() {
                     }
                 },
                 onExit = { showShizukuGuide = false },
+                autoSetupState = autoSetupState,
+                discoveredPairingPort = discoveredPorts.pairingPort,
+                a11yAutoReadEnabled = a11yAutoReadEnabled,
+                onStartAutoSetup = { autoSetup.startAutoSetup() },
+                onSubmitPairingCode = { code, port -> autoSetup.submitPairingCode(code, port) },
+                onOpenDeveloperOptions = {
+                    autoSetup.armAutoNavigationToPairing()
+                    runCatching { context.startActivity(ShizukuGate.developerOptionsIntent(context)) }
+                        .onFailure { showToast("无法打开系统设置，请手动前往开发者选项") }
+                },
+                onOpenAccessibilitySettings = {
+                    runCatching { context.startActivity(AdbPairingAccessibilityService.openSettingsIntent()) }
+                        .onFailure { showToast("无法打开无障碍设置，请手动前往") }
+                },
+                onResetAutoSetup = { autoSetup.reset() },
             )
         } else {
             AppCenterPage(
                 shizukuStatus = shizukuStatus,
                 vdController = vdController,
                 onOpenShizukuGuide = { showShizukuGuide = true },
-                onOpenSplitCockpit = { showToast("提示：可点击顶部「＋」或底部/侧边副窗同屏多开") },
-                onOpenControlCenter = { showShizukuGuide = true },
                 onMessage = showToast,
                 modifier = Modifier.fillMaxSize(),
             )
