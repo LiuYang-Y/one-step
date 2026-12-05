@@ -42,6 +42,10 @@ internal class LocalAdbKeyStore(storageDir: File) {
         val generated = generateIdentity()
         keyFile.parentFile?.mkdirs()
         keyFile.writeBytes(generated.privateKey.encoded)
+        keyFile.setReadable(false, false)
+        keyFile.setReadable(true, true)
+        keyFile.setWritable(false, false)
+        keyFile.setWritable(true, true)
         certFile.writeBytes(generated.certificate.encoded)
         return generated
     }
@@ -61,6 +65,7 @@ internal class LocalAdbKeyStore(storageDir: File) {
 
     companion object {
         private const val VALIDITY_MS = 10L * 365 * 24 * 60 * 60 * 1000L
+        private const val CLOCK_SKEW_GRACE_MS = 24L * 60 * 60 * 1000L
 
         internal fun generateIdentity(): AdbIdentity {
             val kpg = KeyPairGenerator.getInstance("RSA")
@@ -68,6 +73,7 @@ internal class LocalAdbKeyStore(storageDir: File) {
             val keyPair = kpg.generateKeyPair()
 
             val now = Date()
+            val notBefore = Date(now.time - CLOCK_SKEW_GRACE_MS)
             val notAfter = Date(now.time + VALIDITY_MS)
             val serial = BigInteger(64, SecureRandom()).abs().max(BigInteger.ONE)
 
@@ -85,8 +91,8 @@ internal class LocalAdbKeyStore(storageDir: File) {
                 byteArrayOf(0x05, 0x00), // NULL
             )
             val validity = derSequence(
-                derUtcTime(now),
-                derUtcTime(notAfter),
+                derTime(notBefore),
+                derTime(notAfter),
             )
             val tbsCertificate = derSequence(
                 derExplicitTag(0, derInteger(BigInteger.valueOf(2))), // v3
@@ -130,11 +136,21 @@ internal class LocalAdbKeyStore(storageDir: File) {
         private fun derUtf8String(text: String): ByteArray =
             derTag(0x0C, text.toByteArray(StandardCharsets.UTF_8))
 
-        private fun derUtcTime(date: Date): ByteArray {
-            val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
+        private fun derTime(date: Date): ByteArray {
+            val cal = java.util.Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US).apply {
+                time = date
             }
-            return derTag(0x17, fmt.format(date).toByteArray(StandardCharsets.US_ASCII))
+            return if (cal.get(java.util.Calendar.YEAR) >= 2050) {
+                val fmt = SimpleDateFormat("yyyyMMddHHmmss'Z'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+                derTag(0x18, fmt.format(date).toByteArray(StandardCharsets.US_ASCII))
+            } else {
+                val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+                derTag(0x17, fmt.format(date).toByteArray(StandardCharsets.US_ASCII))
+            }
         }
 
         private fun derOid(arcs: IntArray): ByteArray {

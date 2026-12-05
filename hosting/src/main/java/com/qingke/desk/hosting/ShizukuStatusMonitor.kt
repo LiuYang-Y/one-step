@@ -21,7 +21,9 @@ class ShizukuStatusMonitor(context: Context) {
 
     private val appContext = context.applicationContext
 
-    private val _state = MutableStateFlow(ShizukuGate.status(appContext))
+    private val _state = MutableStateFlow(
+        if (EmbeddedShellBridge.isAlive()) ShizukuStatus.READY else ShizukuStatus.NOT_RUNNING,
+    )
     val state: StateFlow<ShizukuStatus> = _state.asStateFlow()
 
     /**
@@ -37,14 +39,28 @@ class ShizukuStatusMonitor(context: Context) {
         refresh()
     }
 
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        HostLog.i("shizuku binder received")
+        refresh()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        HostLog.w("shizuku binder dead")
+        refresh()
+    }
+
     fun start() {
         Shizuku.addRequestPermissionResultListener(listener)
+        Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+        Shizuku.addBinderDeadListener(binderDeadListener)
         EmbeddedShellBridge.addListener(embeddedListener)
-        refresh()
+        Thread({ refresh() }, "shizuku-status-init").start()
     }
 
     fun stop() {
         Shizuku.removeRequestPermissionResultListener(listener)
+        Shizuku.removeBinderReceivedListener(binderReceivedListener)
+        Shizuku.removeBinderDeadListener(binderDeadListener)
         EmbeddedShellBridge.removeListener(embeddedListener)
     }
 

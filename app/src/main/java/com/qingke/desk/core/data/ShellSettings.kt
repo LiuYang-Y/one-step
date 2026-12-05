@@ -19,6 +19,8 @@ object ShellSettings {
     private const val KEY_MISTEP_PINNED_APPS = "mistep_pinned_apps"
     private const val KEY_MISTEP_SUB_SLOTS = "mistep_sub_slots"
     private const val KEY_MISTEP_SIDE_SLOT = "mistep_side_slot"
+    private const val KEY_MISTEP_EDGE_INDEX_ENABLED = "mistep_edge_index_enabled"
+    private const val KEY_MISTEP_EDGE_INDEX_SIDE = "mistep_edge_index_side"
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -77,5 +79,23 @@ object ShellSettings {
             if (serializedSlot.isNullOrBlank()) remove(KEY_MISTEP_SIDE_SLOT)
             else putString(KEY_MISTEP_SIDE_SLOT, serializedSlot)
         }.apply()
+    }
+
+    fun miStepEdgeIndexEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_MISTEP_EDGE_INDEX_ENABLED, true)
+
+    fun setMiStepEdgeIndexEnabled(context: Context, enabled: Boolean): Boolean {
+        prefs(context).edit().putBoolean(KEY_MISTEP_EDGE_INDEX_ENABLED, enabled).apply()
+        return enabled
+    }
+
+    fun miStepEdgeIndexSide(context: Context): SidebarSide {
+        val raw = prefs(context).getString(KEY_MISTEP_EDGE_INDEX_SIDE, SidebarSide.RIGHT.name)
+        return if (raw == SidebarSide.LEFT.name) SidebarSide.LEFT else SidebarSide.RIGHT
+    }
+
+    fun setMiStepEdgeIndexSide(context: Context, side: SidebarSide): SidebarSide {
+        prefs(context).edit().putString(KEY_MISTEP_EDGE_INDEX_SIDE, side.name).apply()
+        return side
     }
 }

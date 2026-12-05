@@ -22,13 +22,23 @@ class AdbPairingAccessibilityService : AccessibilityService() {
         val navActive = now <= autoNavUntilMs
         if (!isCaptureArmed && !navActive) return
 
-        val roots = listOfNotNull(rootInActiveWindow, event?.source)
+        val selfPkg = packageName
+        val roots = LinkedHashSet<AccessibilityNodeInfo>()
+        runCatching {
+            windows?.forEach { window ->
+                val wRoot = window.root ?: return@forEach
+                if (wRoot.packageName?.toString() != selfPkg) {
+                    roots.add(wRoot)
+                }
+            }
+        }
+        rootInActiveWindow?.takeIf { it.packageName?.toString() != selfPkg }?.let { roots.add(it) }
+        event?.source?.takeIf { it.packageName?.toString() != selfPkg }?.let { roots.add(it) }
         if (roots.isEmpty()) return
 
-        val texts = ArrayList<String>(32)
-        val visited = intArrayOf(0)
+        val texts = ArrayList<String>(48)
         for (root in roots) {
-            collectTexts(root, texts, visited)
+            collectTexts(root, texts, intArrayOf(0))
         }
 
         val extracted = PairingCodeExtractor.extract(texts)
@@ -37,8 +47,8 @@ class AdbPairingAccessibilityService : AccessibilityService() {
             if (key != lastDeliveredKey) {
                 lastDeliveredKey = key
                 disarmAll()
-                HostLog.i("A11y detected wireless pairing code (port=${extracted.port})")
-                onPairingDetected?.invoke(extracted.code, extracted.port)
+                HostLog.i("A11y detected wireless pairing code (port=${extracted.port}, host=${extracted.host})")
+                onPairingDetected?.invoke(extracted.code, extracted.port, extracted.host)
             }
             return
         }
@@ -46,7 +56,9 @@ class AdbPairingAccessibilityService : AccessibilityService() {
         if (!navActive) return
         if (now - lastNavActionMs < NAV_THROTTLE_MS) return
 
-        val root = rootInActiveWindow ?: return
+        val root = rootInActiveWindow?.takeIf { it.packageName?.toString() != selfPkg }
+            ?: roots.firstOrNull()
+            ?: return
         val intent = PairingNavAction.decide(texts)
         val acted = when (intent) {
             PairingNavIntent.CLICK_PAIR_WITH_CODE ->
@@ -116,12 +128,21 @@ class AdbPairingAccessibilityService : AccessibilityService() {
     }
 
     private fun clickUncheckedSwitch(root: AccessibilityNodeInfo): Boolean {
-        val node = findNode(root, intArrayOf(0)) { n ->
+        val switchNode = findNode(root, intArrayOf(0)) { n ->
             val cls = n.className?.toString().orEmpty()
-            val isSwitch = cls.contains("Switch", ignoreCase = true) || cls.contains("CheckBox", ignoreCase = true)
+            val isSwitch = cls.contains("Switch", ignoreCase = true) ||
+                cls.contains("Toggle", ignoreCase = true) ||
+                cls.contains("CheckBox", ignoreCase = true)
             isSwitch && n.isCheckable && !n.isChecked
+        } ?: findNode(root, intArrayOf(0)) { n ->
+            n.isCheckable && !n.isChecked
         } ?: return false
-        return clickClickableAncestor(node)
+        if (switchNode.isClickable && switchNode.isEnabled &&
+            switchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        ) {
+            return true
+        }
+        return clickClickableAncestor(switchNode)
     }
 
     private fun scrollFirstContainer(root: AccessibilityNodeInfo): Boolean {
@@ -158,15 +179,15 @@ class AdbPairingAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val MAX_NODES = 200
+        private const val MAX_NODES = 500
         private const val NAV_THROTTLE_MS = 450L
-        private const val MAX_SCROLL_COUNT = 10
+        private const val MAX_SCROLL_COUNT = 20
 
         @Volatile
         var isCaptureArmed: Boolean = false
 
         @Volatile
-        var onPairingDetected: ((code: String, port: Int?) -> Unit)? = null
+        var onPairingDetected: ((code: String, port: Int?, host: String?) -> Unit)? = null
 
         @Volatile
         private var autoNavUntilMs: Long = 0L

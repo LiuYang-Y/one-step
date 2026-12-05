@@ -51,4 +51,20 @@ class PairingCodeExtractorTest {
         )
         assertNull(result)
     }
+
+    @Test
+    fun extractsIpv6AndHyphenatedCode() {
+        val result = PairingCodeExtractor.extract(
+            listOf(
+                "与设备配对",
+                "WLAN 配对码",
+                "482-910",
+                "[fe80::1%wlan0]:41235",
+            ),
+        )
+        assertNotNull(result)
+        assertEquals("482910", result!!.code)
+        assertEquals(41235, result.port)
+        assertEquals("fe80::1", result.host)
+    }
 }

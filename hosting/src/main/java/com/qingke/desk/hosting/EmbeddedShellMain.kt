@@ -1,6 +1,7 @@
 package com.qingke.desk.hosting
 
 import android.content.AttributionSource
+import android.content.Context
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -31,6 +32,7 @@ object EmbeddedShellMain {
         val hostPackage = args[0]
         val authority = args[1]
         val token = args[2]
+        val userId = args.getOrNull(3)?.toIntOrNull() ?: 0
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
@@ -40,10 +42,15 @@ object EmbeddedShellMain {
         @Suppress("DEPRECATION")
         Looper.prepareMainLooper()
 
-        val service = HostShellService()
+        val systemContext = prepareSystemContext()
+        val service = if (systemContext != null) {
+            HostShellService(systemContext)
+        } else {
+            HostShellService()
+        }
         service.setHostAppPackage(hostPackage)
 
-        val delivered = deliverBinderToHost(hostPackage, authority, token, service.asBinder())
+        val delivered = deliverBinderToHost(hostPackage, authority, token, userId, service.asBinder())
         if (!delivered) {
             System.err.println("EmbeddedShellMain: failed to deliver binder to $authority")
             System.err.flush()
@@ -55,10 +62,37 @@ object EmbeddedShellMain {
         Looper.loop()
     }
 
+    private fun prepareSystemContext(): Context? {
+        return runCatching {
+            val atClass = Class.forName("android.app.ActivityThread")
+            var activityThread = atClass.getMethod("currentActivityThread").invoke(null)
+            if (activityThread == null) {
+                activityThread = runCatching {
+                    val ctor = atClass.getDeclaredConstructor().apply { isAccessible = true }
+                    val instance = ctor.newInstance()
+                    atClass.getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }.set(null, instance)
+                    runCatching {
+                        atClass.getDeclaredField("mSystemThread").apply { isAccessible = true }.setBoolean(instance, true)
+                    }
+                    instance
+                }.getOrNull() ?: runCatching {
+                    atClass.getMethod("systemMain").invoke(null)
+                }.getOrNull()
+            }
+            activityThread?.let {
+                atClass.getMethod("getSystemContext").invoke(it) as? Context
+            }
+        }.onFailure { t ->
+            System.err.println("prepareSystemContext failed: ${t.javaClass.simpleName}: ${t.message}")
+            System.err.flush()
+        }.getOrNull()
+    }
+
     private fun deliverBinderToHost(
         hostPackage: String,
         authority: String,
         token: String,
+        userId: Int,
         serviceBinder: IBinder,
     ): Boolean {
         return try {
@@ -67,7 +101,9 @@ object EmbeddedShellMain {
                 return false
             }
             val binderToken = Binder()
-            val holder = getContentProviderExternal(am, authority, binderToken) ?: run {
+            val holder = getContentProviderExternal(am, authority, binderToken, userId)
+                ?: (if (userId != 0) getContentProviderExternal(am, authority, binderToken, 0) else null)
+                ?: run {
                 System.err.println("EmbeddedShellMain: getContentProviderExternal($authority) returned null")
                 return false
             }
@@ -116,14 +152,14 @@ object EmbeddedShellMain {
         }.getOrNull()
     }
 
-    private fun getContentProviderExternal(am: Any, authority: String, token: IBinder): Any? {
+    private fun getContentProviderExternal(am: Any, authority: String, token: IBinder, userId: Int): Any? {
         val methods = am.javaClass.methods.filter { it.name == "getContentProviderExternal" }
         for (m in methods.sortedBy { it.parameterTypes.size }) {
             val params = m.parameterTypes
             try {
                 val res = when (params.size) {
-                    4 -> m.invoke(am, authority, 0, token, "*cmd*")
-                    3 -> m.invoke(am, authority, 0, token)
+                    4 -> m.invoke(am, authority, userId, token, "*cmd*")
+                    3 -> m.invoke(am, authority, userId, token)
                     else -> null
                 }
                 if (res != null) return res
@@ -145,7 +181,18 @@ object EmbeddedShellMain {
         extras: Bundle,
     ): Bundle? {
         val method = EmbeddedShellProvider.METHOD_DELIVER_BINDER
-        val callMethods = provider.javaClass.methods.filter { it.name == "call" }
+        val callMethods = provider.javaClass.methods
+            .filter { it.name == "call" }
+            .sortedBy { m ->
+                val p = m.parameterTypes
+                when {
+                    p.size == 5 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && p[0] == AttributionSource::class.java -> 0
+                    p.size == 6 && p[0] == String::class.java -> 1
+                    p.size == 5 && p[0] == String::class.java -> 2
+                    p.size == 4 && p[0] == String::class.java -> 3
+                    else -> 4
+                }
+            }
         for (m in callMethods) {
             val params = m.parameterTypes
             try {

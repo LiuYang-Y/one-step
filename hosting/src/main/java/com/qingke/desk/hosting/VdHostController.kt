@@ -53,6 +53,7 @@ class VdHostController(
 
     private var pendingAttach: AttachRequest? = null
     private val pendingSlotActions = ArrayDeque<PendingSlotAction>()
+    private val cachedViewportSpecs = mutableMapOf<SlotAspect, SlotViewportSpec>()
 
     private val _state = MutableStateFlow<HostState>(HostState.Idle)
     val state: StateFlow<HostState> = _state.asStateFlow()
@@ -95,6 +96,9 @@ class VdHostController(
                 pendingAttach?.let {
                     pendingAttach = null
                     svc.attach(it.surface, it.width, it.height, it.densityDpi)
+                }
+                for ((aspect, spec) in cachedViewportSpecs) {
+                    svc.updateViewportSpec(aspect, spec)
                 }
                 while (pendingSlotActions.isNotEmpty()) {
                     val pending = pendingSlotActions.removeFirst()
@@ -173,7 +177,8 @@ class VdHostController(
     }
 
     fun updateViewportSpec(aspect: SlotAspect, spec: SlotViewportSpec) {
-        withService { it.updateViewportSpec(aspect, spec) }
+        cachedViewportSpecs[aspect] = spec
+        service?.updateViewportSpec(aspect, spec)
     }
 
     fun touchSlot(slotId: String) {
@@ -185,10 +190,12 @@ class VdHostController(
     }
 
     fun closeSlot(slotId: String) {
+        pendingSlotActions.removeAll { it.slotId == slotId }
         service?.closeSlot(slotId)
     }
 
     fun closeAllSlots() {
+        pendingSlotActions.removeAll { it.slotId != null }
         service?.closeAllSlots()
     }
 

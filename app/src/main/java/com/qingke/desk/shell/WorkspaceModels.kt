@@ -93,11 +93,13 @@ internal object AppIconCache {
 @Composable
 internal fun rememberAppIcon(packageName: String, activityName: String): ImageBitmap? {
     val context = LocalContext.current.applicationContext
-    val cached = AppIconCache.get(packageName, activityName)
-    val icon by produceState<ImageBitmap?>(initialValue = cached, packageName, activityName) {
-        if (value == null) {
-            value = AppIconCache.load(context, packageName, activityName)
-        }
+    val icon by produceState<ImageBitmap?>(
+        initialValue = AppIconCache.get(packageName, activityName),
+        packageName,
+        activityName,
+    ) {
+        val cached = AppIconCache.get(packageName, activityName)
+        value = cached ?: AppIconCache.load(context, packageName, activityName)
     }
     return icon
 }
@@ -129,25 +131,6 @@ internal fun launchNativeFreeform(context: Context, target: HostTarget): Boolean
         context.startActivity(intent, options.toBundle())
         true
     }.getOrDefault(false)
-}
-
-internal fun launchFullscreenDirect(
-    context: Context,
-    target: HostTarget,
-    onMessage: ((String) -> Unit)?,
-) {
-    val ok = runCatching {
-        val intent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_LAUNCHER)
-            component = ComponentName(target.packageName, target.activityName)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
-        true
-    }.getOrDefault(false)
-    if (!ok) {
-        onMessage?.invoke("无法打开 ${target.label}")
-    }
 }
 
 internal suspend fun loadInstalledApps(context: Context): List<InstalledLauncherApp> =
@@ -207,6 +190,8 @@ internal suspend fun loadInstalledApps(context: Context): List<InstalledLauncher
             .toList()
     }
 
+private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+
 private val hanLatinTransliterator: Any? by lazy {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         runCatching {
@@ -230,7 +215,7 @@ internal fun computePinyinIndex(label: String): Triple<Char, String, String> {
 
     val fullBuilder = StringBuilder()
     val initialsBuilder = StringBuilder()
-    for (token in latin.lowercase().split(Regex("[^a-z0-9]+"))) {
+    for (token in latin.lowercase().split(NON_ALNUM_REGEX)) {
         if (token.isNotEmpty()) {
             fullBuilder.append(token)
             initialsBuilder.append(token[0])

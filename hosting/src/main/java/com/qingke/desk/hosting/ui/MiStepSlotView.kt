@@ -20,7 +20,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -38,6 +37,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qingke.desk.hosting.BlockReason
 import com.qingke.desk.hosting.HostState
 import com.qingke.desk.hosting.SlotAspect
@@ -67,6 +67,7 @@ fun MiStepSlotView(
     slotId: String,
     aspect: SlotAspect,
     interactive: Boolean,
+    touchEnabled: Boolean = true,
     onTapCard: (() -> Unit)? = null,
     onSwipeOutDismiss: (() -> Unit)? = null,
     onOpenShizukuGuide: (() -> Unit)? = null,
@@ -76,11 +77,12 @@ fun MiStepSlotView(
     val initialSnapshot = remember(controller, slotId) { controller.slotsState.value[slotId] }
     val snapshotState by remember(controller, slotId) {
         controller.slotsState.map { it[slotId] }.distinctUntilChanged()
-    }.collectAsState(initial = initialSnapshot)
+    }.collectAsStateWithLifecycle(initialValue = initialSnapshot)
     val snapshot = snapshotState
     val viewport: SlotViewportSpec = snapshot?.viewport ?: aspect.defaultSpec()
 
     val currentInteractive by rememberUpdatedState(interactive)
+    val currentTouchEnabled by rememberUpdatedState(touchEnabled)
     val currentViewport by rememberUpdatedState(viewport)
     val currentOnTapCard by rememberUpdatedState(onTapCard)
     val currentOnSwipeOut by rememberUpdatedState(onSwipeOutDismiss)
@@ -185,6 +187,7 @@ fun MiStepSlotView(
                                         s.setFrameRate(maxFps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
                                     }
                                 }
+                                surfaceHolder[0]?.release()
                                 surfaceHolder[0] = s
                                 controller.attachSlotSurface(slotId, token, s)
                             }
@@ -208,6 +211,17 @@ fun MiStepSlotView(
                             }
 
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                val now = SystemClock.uptimeMillis()
+                                controller.injectSlotMultiTouch(
+                                    slotId = slotId,
+                                    action = MotionEvent.ACTION_CANCEL,
+                                    pointerCount = 1,
+                                    pointerIds = intArrayOf(0),
+                                    xs = floatArrayOf(0f),
+                                    ys = floatArrayOf(0f),
+                                    downTimeMs = now,
+                                    eventTimeMs = now,
+                                )
                                 controller.detachSlotSurface(slotId, token)
                                 surfaceHolder[0]?.release()
                                 surfaceHolder[0] = null
@@ -263,26 +277,13 @@ fun MiStepSlotView(
                         }
 
                         fun dispatchMultiTouch(view: android.view.View, event: MotionEvent) {
-                            val count = event.pointerCount.coerceIn(1, 10)
-                            if (count == 1) {
-                                val masked = event.actionMasked
-                                if (masked == MotionEvent.ACTION_DOWN ||
-                                    masked == MotionEvent.ACTION_MOVE ||
-                                    masked == MotionEvent.ACTION_UP ||
-                                    masked == MotionEvent.ACTION_CANCEL
-                                ) {
-                                    mapToVirtualDisplay(view, event.getX(0), event.getY(0))
-                                    controller.injectSlotTouch(
-                                        slotId = slotId,
-                                        action = event.action,
-                                        x = outMappedX,
-                                        y = outMappedY,
-                                        downTimeMs = event.downTime,
-                                        eventTimeMs = event.eventTime,
-                                    )
-                                    return
-                                }
+                            val masked = event.actionMasked
+                            if ((masked == MotionEvent.ACTION_POINTER_DOWN || masked == MotionEvent.ACTION_POINTER_UP) &&
+                                event.actionIndex >= 10
+                            ) {
+                                return
                             }
+                            val count = event.pointerCount.coerceIn(1, 10)
                             for (i in 0 until count) {
                                 touchIds[i] = event.getPointerId(i)
                                 mapToVirtualDisplay(view, event.getX(i), event.getY(i))
@@ -302,6 +303,7 @@ fun MiStepSlotView(
                         }
 
                         setOnTouchListener { view, event ->
+                            if (!currentTouchEnabled) return@setOnTouchListener false
                             val ptrIdx = event.actionIndex.coerceIn(0, (event.pointerCount - 1).coerceAtLeast(0))
                             when (event.actionMasked) {
                                 MotionEvent.ACTION_DOWN -> {

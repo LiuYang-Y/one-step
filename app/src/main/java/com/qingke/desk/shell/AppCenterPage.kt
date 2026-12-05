@@ -9,6 +9,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,11 +32,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import com.qingke.desk.core.data.ShellSettings
 import com.qingke.desk.core.ui.DeskMotion
@@ -57,6 +62,7 @@ fun AppCenterPage(
     onOpenShizukuGuide: () -> Unit,
     onMessage: ((String) -> Unit)?,
     modifier: Modifier = Modifier,
+    onInitialAppsReady: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val appContext = context.applicationContext
@@ -69,6 +75,9 @@ fun AppCenterPage(
 
     LaunchedEffect(appRefreshNonce) {
         rawApps = loadInstalledApps(context)
+        if (appRefreshNonce == 0) {
+            onInitialAppsReady?.invoke()
+        }
     }
 
     DisposableEffect(appContext) {
@@ -83,7 +92,6 @@ fun AppCenterPage(
         }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
-            addAction(Intent.ACTION_PACKAGE_REMOVED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
             addAction(Intent.ACTION_PACKAGE_REPLACED)
             addDataScheme("package")
@@ -122,10 +130,19 @@ fun AppCenterPage(
     var mainOnRight by remember { mutableStateOf(ShellSettings.miStepMainOnRight(context)) }
     var infiniteWindows by remember { mutableStateOf(ShellSettings.miStepInfiniteWindows(context)) }
     var swapInPlace by remember { mutableStateOf(ShellSettings.miStepSwapInPlace(context)) }
+    var edgeIndexEnabled by remember { mutableStateOf(ShellSettings.miStepEdgeIndexEnabled(context)) }
+    var edgeIndexSide by remember { mutableStateOf(ShellSettings.miStepEdgeIndexSide(context)) }
+    var edgeIndexActive by remember { mutableStateOf(false) }
 
     // ---- 核心多任务槽位状态 ----
     var mainSlot by remember { mutableStateOf<WorkspaceSlotItem?>(null) }
     var showingLauncherInMain by remember { mutableStateOf(true) }
+    var mainFullscreen by remember { mutableStateOf(false) }
+    LaunchedEffect(mainSlot, showingLauncherInMain) {
+        if (mainSlot == null || showingLauncherInMain) {
+            mainFullscreen = false
+        }
+    }
     val topSubSlots = remember {
         mutableStateListOf<WorkspaceSlotItem?>(null, null, null, null)
     }
@@ -139,13 +156,16 @@ fun AppCenterPage(
     var isPortraitMode by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
+    val slotBounds = remember { WorkspaceSlotBounds() }
+
     // ---- 系统返回手势接管 ----
     BackHandler(enabled = true) {
+        val activeMain = mainSlot
+        val activeSide = sidePortraitSlot
         when {
             showPinPickerDialog -> showPinPickerDialog = false
             showWorkspaceSettings -> showWorkspaceSettings = false
-            !showingLauncherInMain && mainSlot != null -> {
-                val activeMain = mainSlot!!
+            !showingLauncherInMain && activeMain != null -> {
                 vdController.injectSlotBackOrDetectExit(activeMain.slotId) {
                     if (mainSlot?.slotId == activeMain.slotId) {
                         vdController.closeSlot(activeMain.slotId)
@@ -155,8 +175,7 @@ fun AppCenterPage(
                     }
                 }
             }
-            sidePortraitSlot != null -> {
-                val activeSide = sidePortraitSlot!!
+            activeSide != null -> {
                 vdController.injectSlotBackOrDetectExit(activeSide.slotId) {
                     if (sidePortraitSlot?.slotId == activeSide.slotId) {
                         vdController.closeSlot(activeSide.slotId)
@@ -274,7 +293,52 @@ fun AppCenterPage(
         }
     }
 
+    fun moveMainToPortraitSlot() {
+        val currentMain = mainSlot ?: run {
+            if (isPortraitMode) {
+                portraitSplitOpen = !portraitSplitOpen
+            } else {
+                landscapeSideOpen = !landscapeSideOpen
+            }
+            return
+        }
+        val prevSide = sidePortraitSlot
+        val sideAspect = if (isPortraitMode) SlotAspect.LANDSCAPE else SlotAspect.PORTRAIT
+        val mainAspect = if (isPortraitMode) SlotAspect.PORTRAIT else SlotAspect.LANDSCAPE
+
+        vdController.setSlotAspect(currentMain.slotId, sideAspect)
+        sidePortraitSlot = currentMain
+        if (isPortraitMode) {
+            portraitSplitOpen = true
+        } else {
+            landscapeSideOpen = true
+        }
+        if (prevSide != null) {
+            vdController.setSlotAspect(prevSide.slotId, mainAspect)
+            mainSlot = prevSide
+            showingLauncherInMain = false
+        } else {
+            mainSlot = null
+            showingLauncherInMain = true
+        }
+    }
+
     fun launchInSidePortrait(app: InstalledLauncherApp) {
+        if (mainSlot?.app?.packageName == app.packageName) {
+            moveMainToPortraitSlot()
+            return
+        }
+        sidePortraitSlot?.let { currentSide ->
+            if (currentSide.app.packageName == app.packageName) {
+                if (isPortraitMode) {
+                    portraitSplitOpen = true
+                } else {
+                    landscapeSideOpen = true
+                }
+                vdController.touchSlot(currentSide.slotId)
+                return
+            }
+        }
         if (shizukuStatus != ShizukuStatus.READY) {
             onMessage?.invoke("竖屏内嵌副窗需要 Shizuku 授权，正在打开授权引导")
             onOpenShizukuGuide()
@@ -284,8 +348,8 @@ fun AppCenterPage(
         val sideAspect = if (isPortraitMode) SlotAspect.LANDSCAPE else SlotAspect.PORTRAIT
 
         val existingTopIdx = topSubSlots.indexOfFirst { it?.app?.packageName == app.packageName }
-        if (existingTopIdx >= 0) {
-            val moved = topSubSlots[existingTopIdx]!!
+        val moved = topSubSlots.getOrNull(existingTopIdx)
+        if (existingTopIdx >= 0 && moved != null) {
             topSubSlots[existingTopIdx] = sidePortraitSlot?.also {
                 vdController.setSlotAspect(it.slotId, mainAspect)
             }
@@ -367,35 +431,6 @@ fun AppCenterPage(
         showingLauncherInMain = false
     }
 
-    fun moveMainToPortraitSlot() {
-        val currentMain = mainSlot ?: run {
-            if (isPortraitMode) {
-                portraitSplitOpen = !portraitSplitOpen
-            } else {
-                landscapeSideOpen = !landscapeSideOpen
-            }
-            return
-        }
-        val prevSide = sidePortraitSlot
-        val sideAspect = if (isPortraitMode) SlotAspect.LANDSCAPE else SlotAspect.PORTRAIT
-        val mainAspect = if (isPortraitMode) SlotAspect.PORTRAIT else SlotAspect.LANDSCAPE
-        vdController.setSlotAspect(currentMain.slotId, sideAspect)
-        sidePortraitSlot = currentMain
-        if (isPortraitMode) {
-            portraitSplitOpen = true
-        } else {
-            landscapeSideOpen = true
-        }
-        if (prevSide != null) {
-            vdController.setSlotAspect(prevSide.slotId, mainAspect)
-            mainSlot = prevSide
-            showingLauncherInMain = false
-        } else {
-            mainSlot = null
-            showingLauncherInMain = true
-        }
-    }
-
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     val cutout = WindowInsets.displayCutout
@@ -407,6 +442,7 @@ fun AppCenterPage(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
+            .onGloballyPositioned { slotBounds.rootOrigin = it.boundsInRoot().topLeft }
             .testTag(HOME_APPS_CARD_TAG),
     ) {
         val totalWidth = maxWidth
@@ -491,11 +527,17 @@ fun AppCenterPage(
 
         val mainAspect = if (isPortraitLayout) SlotAspect.PORTRAIT else SlotAspect.LANDSCAPE
         val sideAspect = if (isPortraitLayout) SlotAspect.LANDSCAPE else SlotAspect.PORTRAIT
+        val activePackages = buildSet {
+            mainSlot?.app?.packageName?.let(::add)
+            topSubSlots.forEach { it?.app?.packageName?.let(::add) }
+            sidePortraitSlot?.app?.packageName?.let(::add)
+        }
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = topSafePad, bottom = bottomSafePad, start = startSafePad, end = endSafePad),
+                .padding(top = topSafePad, bottom = bottomSafePad, start = startSafePad, end = endSafePad)
+                .onGloballyPositioned { slotBounds.update(FullscreenZone, it.boundsInRoot()) },
             verticalArrangement = Arrangement.spacedBy(gap),
         ) {
             @Composable
@@ -506,13 +548,10 @@ fun AppCenterPage(
                     slotAspect = mainAspect,
                     isPortraitLayout = isPortraitLayout,
                     showingLauncher = showingLauncherInMain || mainSlot == null,
+                    hasOverlay = showWorkspaceSettings || showPinPickerDialog || edgeIndexActive,
                     apps = filteredApps,
                     pinnedPackages = pinnedPackages,
-                    activePackages = buildSet {
-                        mainSlot?.app?.packageName?.let(::add)
-                        topSubSlots.forEach { it?.app?.packageName?.let(::add) }
-                        sidePortraitSlot?.app?.packageName?.let(::add)
-                    },
+                    activePackages = activePackages,
                     searchQuery = searchQuery,
                     onSearchQueryChange = { searchQuery = it },
                     shizukuStatus = shizukuStatus,
@@ -530,6 +569,8 @@ fun AppCenterPage(
                         mainSlot = null
                         showingLauncherInMain = true
                     },
+                    hideBuiltInAlphabetRail = edgeIndexEnabled,
+                    transitionBounds = slotBounds,
                 )
             }
 
@@ -553,6 +594,7 @@ fun AppCenterPage(
                         portraitSplitOpen = false
                         landscapeSideOpen = false
                     },
+                    transitionBounds = slotBounds,
                 )
             }
 
@@ -573,8 +615,7 @@ fun AppCenterPage(
                         vdController = vdController,
                         onOpenShizukuGuide = onOpenShizukuGuide,
                         onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
-                        onSwapWithMain = { slotIdx -> swapTopSlotWithMain(slotIdx) },
-                        onDismissSlot = { slotIdx -> dismissTopSlot(slotIdx) },
+                        transitionBounds = slotBounds,
                     )
 
                     if (showPortraitSplit) {
@@ -612,8 +653,7 @@ fun AppCenterPage(
                                 vdController = vdController,
                                 onOpenShizukuGuide = onOpenShizukuGuide,
                                 onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
-                                onSwapWithMain = { slotIdx -> swapTopSlotWithMain(slotIdx) },
-                                onDismissSlot = { slotIdx -> dismissTopSlot(slotIdx) },
+                                transitionBounds = slotBounds,
                             )
                             RenderMainStage(Modifier.weight(1f).fillMaxWidth())
                         }
@@ -632,10 +672,106 @@ fun AppCenterPage(
             }
         }
 
+        val livePlacements = buildList {
+            val seen = HashSet<String>()
+            topSubSlots.forEachIndexed { idx, slot ->
+                if (slot != null && seen.add(slot.slotId)) {
+                    add(
+                        LiveSlotPlacement(
+                            slot = slot,
+                            role = LiveSlotRole.TOP,
+                            zoneKey = topZone(idx),
+                            slotAspect = mainAspect,
+                            visible = true,
+                            topIndex = idx,
+                        ),
+                    )
+                }
+            }
+            sidePortraitSlot?.let { slot ->
+                if (seen.add(slot.slotId)) {
+                    add(
+                        LiveSlotPlacement(
+                            slot = slot,
+                            role = LiveSlotRole.SIDE,
+                            zoneKey = SideZone,
+                            slotAspect = sideAspect,
+                            visible = true,
+                        ),
+                    )
+                }
+            }
+            mainSlot?.let { slot ->
+                if (seen.add(slot.slotId)) {
+                    val isMainFullscreenActive = mainFullscreen && !showingLauncherInMain
+                    add(
+                        LiveSlotPlacement(
+                            slot = slot,
+                            role = LiveSlotRole.MAIN,
+                            zoneKey = if (isMainFullscreenActive) FullscreenZone else MainZone,
+                            slotAspect = mainAspect,
+                            visible = !showingLauncherInMain,
+                            isFullscreen = isMainFullscreenActive,
+                        ),
+                    )
+                }
+            }
+        }
+
+        UnifiedLiveSlotsLayer(
+            placements = livePlacements,
+            bounds = slotBounds,
+            isPortraitLayout = isPortraitLayout,
+            vdController = vdController,
+            onOpenShizukuGuide = onOpenShizukuGuide,
+            onTopTap = { idx -> swapTopSlotWithMain(idx) },
+            onTopDismiss = { idx -> dismissTopSlot(idx) },
+            onMainStash = { stashMainToTopSlot(null) },
+            onMainMoveToSide = { moveMainToPortraitSlot() },
+            onMainShowLauncher = { showingLauncherInMain = true },
+            onMainToggleFullscreen = { mainFullscreen = !mainFullscreen },
+            onMainClose = {
+                mainSlot?.let { vdController.closeSlot(it.slotId) }
+                mainSlot = null
+                showingLauncherInMain = true
+            },
+            onSideSwapWithMain = { swapSidePortraitWithMain() },
+            onSideClose = {
+                sidePortraitSlot?.let { vdController.closeSlot(it.slotId) }
+                sidePortraitSlot = null
+                portraitSplitOpen = false
+                landscapeSideOpen = false
+            },
+        )
+
+        val isMainFullscreenActive = mainFullscreen && !showingLauncherInMain
+        val activeMainBounds = slotBounds.relativeRect(
+            if (isMainFullscreenActive) FullscreenZone else MainZone,
+        )
+        val edgeIndexTopInset = if (!isMainFullscreenActive && !showingLauncherInMain && mainSlot != null) 26.dp else 8.dp
+
+        GlobalEdgeAppIndexOverlay(
+            enabled = edgeIndexEnabled,
+            side = edgeIndexSide,
+            suppressed = showWorkspaceSettings || showPinPickerDialog,
+            hostBounds = activeMainBounds,
+            topInset = edgeIndexTopInset,
+            apps = orderedApps,
+            activePackages = activePackages,
+            onActiveChange = { edgeIndexActive = it },
+            onLaunchInMain = { app -> openAppInMain(app) },
+            onLaunchInSide = { app ->
+                mainFullscreen = false
+                launchInSidePortrait(app)
+            },
+            modifier = Modifier.zIndex(20f),
+        )
+
         AnimatedVisibility(
             visible = showWorkspaceSettings,
             enter = DeskMotion.expandFadeEnter(),
             exit = DeskMotion.collapseFadeExit(),
+            modifier = Modifier.zIndex(30f),
         ) {
             MiStepWorkspaceOptionsSheet(
                 infiniteWindows = infiniteWindows,
@@ -646,6 +782,14 @@ fun AppCenterPage(
                 swapInPlace = swapInPlace,
                 onSwapInPlaceChange = { inPlace ->
                     swapInPlace = ShellSettings.setMiStepSwapInPlace(context, inPlace)
+                },
+                edgeIndexEnabled = edgeIndexEnabled,
+                onEdgeIndexEnabledChange = { enabled ->
+                    edgeIndexEnabled = ShellSettings.setMiStepEdgeIndexEnabled(context, enabled)
+                },
+                edgeIndexSide = edgeIndexSide,
+                onEdgeIndexSideChange = { side ->
+                    edgeIndexSide = ShellSettings.setMiStepEdgeIndexSide(context, side)
                 },
                 shizukuStatus = shizukuStatus,
                 onRequestShizuku = {
@@ -680,16 +824,18 @@ fun AppCenterPage(
         }
 
         if (showPinPickerDialog) {
-            MiStepPinAppsDialog(
-                allApps = rawApps,
-                initialPinned = pinnedPackages,
-                onSave = { updated ->
-                    pinnedPackages = ShellSettings.setMiStepPinnedApps(context, updated)
-                    showPinPickerDialog = false
-                    onMessage?.invoke("已固定 ${updated.size} 个常用应用")
-                },
-                onDismiss = { showPinPickerDialog = false },
-            )
+            Box(modifier = Modifier.fillMaxSize().zIndex(35f)) {
+                MiStepPinAppsDialog(
+                    allApps = rawApps,
+                    initialPinned = pinnedPackages,
+                    onSave = { updated ->
+                        pinnedPackages = ShellSettings.setMiStepPinnedApps(context, updated)
+                        showPinPickerDialog = false
+                        onMessage?.invoke("已固定 ${updated.size} 个常用应用")
+                    },
+                    onDismiss = { showPinPickerDialog = false },
+                )
+            }
         }
     }
 }

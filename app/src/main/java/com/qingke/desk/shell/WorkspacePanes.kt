@@ -18,8 +18,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -135,8 +137,7 @@ internal fun MiStepTopSubTaskStrip(
     vdController: VdHostController,
     onOpenShizukuGuide: () -> Unit,
     onStashFromMain: (Int?) -> Unit,
-    onSwapWithMain: (Int) -> Unit,
-    onDismissSlot: (Int) -> Unit,
+    transitionBounds: WorkspaceSlotBounds? = null,
 ) {
     if (!infiniteWindows) {
         Row(
@@ -147,18 +148,14 @@ internal fun MiStepTopSubTaskStrip(
         ) {
             for (i in 0 until FIXED_TOP_SLOT_COUNT) {
                 val item = slots.getOrNull(i)
-                SubTaskCellCard(
+                SubTaskCellPlaceholder(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight(),
-                    item = item,
-                    slotAspect = slotAspect,
+                        .fillMaxHeight()
+                        .onGloballyPositioned { transitionBounds?.update(topZone(i), it.boundsInRoot()) },
+                    hasItem = item != null,
                     mainHasLiveApp = mainHasLiveApp,
-                    vdController = vdController,
-                    onOpenShizukuGuide = onOpenShizukuGuide,
                     onStashHere = { onStashFromMain(i) },
-                    onSwap = { onSwapWithMain(i) },
-                    onDismiss = { onDismissSlot(i) },
                 )
             }
         }
@@ -170,44 +167,32 @@ internal fun MiStepTopSubTaskStrip(
         ) {
             val cellWidth = ((maxWidth - gap * (FIXED_TOP_SLOT_COUNT - 1)) / FIXED_TOP_SLOT_COUNT)
                 .coerceAtLeast(80.dp)
-            LazyRow(
-                modifier = Modifier.fillMaxSize(),
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(gap),
             ) {
-                itemsIndexed(
-                    items = slots,
-                    key = { idx, item -> item?.slotId ?: "empty-$idx" },
-                ) { idx, item ->
-                    SubTaskCellCard(
+                slots.forEachIndexed { idx, item ->
+                    SubTaskCellPlaceholder(
                         modifier = Modifier
                             .width(cellWidth)
-                            .fillMaxHeight(),
-                        item = item,
-                        slotAspect = slotAspect,
+                            .fillMaxHeight()
+                            .onGloballyPositioned { transitionBounds?.update(topZone(idx), it.boundsInRoot()) },
+                        hasItem = item != null,
                         mainHasLiveApp = mainHasLiveApp,
-                        vdController = vdController,
-                        onOpenShizukuGuide = onOpenShizukuGuide,
                         onStashHere = { onStashFromMain(idx) },
-                        onSwap = { onSwapWithMain(idx) },
-                        onDismiss = { onDismissSlot(idx) },
                     )
                 }
                 if (slots.none { it == null }) {
-                    item(key = "infinite-plus-tail") {
-                        SubTaskCellCard(
-                            modifier = Modifier
-                                .width(cellWidth)
-                                .fillMaxHeight(),
-                            item = null,
-                            slotAspect = slotAspect,
-                            mainHasLiveApp = mainHasLiveApp,
-                            vdController = vdController,
-                            onOpenShizukuGuide = onOpenShizukuGuide,
-                            onStashHere = { onStashFromMain(null) },
-                            onSwap = {},
-                            onDismiss = {},
-                        )
-                    }
+                    SubTaskCellPlaceholder(
+                        modifier = Modifier
+                            .width(cellWidth)
+                            .fillMaxHeight(),
+                        hasItem = false,
+                        mainHasLiveApp = mainHasLiveApp,
+                        onStashHere = { onStashFromMain(null) },
+                    )
                 }
             }
         }
@@ -215,18 +200,13 @@ internal fun MiStepTopSubTaskStrip(
 }
 
 @Composable
-private fun SubTaskCellCard(
-    item: WorkspaceSlotItem?,
-    slotAspect: SlotAspect,
+private fun SubTaskCellPlaceholder(
+    hasItem: Boolean,
     mainHasLiveApp: Boolean,
-    vdController: VdHostController,
-    onOpenShizukuGuide: () -> Unit,
     onStashHere: () -> Unit,
-    onSwap: () -> Unit,
-    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (item == null) {
+    if (!hasItem) {
         Box(
             modifier = modifier
                 .background(
@@ -258,66 +238,7 @@ private fun SubTaskCellCard(
             modifier = modifier
                 .clipToBounds()
                 .background(Color(0xFF080D18)),
-        ) {
-            MiStepSlotView(
-                controller = vdController,
-                slotId = item.slotId,
-                aspect = slotAspect,
-                interactive = false,
-                compactStatus = true,
-                onTapCard = onSwap,
-                onSwipeOutDismiss = onDismiss,
-                onOpenShizukuGuide = onOpenShizukuGuide,
-                modifier = Modifier.fillMaxSize(),
-            )
-
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(4.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .padding(horizontal = 5.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                val cardIconBmp = rememberAppIcon(item.app.packageName, item.app.activityName)
-                if (cardIconBmp != null) {
-                    Image(
-                        bitmap = cardIconBmp,
-                        contentDescription = null,
-                        modifier = Modifier
-                            .size(11.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                    )
-                }
-                Text(
-                    text = item.app.label,
-                    color = Color.White,
-                    fontSize = 9.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.52f))
-                    .clickable(onClick = onDismiss),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "移出副窗",
-                    tint = Color.White.copy(alpha = 0.85f),
-                    modifier = Modifier.size(10.dp),
-                )
-            }
-        }
+        )
     }
 }
 
@@ -328,6 +249,7 @@ internal fun MiStepMainStage(
     slotAspect: SlotAspect,
     isPortraitLayout: Boolean,
     showingLauncher: Boolean,
+    hasOverlay: Boolean = false,
     apps: List<InstalledLauncherApp>,
     pinnedPackages: List<String>,
     activePackages: Set<String>,
@@ -344,98 +266,19 @@ internal fun MiStepMainStage(
     onMoveMainToPortrait: () -> Unit,
     onOpenSettings: () -> Unit,
     onCloseMain: () -> Unit,
+    hideBuiltInAlphabetRail: Boolean = false,
+    transitionBounds: WorkspaceSlotBounds? = null,
     modifier: Modifier = Modifier,
 ) {
+    val mainZoneModifier = modifier.onGloballyPositioned {
+        transitionBounds?.update(MainZone, it.boundsInRoot())
+    }
     if (!showingLauncher && mainSlot != null) {
-        Column(
-            modifier = modifier
+        Box(
+            modifier = mainZoneModifier
                 .clipToBounds()
                 .background(Color.Black),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(24.dp)
-                    .background(Color(0xFF111A2E))
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    val mainIconBmp = rememberAppIcon(mainSlot.app.packageName, mainSlot.app.activityName)
-                    if (mainIconBmp != null) {
-                        Image(
-                            bitmap = mainIconBmp,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .size(13.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                        )
-                    }
-                    Text(
-                        text = mainSlot.app.label,
-                        color = Color.White.copy(alpha = 0.92f),
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    MiniStageAction(
-                        icon = Icons.AutoMirrored.Filled.ArrowBack,
-                        label = null,
-                        contentDesc = "返回",
-                        onClick = {
-                            vdController.injectSlotBackOrDetectExit(mainSlot.slotId, onCloseMain)
-                        },
-                    )
-                    MiniStageAction(
-                        icon = Icons.Default.VerticalAlignTop,
-                        label = "收纳",
-                        tint = Color(0xFF93C5FD),
-                        onClick = onStashMain,
-                    )
-                    MiniStageAction(
-                        icon = Icons.Default.Smartphone,
-                        label = if (isPortraitLayout) "双窗" else "竖屏",
-                        tint = Color(0xFF6EE7B7),
-                        onClick = onMoveMainToPortrait,
-                    )
-                    MiniStageAction(
-                        icon = Icons.Default.Apps,
-                        label = "应用",
-                        onClick = onShowLauncher,
-                    )
-                    MiniStageAction(
-                        icon = Icons.Default.Close,
-                        label = null,
-                        contentDesc = "关闭",
-                        tint = Color(0xFFFCA5A5),
-                        onClick = onCloseMain,
-                    )
-                }
-            }
-
-            MiStepSlotView(
-                controller = vdController,
-                slotId = mainSlot.slotId,
-                aspect = slotAspect,
-                interactive = true,
-                onOpenShizukuGuide = onOpenShizukuGuide,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            )
-        }
+        )
     } else {
         var searchExpanded by remember { mutableStateOf(false) }
         var showAllApps by remember { mutableStateOf(false) }
@@ -468,7 +311,7 @@ internal fun MiStepMainStage(
         val drawerLift = homeListMotion.drawer.value.y
         val pageLiftDistance = with(LocalDensity.current) { 24.dp.toPx() }
 
-        BackHandler(enabled = selectedLetter != null || searchExpanded || showAllApps) {
+        BackHandler(enabled = !hasOverlay && (selectedLetter != null || searchExpanded || showAllApps)) {
             when {
                 searchExpanded -> {
                     searchExpanded = false
@@ -504,16 +347,17 @@ internal fun MiStepMainStage(
             }
         }
 
-        var clockText by remember { mutableStateOf("") }
-        var dateText by remember { mutableStateOf("") }
+        val timeFmt = remember { java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.CHINA) }
+        val dateFmt = remember { java.time.format.DateTimeFormatter.ofPattern("M月d日 EEEE", java.util.Locale.CHINA) }
+        var clockText by remember { mutableStateOf(timeFmt.format(java.time.LocalDateTime.now())) }
+        var dateText by remember { mutableStateOf(dateFmt.format(java.time.LocalDateTime.now())) }
         LaunchedEffect(Unit) {
-            val timeFmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.CHINA)
-            val dateFmt = java.time.format.DateTimeFormatter.ofPattern("M月d日 EEEE", java.util.Locale.CHINA)
             while (true) {
                 val now = java.time.LocalDateTime.now()
                 clockText = timeFmt.format(now)
                 dateText = dateFmt.format(now)
-                kotlinx.coroutines.delay(15_000L)
+                val delayMs = ((60 - now.second) * 1000L - now.nano / 1_000_000L).coerceAtLeast(250L)
+                kotlinx.coroutines.delay(delayMs)
             }
         }
 
@@ -529,7 +373,7 @@ internal fun MiStepMainStage(
         )
 
         Box(
-            modifier = modifier
+            modifier = mainZoneModifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = dimAlpha))
                 .graceRadialReveal(drawerTransition, reveal = true)
@@ -538,7 +382,7 @@ internal fun MiStepMainStage(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(end = 30.dp),
+                    .padding(end = if (hideBuiltInAlphabetRail) 12.dp else 30.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 // 顶部极简时钟 + 搜索 / 返回应用 / 设置
@@ -550,11 +394,14 @@ internal fun MiStepMainStage(
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = clockText,
+                            maxLines = 1,
+                            softWrap = false,
                             style = TextStyle(
                                 color = Color.White,
                                 fontSize = if (isPortraitLayout) 36.sp else 30.sp,
                                 fontWeight = FontWeight.Light,
-                                letterSpacing = (-1).sp,
+                                letterSpacing = 0.sp,
+                                fontFeatureSettings = "tnum",
                                 shadow = Shadow(
                                     color = Color.Black.copy(alpha = 0.45f),
                                     offset = Offset(0f, 2f),
@@ -856,7 +703,7 @@ internal fun MiStepMainStage(
             }
 
             // 右侧零重组物理高斯波浪 A–Z 字母滑轨
-            if (availableLetters.isNotEmpty()) {
+            if (!hideBuiltInAlphabetRail && availableLetters.isNotEmpty()) {
                 GraceWaveAlphabetRail(
                     letters = availableLetters,
                     selectedLetter = selectedLetter ?: '★',
@@ -987,85 +834,6 @@ private fun NiagaraAppRow(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun CarPlayCleanIconItem(
-    app: InstalledLauncherApp,
-    isPinned: Boolean,
-    isRunning: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .clip(RoundedCornerShape(14.dp))
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick,
-            )
-            .padding(vertical = 4.dp, horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Box(
-                modifier = Modifier
-                    .size(54.dp)
-                    .shadow(8.dp, RoundedCornerShape(14.dp))
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color.White.copy(alpha = 0.12f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                val appIconBmp = rememberAppIcon(app.packageName, app.activityName)
-                if (appIconBmp != null) {
-                    Image(
-                        bitmap = appIconBmp,
-                        contentDescription = app.label,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.Apps,
-                        contentDescription = app.label,
-                        tint = Color.White,
-                        modifier = Modifier.size(28.dp),
-                    )
-                }
-            }
-
-            if (isRunning) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF34D399))
-                        .border(1.5.dp, Color(0xFF0B1220), CircleShape),
-                )
-            } else if (isPinned) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(9.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF60A5FA)),
-                )
-            }
-        }
-
-        Text(
-            text = app.label,
-            color = Color.White.copy(alpha = 0.94f),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
-    }
-}
-
 @Composable
 private fun MiniStageAction(
     icon: ImageVector,
@@ -1113,81 +881,17 @@ internal fun MiStepPortraitSidePane(
     onMoveMainToPortrait: () -> Unit,
     onSwapWithMain: () -> Unit,
     onClosePortrait: () -> Unit,
+    transitionBounds: WorkspaceSlotBounds? = null,
     modifier: Modifier = Modifier,
 ) {
+    val sideZoneModifier = modifier.onGloballyPositioned {
+        transitionBounds?.update(SideZone, it.boundsInRoot())
+    }
     if (slot != null) {
-        Column(
-            modifier = modifier.background(Color(0xFF0A0F1A)),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(26.dp)
-                    .background(Color(0xFF111A2E))
-                    .padding(start = 8.dp, end = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    val sideIconBmp = rememberAppIcon(slot.app.packageName, slot.app.activityName)
-                    if (sideIconBmp != null) {
-                        Image(
-                            bitmap = sideIconBmp,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .size(13.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                        )
-                    }
-                    Text(
-                        text = slot.app.label,
-                        color = Color.White,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    HeaderIconBtn(
-                        icon = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDesc = "副窗返回",
-                        onClick = {
-                            vdController.injectSlotBackOrDetectExit(slot.slotId, onClosePortrait)
-                        },
-                    )
-                    HeaderIconBtn(
-                        icon = Icons.Default.SwapHoriz,
-                        contentDesc = "与主区域交换",
-                        onClick = onSwapWithMain,
-                    )
-                    HeaderIconBtn(
-                        icon = Icons.Default.Close,
-                        contentDesc = "关闭副窗",
-                        onClick = onClosePortrait,
-                    )
-                }
-            }
-
-            MiStepSlotView(
-                controller = vdController,
-                slotId = slot.slotId,
-                aspect = slotAspect,
-                interactive = true,
-                onOpenShizukuGuide = onOpenShizukuGuide,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            )
-        }
+        Box(modifier = sideZoneModifier.background(Color(0xFF0A0F1A)))
     } else {
         DeskLiquidGlassBox(
-            modifier = modifier,
+            modifier = sideZoneModifier,
             shape = RectangleShape,
             cornerRadius = 0.dp,
             showBorder = false,

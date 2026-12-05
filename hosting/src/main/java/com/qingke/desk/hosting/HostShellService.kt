@@ -36,6 +36,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Shizuku 用户服务：**它跑在 uid 2000（shell）下，不在本应用进程里**。
@@ -154,6 +155,8 @@ class HostShellService : IHostShell.Stub {
     private val pointerCoordsCache = ThreadLocal.withInitial {
         Array(MAX_POINTERS) { MotionEvent.PointerCoords() }
     }
+    private val inputInjectLock = Any()
+    private val touchSanitizer = TouchStreamSanitizer()
 
     private val containmentInitialized = AtomicBoolean(false)
     private val containmentExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -169,6 +172,9 @@ class HostShellService : IHostShell.Stub {
     private val checkLock = Any()
 
     private val audioLock = Any()
+    private val audioSessionSeq = AtomicLong(0L)
+    @Volatile
+    private var activeAudioSessionId: Long = 0L
     @Volatile
     private var audioRecord: AudioRecord? = null
     @Volatile
@@ -243,9 +249,11 @@ class HostShellService : IHostShell.Stub {
             return Display.INVALID_DISPLAY
         }
         val ctx = resolveShellContext()
-        val dm = ctx?.getSystemService(DisplayManager::class.java)
+        val dm = ctx?.let(::createShellDisplayManager)
         if (dm == null) {
             Log.w(TAG, "createVirtualDisplay: DisplayManager unavailable (ctx=$ctx)")
+            System.err.println("HostShellService: DisplayManager unavailable (ctx=$ctx)")
+            System.err.flush()
             runCatching { surface?.release() }
             return Display.INVALID_DISPLAY
         }
@@ -311,8 +319,23 @@ class HostShellService : IHostShell.Stub {
         virtualDisplays[displayId] = HeldDisplay(created, surface)
         // 默认将虚拟屏软键盘策略设为 FALLBACK_DISPLAY (1)：打字时键盘在主屏全宽弹出并回输到虚拟屏，
         // 避免在窄竖屏小窗里弹出键盘挤爆或遮挡聊天/搜索内容（参考 Mi-Freeform）。
-        runCatching { setDisplayImePolicy(displayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY) }
+        val imeOk = runCatching { setDisplayImePolicy(displayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY) }.getOrDefault(false)
+        System.err.println("HostShellService: createVirtualDisplay($name) -> id=$displayId imePolicyOk=$imeOk")
+        System.err.flush()
         return displayId
+    }
+
+    private fun createShellDisplayManager(shellCtx: Context): DisplayManager? {
+        val viaCtor = runCatching {
+            val ctor = DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
+            ctor.isAccessible = true
+            ctor.newInstance(shellCtx)
+        }.onFailure { t ->
+            System.err.println("HostShellService: DisplayManager(Context) ctor failed: ${t.javaClass.simpleName}: ${t.message}")
+            System.err.flush()
+        }.getOrNull()
+        if (viaCtor != null) return viaCtor
+        return runCatching { shellCtx.getSystemService(DisplayManager::class.java) }.getOrNull()
     }
 
     private fun tryCreateVd(
@@ -376,6 +399,7 @@ class HostShellService : IHostShell.Stub {
     }
 
     override fun releaseVirtualDisplay(displayId: Int) {
+        touchSanitizer.clearDisplay(displayId)
         val held = virtualDisplays.remove(displayId) ?: return
         hostedPackages.entries.removeIf { it.value == displayId }
         runCatching { held.virtualDisplay.release() }
@@ -473,7 +497,10 @@ class HostShellService : IHostShell.Stub {
                         reply?.writeString("android.app.ITaskStackListener")
                         return true
                     }
-                    if (code == txChanged || code == txCreated || code == txMovedToFront) {
+                    if ((txChanged > 0 && code == txChanged) ||
+                        (txCreated > 0 && code == txCreated) ||
+                        (txMovedToFront > 0 && code == txMovedToFront)
+                    ) {
                         if (hostedPackages.isNotEmpty()) {
                             scheduleContainmentCheck(delayMs = 20L)
                         }
@@ -612,12 +639,20 @@ class HostShellService : IHostShell.Stub {
         val moved = if (moveToFront != null) {
             runCatching {
                 when (moveToFront.parameterTypes.size) {
-                    5 -> moveToFront.invoke(service, null, hostAppPackage, hostTaskId, 0, null)
-                    4 -> moveToFront.invoke(service, null, hostAppPackage, hostTaskId, 0)
-                    3 -> moveToFront.invoke(service, hostTaskId, 0, null)
-                    else -> null
+                    5 -> {
+                        moveToFront.invoke(service, null, hostAppPackage, hostTaskId, 0, null)
+                        true
+                    }
+                    4 -> {
+                        moveToFront.invoke(service, null, hostAppPackage, hostTaskId, 0)
+                        true
+                    }
+                    3 -> {
+                        moveToFront.invoke(service, hostTaskId, 0, null)
+                        true
+                    }
+                    else -> false
                 }
-                true
             }.getOrDefault(false)
         } else {
             false
@@ -693,17 +728,21 @@ class HostShellService : IHostShell.Stub {
         ensureInputInjectorReady()
         val im = inputManagerObj ?: return
         val inject = injectInputEventMethod ?: return
-        val safeDown = if (downTimeMs > 0L) downTimeMs else SystemClock.uptimeMillis()
-        val safeEvent = eventTimeMs.coerceAtLeast(safeDown)
-        val event = MotionEvent.obtain(safeDown, safeEvent, action, x, y, 0)
-        try {
-            event.source = InputDevice.SOURCE_TOUCHSCREEN
-            motionSetDisplayIdMethod?.invoke(event, displayId)
-            inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC)
-        } catch (t: Throwable) {
-            Log.w(TAG, "injectTouchEvent(d=$displayId, action=$action) failed: ${t.javaClass.simpleName}: ${t.message}")
-        } finally {
-            event.recycle()
+
+        synchronized(inputInjectLock) {
+            val events = touchSanitizer.sanitize(
+                displayId = displayId,
+                action = action,
+                pointerCount = 1,
+                pointerIds = intArrayOf(0),
+                xs = floatArrayOf(x),
+                ys = floatArrayOf(y),
+                downTimeMs = downTimeMs,
+                eventTimeMs = eventTimeMs,
+            )
+            for (sanitized in events) {
+                injectSanitizedMotionEvent(displayId, im, inject, sanitized)
+            }
         }
     }
 
@@ -719,31 +758,51 @@ class HostShellService : IHostShell.Stub {
     ) {
         if (displayId <= Display.DEFAULT_DISPLAY || pointerCount <= 0) return
         if (pointerIds == null || xs == null || ys == null) return
-        val count = minOf(pointerCount, pointerIds.size, xs.size, ys.size, MAX_POINTERS)
-        if (count <= 0) return
 
         ensureInputInjectorReady()
         val im = inputManagerObj ?: return
         val inject = injectInputEventMethod ?: return
 
-        val safeDown = if (downTimeMs > 0L) downTimeMs else SystemClock.uptimeMillis()
-        val safeEvent = eventTimeMs.coerceAtLeast(safeDown)
-        val props = pointerPropsCache.get()!!
-        val coords = pointerCoordsCache.get()!!
+        synchronized(inputInjectLock) {
+            val events = touchSanitizer.sanitize(
+                displayId = displayId,
+                action = action,
+                pointerCount = pointerCount,
+                pointerIds = pointerIds,
+                xs = xs,
+                ys = ys,
+                downTimeMs = downTimeMs,
+                eventTimeMs = eventTimeMs,
+            )
+            for (sanitized in events) {
+                injectSanitizedMotionEvent(displayId, im, inject, sanitized)
+            }
+        }
+    }
+
+    private fun injectSanitizedMotionEvent(
+        displayId: Int,
+        im: Any,
+        inject: Method,
+        sanitized: SanitizedTouchEvent,
+    ) {
+        val count = sanitized.pointerIds.size.coerceIn(1, MAX_POINTERS)
+        val props = pointerPropsCache.get() ?: return
+        val coords = pointerCoordsCache.get() ?: return
         for (i in 0 until count) {
             props[i].clear()
-            props[i].id = pointerIds[i]
+            props[i].id = sanitized.pointerIds[i]
             props[i].toolType = MotionEvent.TOOL_TYPE_FINGER
             coords[i].clear()
-            coords[i].x = xs[i]
-            coords[i].y = ys[i]
+            coords[i].x = sanitized.xs[i]
+            coords[i].y = sanitized.ys[i]
             coords[i].pressure = 1.0f
             coords[i].size = 1.0f
         }
         val event = MotionEvent.obtain(
-            safeDown,
-            safeEvent,
-            action,
+            sanitized.downTimeMs,
+            sanitized.eventTimeMs,
+            sanitized.action,
             count,
             props,
             coords,
@@ -760,7 +819,7 @@ class HostShellService : IHostShell.Stub {
             motionSetDisplayIdMethod?.invoke(event, displayId)
             inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC)
         } catch (t: Throwable) {
-            Log.w(TAG, "injectMultiTouchEvent(d=$displayId, action=$action, n=$count) failed: ${t.javaClass.simpleName}: ${t.message}")
+            Log.w(TAG, "injectSanitizedMotionEvent(d=$displayId, action=${sanitized.action}, n=$count) failed: ${t.javaClass.simpleName}: ${t.message}")
         } finally {
             event.recycle()
         }
@@ -769,17 +828,24 @@ class HostShellService : IHostShell.Stub {
     override fun setDisplayImePolicy(displayId: Int, imePolicy: Int): Boolean {
         if (displayId <= Display.DEFAULT_DISPLAY) return false
         if (wmInitAttempted.compareAndSet(false, true)) {
-            runCatching {
+            val resolvedWm = runCatching {
                 val wmgClass = Class.forName("android.view.WindowManagerGlobal")
-                val wmService = wmgClass.getMethod("getWindowManagerService").invoke(null)
-                if (wmService != null) {
-                    wmServiceObj = wmService
-                    wmSetDisplayImePolicyMethod = wmService.javaClass.methods.firstOrNull { m ->
-                        m.name == "setDisplayImePolicy" &&
-                            m.parameterTypes.size == 2 &&
-                            m.parameterTypes[0] == Int::class.javaPrimitiveType &&
-                            m.parameterTypes[1] == Int::class.javaPrimitiveType
-                    }
+                wmgClass.getMethod("getWindowManagerService").invoke(null)
+            }.getOrNull() ?: runCatching {
+                val smClass = Class.forName("android.os.ServiceManager")
+                val binder = smClass.getMethod("getService", String::class.java).invoke(null, "window") as? IBinder
+                    ?: return@runCatching null
+                val stubClass = Class.forName("android.view.IWindowManager\$Stub")
+                stubClass.getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+            }.getOrNull()
+
+            if (resolvedWm != null) {
+                wmServiceObj = resolvedWm
+                wmSetDisplayImePolicyMethod = resolvedWm.javaClass.methods.firstOrNull { m ->
+                    m.name == "setDisplayImePolicy" &&
+                        m.parameterTypes.size == 2 &&
+                        m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                        m.parameterTypes[1] == Int::class.javaPrimitiveType
                 }
             }
         }
@@ -791,6 +857,8 @@ class HostShellService : IHostShell.Stub {
             true
         } catch (t: Throwable) {
             Log.w(TAG, "setDisplayImePolicy(d=$displayId, policy=$imePolicy) failed: ${t.javaClass.simpleName}: ${t.message}")
+            System.err.println("HostShellService: setDisplayImePolicy(d=$displayId, policy=$imePolicy) failed: ${t.javaClass.simpleName}: ${t.message}")
+            System.err.flush()
             false
         }
     }
@@ -918,12 +986,15 @@ class HostShellService : IHostShell.Stub {
             }
         }
 
-        synchronized(audioLock) {
+        val mySessionId = synchronized(audioLock) {
+            val nextId = audioSessionSeq.incrementAndGet()
+            activeAudioSessionId = nextId
             audioRecord = handle.record
             audioPolicyObj = handle.policy
             audioManagerObj = handle.audioManager
             audioPipe = writePipe
             audioCaptureRunning = true
+            nextId
         }
 
         val chunkBytes = (rate / 50) * chCount * 2 // 20ms PCM 块（48kHz立体声 = 3840 bytes）
@@ -932,7 +1003,7 @@ class HostShellService : IHostShell.Stub {
                 val buf = ByteArray(chunkBytes)
                 val out = ParcelFileDescriptor.AutoCloseOutputStream(writePipe)
                 try {
-                    while (audioCaptureRunning) {
+                    while (audioCaptureRunning && activeAudioSessionId == mySessionId) {
                         val read = handle.record.read(buf, 0, buf.size)
                         if (read > 0) {
                             out.write(buf, 0, read)
@@ -942,12 +1013,12 @@ class HostShellService : IHostShell.Stub {
                         }
                     }
                 } catch (t: Throwable) {
-                    if (audioCaptureRunning) {
+                    if (audioCaptureRunning && activeAudioSessionId == mySessionId) {
                         Log.i(TAG, "audio capture pipe closed: ${t.javaClass.simpleName}")
                     }
                 } finally {
                     runCatching { out.close() }
-                    stopAudioCapture()
+                    stopAudioCaptureInternal(expectedSessionId = mySessionId)
                 }
             },
             "host-shell-audio-capture",
@@ -967,10 +1038,18 @@ class HostShellService : IHostShell.Stub {
     }
 
     override fun stopAudioCapture() {
+        stopAudioCaptureInternal(expectedSessionId = null)
+    }
+
+    private fun stopAudioCaptureInternal(expectedSessionId: Long?) {
         val handle: CapturedAudioHandle?
         val pipe: ParcelFileDescriptor?
         val prevFocusPkg: String?
         synchronized(audioLock) {
+            if (expectedSessionId != null && activeAudioSessionId != expectedSessionId) {
+                return
+            }
+            activeAudioSessionId = audioSessionSeq.incrementAndGet()
             audioCaptureRunning = false
             handle = audioRecord?.let { CapturedAudioHandle(it, audioPolicyObj, audioManagerObj) }
             audioRecord = null
@@ -1018,7 +1097,9 @@ class HostShellService : IHostShell.Stub {
      * Shizuku 用户服务进程默认的 opPackageName 为宿主包名，与 UID 2000 冲突会导致
      * `UnsupportedOperationException: Cannot create AudioRecord`。
      */
-    private fun buildShellAudioContext(base: Context): Context {
+    private fun buildShellAudioContext(base: Context): Context = buildShellFakeContext(base)
+
+    private fun buildShellFakeContext(base: Context): Context {
         val targetPkg = if (Process.myUid() == 0) "android" else "com.android.shell"
         return object : ContextWrapper(base) {
             override fun getPackageName(): String = targetPkg
@@ -1284,13 +1365,9 @@ class HostShellService : IHostShell.Stub {
         val targetPkg = if (Process.myUid() == 0) "android" else "com.android.shell"
 
         val base = injectedContext ?: resolveActivityThreadSystemContext()
-        val resolved = runCatching {
-            when {
-                base == null -> null
-                base.packageName == targetPkg -> base
-                else -> base.createPackageContext(targetPkg, Context.CONTEXT_IGNORE_SECURITY)
-            }
-        }.getOrNull() ?: base
+        val resolved = base?.let {
+            if (it.packageName == targetPkg) it else buildShellFakeContext(it)
+        }
 
         if (resolved != null) {
             cachedShellContext = resolved
@@ -1301,8 +1378,20 @@ class HostShellService : IHostShell.Stub {
     private fun resolveActivityThreadSystemContext(): Context? {
         return runCatching {
             val atClass = Class.forName("android.app.ActivityThread")
-            val current = atClass.getMethod("currentActivityThread").invoke(null)
-                ?: atClass.getMethod("systemMain").invoke(null)
+            var current = atClass.getMethod("currentActivityThread").invoke(null)
+            if (current == null) {
+                current = runCatching {
+                    val ctor = atClass.getDeclaredConstructor().apply { isAccessible = true }
+                    val instance = ctor.newInstance()
+                    atClass.getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }.set(null, instance)
+                    runCatching {
+                        atClass.getDeclaredField("mSystemThread").apply { isAccessible = true }.setBoolean(instance, true)
+                    }
+                    instance
+                }.getOrNull() ?: runCatching {
+                    atClass.getMethod("systemMain").invoke(null)
+                }.getOrNull()
+            }
             current?.let { atClass.getMethod("getSystemContext").invoke(it) as? Context }
         }.getOrNull()
     }
@@ -1310,6 +1399,7 @@ class HostShellService : IHostShell.Stub {
     // ================================================================ 5. 生命周期清理
 
     private fun releaseAllResources() {
+        touchSanitizer.clearAll()
         stopAudioCapture()
         hostedPackages.clear()
         stopFallbackPoller()

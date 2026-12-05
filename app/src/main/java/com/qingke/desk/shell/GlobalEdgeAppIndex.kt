@@ -1,0 +1,919 @@
+package com.qingke.desk.shell
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import com.qingke.desk.core.data.SidebarSide
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+private enum class EdgeIndexPhase {
+    IDLE,
+    SCRUBBING,
+    PINNED,
+}
+
+internal enum class EdgeGestureDecision {
+    UNDECIDED,
+    ACTIVATE,
+    YIELD_TO_SYSTEM,
+}
+
+internal fun evaluateEdgeTriggerGesture(
+    deltaX: Float,
+    deltaY: Float,
+    isRightSide: Boolean,
+    elapsedMs: Long,
+    verticalThresholdPx: Float,
+    yieldHorizontalThresholdPx: Float,
+    holdMaxMovePx: Float,
+    holdActivateMs: Long = 180L,
+): EdgeGestureDecision {
+    val inwardDelta = if (isRightSide) -deltaX else deltaX
+    if (elapsedMs < holdActivateMs &&
+        inwardDelta >= yieldHorizontalThresholdPx &&
+        abs(deltaX) > abs(deltaY) * 1.15f
+    ) {
+        return EdgeGestureDecision.YIELD_TO_SYSTEM
+    }
+    if (abs(deltaY) >= verticalThresholdPx && abs(deltaY) >= abs(deltaX) * 1.45f) {
+        return EdgeGestureDecision.ACTIVATE
+    }
+    if (elapsedMs >= holdActivateMs && hypot(deltaX.toDouble(), deltaY.toDouble()) <= holdMaxMovePx) {
+        return EdgeGestureDecision.ACTIVATE
+    }
+    return EdgeGestureDecision.UNDECIDED
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun GlobalEdgeAppIndexOverlay(
+    enabled: Boolean,
+    side: SidebarSide,
+    suppressed: Boolean,
+    hostBounds: Rect?,
+    topInset: Dp,
+    apps: List<InstalledLauncherApp>,
+    activePackages: Set<String>,
+    onActiveChange: (Boolean) -> Unit,
+    onLaunchInMain: (InstalledLauncherApp) -> Unit,
+    onLaunchInSide: (InstalledLauncherApp) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!enabled || hostBounds == null || hostBounds.isEmpty) {
+        LaunchedEffect(enabled, hostBounds) {
+            onActiveChange(false)
+        }
+        return
+    }
+
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+
+    var phase by remember { mutableStateOf(EdgeIndexPhase.IDLE) }
+    var selectedLetter by remember { mutableStateOf('A') }
+    var anchorYInHost by remember { mutableFloatStateOf(hostBounds.height * 0.5f) }
+    var externalRailFingerY by remember { mutableFloatStateOf(hostBounds.height * 0.5f) }
+    var externalRailInwardPx by remember { mutableFloatStateOf(0f) }
+    var externalWaveActive by remember { mutableStateOf(false) }
+    var hoveredAppKey by remember { mutableStateOf<String?>(null) }
+
+    var handleOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    var hostRectInRoot by remember { mutableStateOf(Rect.Zero) }
+    var railRectInRoot by remember { mutableStateOf(Rect.Zero) }
+    val iconRects = remember { mutableStateMapOf<String, Rect>() }
+
+    LaunchedEffect(suppressed) {
+        if (suppressed) {
+            phase = EdgeIndexPhase.IDLE
+            externalWaveActive = false
+            hoveredAppKey = null
+        }
+    }
+
+    LaunchedEffect(phase) {
+        onActiveChange(phase != EdgeIndexPhase.IDLE)
+    }
+
+    LaunchedEffect(selectedLetter) {
+        iconRects.clear()
+    }
+
+    BackHandler(enabled = phase == EdgeIndexPhase.PINNED) {
+        phase = EdgeIndexPhase.IDLE
+        externalWaveActive = false
+        hoveredAppKey = null
+    }
+
+    val groupedApps = remember(apps) {
+        val map = LinkedHashMap<Char, List<InstalledLauncherApp>>()
+        val byChar = apps.groupBy { it.indexChar }
+        for (c in 'A'..'Z') {
+            val list = byChar[c]
+            if (!list.isNullOrEmpty()) {
+                map[c] = list
+            }
+        }
+        val other = byChar['#']
+        if (!other.isNullOrEmpty()) {
+            map['#'] = other
+        }
+        map
+    }
+
+    val letters = remember(groupedApps) { groupedApps.keys.toList() }
+    LaunchedEffect(letters) {
+        if (letters.isNotEmpty() && selectedLetter !in letters) {
+            selectedLetter = letters.first()
+        }
+    }
+
+    val currentApps = groupedApps[selectedLetter].orEmpty()
+    val revealProgress by animateFloatAsState(
+        targetValue = if (phase != EdgeIndexPhase.IDLE) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.88f, stiffness = 520f),
+        label = "globalEdgeIndexReveal",
+    )
+
+    val hostWidthDp = with(density) { hostBounds.width.toDp() }
+    val hostHeightDp = with(density) { hostBounds.height.toDp() }
+
+    Box(
+        modifier = modifier
+            .offset { IntOffset(hostBounds.left.roundToInt(), hostBounds.top.roundToInt()) }
+            .size(hostWidthDp, hostHeightDp)
+            .clipToBounds()
+            .onGloballyPositioned { hostRectInRoot = it.boundsInRoot() },
+    ) {
+        if (phase != EdgeIndexPhase.IDLE || revealProgress > 0.01f) {
+            val centerFocusX = if (side == SidebarSide.RIGHT) {
+                hostBounds.width * 0.72f
+            } else {
+                hostBounds.width * 0.28f
+            }
+            val mistBrush = Brush.radialGradient(
+                0f to Color(0xA6080D16).copy(alpha = 0.65f * revealProgress),
+                1f to Color(0x6E080D16).copy(alpha = 0.43f * revealProgress),
+                center = Offset(centerFocusX, anchorYInHost.coerceIn(0f, hostBounds.height)),
+                radius = maxOf(hostBounds.width, hostBounds.height).coerceAtLeast(1f) * 0.9f,
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(mistBrush)
+                    .then(
+                        if (phase == EdgeIndexPhase.PINNED) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    phase = EdgeIndexPhase.IDLE
+                                    externalWaveActive = false
+                                    hoveredAppKey = null
+                                },
+                            )
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
+                val usableWidthDp = (hostWidthDp - 52.dp).coerceAtLeast(160.dp)
+                val iconSize = if (hostHeightDp < 360.dp || usableWidthDp < 240.dp) 42.dp else 46.dp
+                val iconGap = 10.dp
+                val maxPerRow = ((usableWidthDp.value + iconGap.value) / (iconSize.value + iconGap.value))
+                    .toInt()
+                    .coerceIn(3, 5)
+                val shownApps = currentApps.take(maxPerRow * 3)
+                val rows = shownApps.chunked(maxPerRow)
+
+                var groupHeightPx by remember { mutableFloatStateOf(0f) }
+                val topSafePx = with(density) { (topInset + 8.dp).toPx() }
+                val bottomSafePx = with(density) { 12.dp.toPx() }
+                val targetGroupTopY = (anchorYInHost - groupHeightPx * 0.42f).coerceIn(
+                    topSafePx,
+                    (hostBounds.height - groupHeightPx - bottomSafePx).coerceAtLeast(topSafePx),
+                )
+                val animatedGroupTopY by animateFloatAsState(
+                    targetValue = targetGroupTopY,
+                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 480f),
+                    label = "floatingGroupY",
+                )
+
+                val hoveredApp = if (hoveredAppKey != null) {
+                    shownApps.firstOrNull { "${it.packageName}/${it.activityName}" == hoveredAppKey }
+                } else {
+                    null
+                }
+
+                // 随手指 Y 轴丝滑跟动的「无框悬浮大字母 + 纯图标浮空阵」
+                Column(
+                    modifier = Modifier
+                        .align(if (side == SidebarSide.RIGHT) Alignment.TopEnd else Alignment.TopStart)
+                        .padding(
+                            start = if (side == SidebarSide.LEFT) 58.dp else 12.dp,
+                            end = if (side == SidebarSide.RIGHT) 58.dp else 12.dp,
+                        )
+                        .offset { IntOffset(0, animatedGroupTopY.roundToInt()) }
+                        .onSizeChanged { groupHeightPx = it.height.toFloat() }
+                        .graphicsLayer {
+                            alpha = revealProgress
+                            val s = 0.92f + 0.08f * revealProgress
+                            scaleX = s
+                            scaleY = s
+                        },
+                    horizontalAlignment = if (side == SidebarSide.RIGHT) Alignment.End else Alignment.Start,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    // 顶部悬浮大字母 + 悬停应用名轻胶囊
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (side == SidebarSide.RIGHT && hoveredApp != null) {
+                            HoverAppLabelPill(hoveredApp.label)
+                        }
+                        if (side == SidebarSide.RIGHT && phase == EdgeIndexPhase.PINNED && hoveredApp == null) {
+                            PinnedHintRow(onClose = {
+                                phase = EdgeIndexPhase.IDLE
+                                externalWaveActive = false
+                                hoveredAppKey = null
+                            })
+                        }
+                        Text(
+                            text = selectedLetter.toString(),
+                            style = TextStyle(
+                                color = Color.White,
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.Normal,
+                                shadow = Shadow(
+                                    color = Color.Black.copy(alpha = 0.65f),
+                                    offset = Offset(0f, 2f),
+                                    blurRadius = 6f,
+                                ),
+                            ),
+                        )
+                        if (side == SidebarSide.LEFT && hoveredApp != null) {
+                            HoverAppLabelPill(hoveredApp.label)
+                        }
+                        if (side == SidebarSide.LEFT && phase == EdgeIndexPhase.PINNED && hoveredApp == null) {
+                            PinnedHintRow(onClose = {
+                                phase = EdgeIndexPhase.IDLE
+                                externalWaveActive = false
+                                hoveredAppKey = null
+                            })
+                        }
+                    }
+
+                    // 纯圆角图标浮空阵
+                    AnimatedContent(
+                        targetState = selectedLetter,
+                        transitionSpec = {
+                            fadeIn(tween(120)) togetherWith fadeOut(tween(90))
+                        },
+                        label = "floatingIconGrid",
+                    ) { _ ->
+                        Column(
+                            horizontalAlignment = if (side == SidebarSide.RIGHT) Alignment.End else Alignment.Start,
+                            verticalArrangement = Arrangement.spacedBy(iconGap),
+                        ) {
+                            rows.forEach { rowApps ->
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(iconGap),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    rowApps.forEach { app ->
+                                        val appKey = "${app.packageName}/${app.activityName}"
+                                        val isHovered = hoveredAppKey == appKey
+                                        val hasAnyHover = hoveredAppKey != null
+                                        val isRunning = app.packageName in activePackages
+
+                                        val hoverProgress by animateFloatAsState(
+                                            targetValue = if (isHovered) 1f else 0f,
+                                            animationSpec = spring(dampingRatio = 0.62f, stiffness = 560f),
+                                            label = "iconHover",
+                                        )
+                                        val dimScale = if (hasAnyHover && !isHovered) 0.94f else 1f
+                                        val dimAlpha = if (hasAnyHover && !isHovered) 0.72f else 1f
+
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier
+                                                .zIndex(if (isHovered) 5f else 1f)
+                                                .onGloballyPositioned { coords ->
+                                                    iconRects[appKey] = coords.boundsInRoot()
+                                                }
+                                                .graphicsLayer {
+                                                    val s = dimScale + 0.28f * hoverProgress
+                                                    scaleX = s
+                                                    scaleY = s
+                                                    translationY = -with(density) { 8.dp.toPx() } * hoverProgress
+                                                    alpha = dimAlpha
+                                                }
+                                                .then(
+                                                    if (phase == EdgeIndexPhase.PINNED) {
+                                                        Modifier.combinedClickable(
+                                                            interactionSource = remember { MutableInteractionSource() },
+                                                            indication = null,
+                                                            onClick = {
+                                                                phase = EdgeIndexPhase.IDLE
+                                                                externalWaveActive = false
+                                                                hoveredAppKey = null
+                                                                onLaunchInMain(app)
+                                                            },
+                                                            onLongClick = {
+                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                phase = EdgeIndexPhase.IDLE
+                                                                externalWaveActive = false
+                                                                hoveredAppKey = null
+                                                                onLaunchInSide(app)
+                                                            },
+                                                        )
+                                                    } else {
+                                                        Modifier
+                                                    },
+                                                ),
+                                        ) {
+                                            val iconShape = RoundedCornerShape(12.dp)
+                                            val iconBmp = rememberAppIcon(app.packageName, app.activityName)
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(iconSize)
+                                                    .shadow(if (isHovered) 12.dp else 6.dp, iconShape)
+                                                    .clip(iconShape)
+                                                    .background(Color(0xFF1E293B).copy(alpha = 0.85f))
+                                                    .border(
+                                                        width = 1.8.dp,
+                                                        color = Color.White.copy(alpha = 0.92f * hoverProgress),
+                                                        shape = iconShape,
+                                                    ),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (iconBmp != null) {
+                                                    Image(
+                                                        bitmap = iconBmp,
+                                                        contentDescription = app.label,
+                                                        modifier = Modifier.fillMaxSize(),
+                                                    )
+                                                } else {
+                                                    Text(
+                                                        text = app.label.take(1),
+                                                        color = Color.White,
+                                                        fontSize = 16.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                    )
+                                                }
+                                            }
+                                            if (isRunning) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(4.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(0xFF60A5FA)),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 结合原桌面高斯波浪曲线的贴边字母轨
+                if (letters.isNotEmpty()) {
+                    GraceCurveEdgeAlphabetRail(
+                        letters = letters,
+                        side = side,
+                        selectedLetter = selectedLetter,
+                        externalWaveActive = externalWaveActive,
+                        externalFingerY = externalRailFingerY,
+                        externalInwardPx = externalRailInwardPx,
+                        onRailBoundsChanged = { railRectInRoot = it },
+                        onSelectLetter = { ch ->
+                            if (selectedLetter != ch) {
+                                selectedLetter = ch
+                                hoveredAppKey = null
+                            }
+                        },
+                        onFingerYChanged = { localY ->
+                            anchorYInHost = (railRectInRoot.top - hostRectInRoot.top) + localY
+                        },
+                        modifier = Modifier
+                            .align(if (side == SidebarSide.RIGHT) Alignment.CenterEnd else Alignment.CenterStart)
+                            .padding(
+                                top = topInset + 8.dp,
+                                bottom = 10.dp,
+                                start = if (side == SidebarSide.LEFT) 4.dp else 0.dp,
+                                end = if (side == SidebarSide.RIGHT) 4.dp else 0.dp,
+                            )
+                            .width(24.dp)
+                            .fillMaxHeight(),
+                    )
+                }
+            }
+        }
+
+        // 收窄边缘触发热区并避让系统边缘返回手势（纵向沿边滑动或轻按 180ms 呼出，水平向内滑立即放行系统返回）
+        val handleAlignment = if (side == SidebarSide.RIGHT) Alignment.CenterEnd else Alignment.CenterStart
+        Box(
+            modifier = Modifier
+                .align(handleAlignment)
+                .padding(top = topInset, bottom = 8.dp)
+                .width(16.dp)
+                .fillMaxHeight(0.64f)
+                .onGloballyPositioned { handleOriginInRoot = it.positionInRoot() }
+                .pointerInput(side, letters, suppressed, hostBounds) {
+                    if (suppressed || letters.isEmpty()) return@pointerInput
+                    val verticalActivationPx = with(density) { 24.dp.toPx() }
+                    val yieldHorizontalPx = with(density) { 10.dp.toPx() }
+                    val holdMaxMovePx = with(density) { 14.dp.toPx() }
+                    val holdActivateMs = 180L
+                    val lockInwardPx = with(density) { 48.dp.toPx() }
+                    val unlockInwardPx = with(density) { 36.dp.toPx() }
+                    val inflateHitPx = with(density) { 6.dp.toPx() }
+                    val snapMarginPx = with(density) { 18.dp.toPx() }
+
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val pointerId = down.id
+                        var change = down
+                        var activated = false
+                        var letterLocked = false
+                        var lastLetterIdx = -1
+                        var lastHoveredKey: String? = null
+                        val downTimeMs = down.uptimeMillis
+
+                        fun activateAt(pos: Offset) {
+                            activated = true
+                            phase = EdgeIndexPhase.SCRUBBING
+                            externalWaveActive = true
+                            hoveredAppKey = null
+                            val pointerInRoot = handleOriginInRoot + pos
+                            anchorYInHost = (pointerInRoot.y - hostRectInRoot.top).coerceIn(0f, hostBounds.height)
+                            val activeRailRect = if (!railRectInRoot.isEmpty) railRectInRoot else hostRectInRoot
+                            val railHeight = activeRailRect.height.coerceAtLeast(1f)
+                            externalRailFingerY = (pointerInRoot.y - activeRailRect.top).coerceIn(0f, railHeight)
+                            externalRailInwardPx = 0f
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+
+                        try {
+                            while (true) {
+                                val nextEvent = if (!activated) {
+                                    val remainingMs = (holdActivateMs - (change.uptimeMillis - downTimeMs)).coerceAtLeast(16L)
+                                    withTimeoutOrNull(remainingMs) { awaitPointerEvent() }
+                                } else {
+                                    awaitPointerEvent()
+                                }
+
+                                if (nextEvent == null) {
+                                    if (!activated) {
+                                        val delta = change.position - down.position
+                                        val decision = evaluateEdgeTriggerGesture(
+                                            deltaX = delta.x,
+                                            deltaY = delta.y,
+                                            isRightSide = side == SidebarSide.RIGHT,
+                                            elapsedMs = holdActivateMs,
+                                            verticalThresholdPx = verticalActivationPx,
+                                            yieldHorizontalThresholdPx = yieldHorizontalPx,
+                                            holdMaxMovePx = holdMaxMovePx,
+                                            holdActivateMs = holdActivateMs,
+                                        )
+                                        if (decision == EdgeGestureDecision.ACTIVATE) {
+                                            activateAt(change.position)
+                                        }
+                                    }
+                                    continue
+                                }
+
+                                val next = nextEvent.changes.firstOrNull { it.id == pointerId } ?: break
+                                change = next
+                                if (!change.pressed) {
+                                    if (activated) change.consume()
+                                    break
+                                }
+
+                                val delta = change.position - down.position
+                                if (!activated) {
+                                    val elapsed = (change.uptimeMillis - downTimeMs).coerceAtLeast(0L)
+                                    when (
+                                        evaluateEdgeTriggerGesture(
+                                            deltaX = delta.x,
+                                            deltaY = delta.y,
+                                            isRightSide = side == SidebarSide.RIGHT,
+                                            elapsedMs = elapsed,
+                                            verticalThresholdPx = verticalActivationPx,
+                                            yieldHorizontalThresholdPx = yieldHorizontalPx,
+                                            holdMaxMovePx = holdMaxMovePx,
+                                            holdActivateMs = holdActivateMs,
+                                        )
+                                    ) {
+                                        EdgeGestureDecision.YIELD_TO_SYSTEM -> break
+                                        EdgeGestureDecision.ACTIVATE -> activateAt(change.position)
+                                        EdgeGestureDecision.UNDECIDED -> continue
+                                    }
+                                }
+
+                                change.consume()
+                                val pointerInRoot = handleOriginInRoot + change.position
+                                anchorYInHost = (pointerInRoot.y - hostRectInRoot.top).coerceIn(0f, hostBounds.height)
+
+                                val activeRailRect = if (!railRectInRoot.isEmpty) railRectInRoot else hostRectInRoot
+                                val railHeight = activeRailRect.height.coerceAtLeast(1f)
+                                val localY = (pointerInRoot.y - activeRailRect.top).coerceIn(0f, railHeight)
+                                externalRailFingerY = localY
+
+                                val inwardPx = if (side == SidebarSide.RIGHT) {
+                                    (activeRailRect.right - pointerInRoot.x).coerceAtLeast(0f)
+                                } else {
+                                    (pointerInRoot.x - activeRailRect.left).coerceAtLeast(0f)
+                                }
+                                externalRailInwardPx = inwardPx
+
+                                if (!letterLocked && inwardPx >= lockInwardPx) {
+                                    letterLocked = true
+                                    externalWaveActive = false
+                                } else if (letterLocked && inwardPx <= unlockInwardPx) {
+                                    letterLocked = false
+                                    externalWaveActive = true
+                                    hoveredAppKey = null
+                                    lastHoveredKey = null
+                                }
+
+                                if (!letterLocked) {
+                                    val idx = ((localY / railHeight) * letters.size)
+                                        .toInt()
+                                        .coerceIn(0, letters.lastIndex)
+                                    if (idx != lastLetterIdx) {
+                                        lastLetterIdx = idx
+                                        selectedLetter = letters[idx]
+                                        hoveredAppKey = null
+                                        lastHoveredKey = null
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                } else {
+                                    val hitKey = findBestIconHit(
+                                        pointerInRoot = pointerInRoot,
+                                        iconRects = iconRects,
+                                        inflatePx = inflateHitPx,
+                                        snapMarginPx = snapMarginPx,
+                                    )
+                                    hoveredAppKey = hitKey
+                                    if (hitKey != null && hitKey != lastHoveredKey) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    lastHoveredKey = hitKey
+                                }
+                            }
+                        } finally {
+                            externalWaveActive = false
+                            if (activated) {
+                                val targetKey = hoveredAppKey
+                                val activeList = groupedApps[selectedLetter].orEmpty()
+                                val hitApp = if (targetKey != null) {
+                                    activeList.firstOrNull { "${it.packageName}/${it.activityName}" == targetKey }
+                                } else {
+                                    null
+                                }
+                                when {
+                                    hitApp != null -> {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        phase = EdgeIndexPhase.IDLE
+                                        hoveredAppKey = null
+                                        onLaunchInMain(hitApp)
+                                    }
+                                    !letterLocked && activeList.size == 1 -> {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        phase = EdgeIndexPhase.IDLE
+                                        hoveredAppKey = null
+                                        onLaunchInMain(activeList.first())
+                                    }
+                                    !letterLocked && activeList.size > 1 -> {
+                                        phase = EdgeIndexPhase.PINNED
+                                        hoveredAppKey = null
+                                    }
+                                    else -> {
+                                        phase = EdgeIndexPhase.IDLE
+                                        hoveredAppKey = null
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            contentAlignment = if (side == SidebarSide.RIGHT) Alignment.CenterEnd else Alignment.CenterStart,
+        ) {
+            // 仅对中间 104dp 抓手胶囊做系统手势排斥，其余边缘 100% 留给系统返回手势
+            Box(
+                modifier = Modifier
+                    .width(16.dp)
+                    .height(104.dp)
+                    .systemGestureExclusion(),
+                contentAlignment = if (side == SidebarSide.RIGHT) Alignment.CenterEnd else Alignment.CenterStart,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 2.dp)
+                        .width(3.dp)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xFF93C5FD).copy(alpha = if (phase == EdgeIndexPhase.IDLE) 0.34f else 0f)),
+                )
+            }
+        }
+    }
+}
+
+private fun findBestIconHit(
+    pointerInRoot: Offset,
+    iconRects: Map<String, Rect>,
+    inflatePx: Float,
+    snapMarginPx: Float,
+): String? {
+    if (iconRects.isEmpty()) return null
+    iconRects.entries.firstOrNull { it.value.inflate(inflatePx).contains(pointerInRoot) }?.let {
+        return it.key
+    }
+
+    var minLeft = Float.POSITIVE_INFINITY
+    var minTop = Float.POSITIVE_INFINITY
+    var maxRight = Float.NEGATIVE_INFINITY
+    var maxBottom = Float.NEGATIVE_INFINITY
+    for (r in iconRects.values) {
+        if (r.left < minLeft) minLeft = r.left
+        if (r.top < minTop) minTop = r.top
+        if (r.right > maxRight) maxRight = r.right
+        if (r.bottom > maxBottom) maxBottom = r.bottom
+    }
+    val groupBounds = Rect(minLeft, minTop, maxRight, maxBottom).inflate(snapMarginPx)
+    if (!groupBounds.contains(pointerInRoot)) return null
+
+    var bestKey: String? = null
+    var bestDist = Float.POSITIVE_INFINITY
+    for ((k, r) in iconRects) {
+        val dx = pointerInRoot.x - r.center.x
+        val dy = pointerInRoot.y - r.center.y
+        val dist = dx * dx + dy * dy
+        if (dist < bestDist) {
+            bestDist = dist
+            bestKey = k
+        }
+    }
+    return bestKey
+}
+
+@Composable
+private fun HoverAppLabelPill(label: String) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xA80F172A))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun PinnedHintRow(onClose: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0x880F172A))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = "轻点主屏 · 长按副窗",
+            color = Color.White.copy(alpha = 0.78f),
+            fontSize = 10.sp,
+        )
+        Icon(
+            imageVector = Icons.Default.Close,
+            contentDescription = "关闭",
+            tint = Color.White.copy(alpha = 0.85f),
+            modifier = Modifier
+                .size(13.dp)
+                .clickable(onClick = onClose),
+        )
+    }
+}
+
+@Composable
+private fun GraceCurveEdgeAlphabetRail(
+    letters: List<Char>,
+    side: SidebarSide,
+    selectedLetter: Char,
+    externalWaveActive: Boolean,
+    externalFingerY: Float,
+    externalInwardPx: Float,
+    onRailBoundsChanged: (Rect) -> Unit,
+    onSelectLetter: (Char) -> Unit,
+    onFingerYChanged: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (letters.isEmpty()) return
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+
+    var railHeightPx by remember { mutableFloatStateOf(1f) }
+    var railWidthPx by remember { mutableFloatStateOf(with(density) { 24.dp.toPx() }) }
+    var internalActive by remember { mutableStateOf(false) }
+    var internalFingerY by remember { mutableFloatStateOf(0f) }
+    var internalInwardPx by remember { mutableFloatStateOf(0f) }
+    var internalIndex by remember { mutableIntStateOf(0) }
+
+    val waveActive = internalActive || externalWaveActive
+    val activeFingerY = if (internalActive) internalFingerY else externalFingerY
+    val activeInwardPx = if (internalActive) internalInwardPx else externalInwardPx
+
+    val waveProgress by animateFloatAsState(
+        targetValue = if (waveActive) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.86f, stiffness = 700f),
+        label = "edgeCurveWave",
+    )
+
+    val waveRadiusPx = with(density) { 74.dp.toPx() }
+    val basePullPx = with(density) { 30.dp.toPx() }
+    val directionSign = if (side == SidebarSide.RIGHT) -1f else 1f
+
+    Box(
+        modifier = modifier
+            .onGloballyPositioned { onRailBoundsChanged(it.boundsInRoot()) }
+            .onSizeChanged {
+                railHeightPx = it.height.toFloat().coerceAtLeast(1f)
+                railWidthPx = it.width.toFloat().coerceAtLeast(1f)
+            }
+            .pointerInput(letters, side) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    val pointerId = down.id
+                    var change = down
+                    var previousIndex = -1
+                    internalActive = true
+                    try {
+                        while (true) {
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            val y = change.position.y.coerceIn(0f, railHeightPx)
+                            internalFingerY = y
+                            internalInwardPx = if (side == SidebarSide.RIGHT) {
+                                (railWidthPx - change.position.x).coerceAtLeast(0f)
+                            } else {
+                                change.position.x.coerceAtLeast(0f)
+                            }
+                            onFingerYChanged(y)
+                            val index = ((y / railHeightPx.coerceAtLeast(1f)) * letters.size)
+                                .toInt()
+                                .coerceIn(0, letters.lastIndex)
+                            internalIndex = index
+                            if (index != previousIndex) {
+                                previousIndex = index
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelectLetter(letters[index])
+                            }
+                            change.consume()
+                            change = awaitPointerEvent().changes.firstOrNull { it.id == pointerId } ?: break
+                        }
+                    } finally {
+                        internalActive = false
+                    }
+                }
+            },
+    ) {
+        val cellHeightPx = railHeightPx / letters.size.coerceAtLeast(1)
+        val cellHeightDp = with(density) { cellHeightPx.toDp() }
+
+        letters.forEachIndexed { index, ch ->
+            val isSelected = if (internalActive) internalIndex == index else ch == selectedLetter
+            val itemCenterY = (index + 0.5f) * cellHeightPx
+            Box(
+                modifier = Modifier
+                    .align(if (side == SidebarSide.RIGHT) Alignment.TopEnd else Alignment.TopStart)
+                    .width(24.dp)
+                    .height(cellHeightDp)
+                    .offset { IntOffset(0, (index * cellHeightPx).roundToInt()) }
+                    .graphicsLayer {
+                        val gaussian = computeAlphabetWaveFactor(itemCenterY, activeFingerY, waveRadiusPx)
+                        translationX = computeAlphabetWaveDisplacementPx(
+                            itemCenterY = itemCenterY,
+                            fingerY = activeFingerY,
+                            waveRadiusPx = waveRadiusPx,
+                            basePullPx = basePullPx,
+                            inwardDistancePx = activeInwardPx,
+                            waveProgress = waveProgress,
+                            directionSign = directionSign,
+                            inwardMultiplier = 0.25f,
+                            maxExtraPullPx = basePullPx * 0.6f,
+                        )
+                        val s = 1f + 0.35f * gaussian * waveProgress
+                        scaleX = s
+                        scaleY = s
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = ch.toString(),
+                    color = when {
+                        isSelected && waveActive -> Color(0xFF93C5FD)
+                        isSelected -> Color.White
+                        else -> Color.White.copy(alpha = 0.76f)
+                    },
+                    style = TextStyle(
+                        fontSize = if (isSelected) 11.5.sp else 9.5.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        shadow = Shadow(
+                            color = Color.Black.copy(alpha = 0.65f),
+                            offset = Offset(0f, 1f),
+                            blurRadius = 3f,
+                        ),
+                    ),
+                    modifier = Modifier.wrapContentSize(unbounded = true),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}

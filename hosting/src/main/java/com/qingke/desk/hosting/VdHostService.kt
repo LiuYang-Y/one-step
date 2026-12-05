@@ -159,20 +159,32 @@ class VdHostService : Service() {
         legacyBuildJob?.cancel()
         legacyBuildJob = null
         runCatching { displayManager.unregisterDisplayListener(displayListener) }
+        val remoteIds = ArrayList<Int>()
+        val remotePkgs = ArrayList<String>()
         slots.values.forEach { entry ->
             entry.buildJob?.cancel()
             entry.buildJob = null
+            if (entry.shellOwnedDisplay && entry.displayId != Display.INVALID_DISPLAY) {
+                remoteIds.add(entry.displayId)
+                remotePkgs.add(entry.target.packageName)
+            }
             runCatching { entry.virtualDisplay?.release() }
             entry.virtualDisplay = null
+            entry.shellOwnedDisplay = false
             entry.displayId = Display.INVALID_DISPLAY
         }
         slots.clear()
+        if (legacyShellOwnedDisplay && displayId != Display.INVALID_DISPLAY) {
+            remoteIds.add(displayId)
+            remotePkgs.add(target.packageName)
+        }
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
+        legacyShellOwnedDisplay = false
         displayId = Display.INVALID_DISPLAY
         scope.cancel()
         synchronized(shellLock) {
-            shellPort?.close()
+            shellPort?.releaseDisplaysAndClose(remoteIds, remotePkgs)
             shellPort = null
         }
         super.onDestroy()
@@ -397,7 +409,7 @@ class VdHostService : Service() {
 
     fun closeSlot(slotId: String) {
         val entry = slots.remove(slotId) ?: return
-        releaseSlotDisplay(entry)
+        releaseSlotDisplay(entry, cancelBuildJob = false)
         publishSlots()
         if (slots.isEmpty() && virtualDisplay == null) {
             runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
@@ -540,43 +552,8 @@ class VdHostService : Service() {
         }
     }
 
-    private data class DisplayTopState(
-        val topActivity: String?,
-        val taskSize: Int,
-        val hasVisibleTask: Boolean,
-    )
-
-    private fun parseDisplayTopActivity(dumpsysOut: String, displayId: Int): DisplayTopState {
-        val marker = "Display #$displayId "
-        var inTargetDisplay = false
-        var topActivity: String? = null
-        var taskSize = 1
-        var hasVisibleTask = false
-        for (line in dumpsysOut.lineSequence()) {
-            val trimmed = line.trimStart()
-            if (trimmed.startsWith("Display #")) {
-                if (inTargetDisplay) break
-                inTargetDisplay = trimmed.startsWith(marker) || trimmed.startsWith("Display #$displayId(")
-            } else if (inTargetDisplay) {
-                if (trimmed.contains("Task{") && trimmed.contains("sz=")) {
-                    val szStr = trimmed.substringAfter("sz=").takeWhile { it.isDigit() }
-                    val sz = szStr.toIntOrNull()
-                    if (sz != null) {
-                        taskSize = sz
-                        if (sz >= 1 && trimmed.contains("visible=true")) {
-                            hasVisibleTask = true
-                        }
-                    }
-                } else if (
-                    trimmed.startsWith("topResumedActivity=ActivityRecord") ||
-                    trimmed.startsWith("mResumedActivity=ActivityRecord")
-                ) {
-                    topActivity = trimmed.substringAfter(" u0 ", trimmed).substringBefore(" ")
-                }
-            }
-        }
-        return DisplayTopState(topActivity, taskSize, hasVisibleTask)
-    }
+    private fun parseDisplayTopActivity(dumpsysOut: String, displayId: Int): DisplayTopState =
+        parseDisplayTopActivityState(dumpsysOut, displayId)
 
     fun execShellAction(command: String, onResult: (ShellResult) -> Unit = {}) {
         if (ShizukuGate.status(this) != ShizukuStatus.READY) {
@@ -643,7 +620,7 @@ class VdHostService : Service() {
             return
         }
 
-        releaseSlotDisplay(entry)
+        releaseSlotDisplay(entry, cancelBuildJob = false)
 
         val spec = effectiveSpecFor(entry)
         // 优先经由 Shizuku shell 用户服务（UID 2000）创建受信任 + 独立焦点虚拟屏，
@@ -686,6 +663,7 @@ class VdHostService : Service() {
             entry.shellOwnedDisplay = false
             entry.displayId = vd.display.displayId
             HostLog.w("slot(${entry.slotId}) fell back to local virtual display id=${entry.displayId}")
+            shell.setDisplayImePolicy(entry.displayId, 1)
         }
 
         entry.hibernated = false
@@ -751,9 +729,11 @@ class VdHostService : Service() {
         }
     }
 
-    private fun releaseSlotDisplay(entry: ManagedSlot) {
-        entry.buildJob?.cancel()
-        entry.buildJob = null
+    private fun releaseSlotDisplay(entry: ManagedSlot, cancelBuildJob: Boolean = true) {
+        if (cancelBuildJob) {
+            entry.buildJob?.cancel()
+            entry.buildJob = null
+        }
         entry.releasing = true
         val oldDisplayId = entry.displayId
         val wasShellOwned = entry.shellOwnedDisplay
@@ -799,7 +779,7 @@ class VdHostService : Service() {
 
         val id = displayId
         val vd = virtualDisplay
-        if (id != Display.INVALID_DISPLAY && vd != null && ShizukuGate.status(this) == ShizukuStatus.READY) {
+        if (id != Display.INVALID_DISPLAY && (vd != null || legacyShellOwnedDisplay) && ShizukuGate.status(this) == ShizukuStatus.READY) {
             scope.launch {
                 val cmd = buildStartCommand(id, newTarget)
                 val result = ensureShell().exec(cmd)
@@ -951,12 +931,24 @@ class VdHostService : Service() {
         stopped = true
         legacyBuildJob?.cancel()
         legacyBuildJob = null
+        val remoteIds = ArrayList<Int>()
+        val remotePkgs = ArrayList<String>()
+        slots.values.forEach { entry ->
+            if (entry.shellOwnedDisplay && entry.displayId != Display.INVALID_DISPLAY) {
+                remoteIds.add(entry.displayId)
+                remotePkgs.add(entry.target.packageName)
+            }
+        }
+        if (legacyShellOwnedDisplay && displayId != Display.INVALID_DISPLAY) {
+            remoteIds.add(displayId)
+            remotePkgs.add(target.packageName)
+        }
         releaseAllSlots()
         publishSlots()
         releaseDisplay()
         _state.value = HostState.Idle
         synchronized(shellLock) {
-            shellPort?.close()
+            shellPort?.releaseDisplaysAndClose(remoteIds, remotePkgs)
             shellPort = null
         }
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
@@ -1226,4 +1218,46 @@ class VdHostService : Service() {
         const val CHANNEL_ID = "desk_hosting"
         const val NOTIFICATION_ID = 9101
     }
+}
+
+internal data class DisplayTopState(
+    val topActivity: String?,
+    val taskSize: Int,
+    val hasVisibleTask: Boolean,
+)
+
+internal fun parseDisplayTopActivityState(dumpsysOut: String, displayId: Int): DisplayTopState {
+    val marker = "Display #$displayId "
+    var inTargetDisplay = false
+    var topActivity: String? = null
+    var taskSize = 1
+    var recordedTopTaskSize = false
+    var hasVisibleTask = false
+    for (line in dumpsysOut.lineSequence()) {
+        val trimmed = line.trimStart()
+        if (trimmed.startsWith("Display #")) {
+            if (inTargetDisplay) break
+            inTargetDisplay = trimmed.startsWith(marker) || trimmed.startsWith("Display #$displayId(")
+        } else if (inTargetDisplay) {
+            if (trimmed.contains("Task{") && trimmed.contains("sz=")) {
+                val szStr = trimmed.substringAfter("sz=").takeWhile { it.isDigit() }
+                val sz = szStr.toIntOrNull()
+                if (sz != null) {
+                    if (!recordedTopTaskSize) {
+                        taskSize = sz
+                        recordedTopTaskSize = true
+                    }
+                    if (sz >= 1 && trimmed.contains("visible=true")) {
+                        hasVisibleTask = true
+                    }
+                }
+            } else if (
+                trimmed.startsWith("topResumedActivity=ActivityRecord") ||
+                trimmed.startsWith("mResumedActivity=ActivityRecord")
+            ) {
+                topActivity = trimmed.substringAfter(" u0 ", trimmed).substringBefore(" ")
+            }
+        }
+    }
+    return DisplayTopState(topActivity, taskSize, hasVisibleTask)
 }

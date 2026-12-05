@@ -15,5 +15,8 @@ class EmbeddedShellBridgeTest {
         assertFalse(EmbeddedShellBridge.onBinderDelivered(token, null))
         assertFalse(EmbeddedShellBridge.isAlive())
         assertNull(EmbeddedShellBridge.getShell())
+
+        EmbeddedShellBridge.clear()
+        assertFalse(EmbeddedShellBridge.onBinderDelivered(token, null))
     }
 }

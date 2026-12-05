@@ -305,12 +305,12 @@ class ShellPort(
             Shizuku.bindUserService(args, conn)
             try {
                 withTimeout(BIND_TIMEOUT_MS) { deferred.await() }
-            } catch (ce: CancellationException) {
+            } catch (t: Throwable) {
                 if (connection === conn) {
                     connection = null
                     runCatching { Shizuku.unbindUserService(args, conn, true) }
                 }
-                throw ce
+                throw t
             }
         }
         runCatching { boundService.setHostAppPackage(hostPackageName) }
@@ -318,13 +318,45 @@ class ShellPort(
         boundService
     }
 
-    /** 断开并让远程进程退出。 */
-    fun close() {
-        val conn = connection ?: return
+    /** 释放远端受信任虚拟屏并断开服务连接（在独立后台线程执行，不依赖调用方协程作用域）。 */
+    fun releaseDisplaysAndClose(
+        displayIds: Collection<Int>,
+        hostedPackages: Collection<String>,
+    ) {
+        val conn = connection
+        val target = shell
         connection = null
         shell = null
-        runCatching { Shizuku.unbindUserService(args, conn, true) }
-            .onFailure { HostLog.w("unbind host shell: ${it.javaClass.simpleName}") }
+        if (conn == null && target == null) return
+
+        val idsSnapshot = displayIds.filter { it > Display.DEFAULT_DISPLAY }.distinct()
+        val pkgsSnapshot = hostedPackages.filter { it.isNotBlank() }.distinct()
+
+        Thread(
+            {
+                if (target != null && runCatching { target.asBinder().isBinderAlive }.getOrDefault(false)) {
+                    for (pkg in pkgsSnapshot) {
+                        runCatching { target.setHostedPackageDisplay(pkg, Display.INVALID_DISPLAY) }
+                    }
+                    for (id in idsSnapshot) {
+                        runCatching { target.releaseVirtualDisplay(id) }
+                    }
+                }
+                if (conn != null) {
+                    runCatching { Shizuku.unbindUserService(args, conn, true) }
+                        .onFailure { HostLog.w("unbind host shell: ${it.javaClass.simpleName}") }
+                }
+            },
+            "host-shell-close",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** 断开并让远程进程退出。 */
+    fun close() {
+        releaseDisplaysAndClose(emptyList(), emptyList())
     }
 
     private companion object {

@@ -51,14 +51,13 @@ object ShizukuGate {
 
         if (EmbeddedShellBridge.isAlive()) return ShizukuStatus.READY
 
-        if (!isInstalled(context)) return ShizukuStatus.NOT_INSTALLED
-
-        // pingBinder() 是"服务端活着吗"的唯一判据：它检查的是 binder 有没有断，
-        // 跟授权与否无关。binder 没到（服务没启动）时返回 false。
+        // pingBinder() 优先于 isInstalled()：兼容 Sui、改包名或受限包可见性设备。
         val alive = runCatching { Shizuku.pingBinder() }.onFailure {
             HostLog.w("pingBinder threw ${it.javaClass.simpleName}: ${it.message}")
         }.getOrDefault(false)
-        if (!alive) return ShizukuStatus.NOT_RUNNING
+        if (!alive) {
+            return if (isInstalled(context)) ShizukuStatus.NOT_RUNNING else ShizukuStatus.NOT_INSTALLED
+        }
 
         // 注意：未授权时 checkSelfPermission() 会抛 SecurityException 而不是返回 DENIED，
         // 所以要包 runCatching，不能只比返回值。
@@ -70,6 +69,9 @@ object ShizukuGate {
             ShizukuStatus.NOT_AUTHORIZED
         }
     }
+
+    fun isPermissionPermanentlyDenied(): Boolean =
+        runCatching { Shizuku.shouldShowRequestPermissionRationale() }.getOrDefault(false)
 
     /**
      * 发起授权请求。**只负责把弹窗推出来**，结果由调用方通过
@@ -111,6 +113,17 @@ object ShizukuGate {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
+    }
+
+    fun openDeveloperOptions(context: Context): Boolean {
+        val primary = developerOptionsIntent(context)
+        if (runCatching { context.startActivity(primary) }.isSuccess) {
+            return true
+        }
+        val fallback = Intent(Settings.ACTION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { context.startActivity(fallback) }.isSuccess
     }
 
     /**

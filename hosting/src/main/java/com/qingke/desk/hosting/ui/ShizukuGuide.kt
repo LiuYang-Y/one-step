@@ -1,5 +1,6 @@
 package com.qingke.desk.hosting.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -137,13 +138,20 @@ fun ShizukuGuideScreen(
     autoSetupState: AutoSetupState = AutoSetupState.Idle,
     discoveredPairingPort: Int? = null,
     a11yAutoReadEnabled: Boolean = false,
+    notificationPermissionGranted: Boolean = true,
     onStartAutoSetup: (() -> Unit)? = null,
     onSubmitPairingCode: ((code: String, port: Int?) -> Unit)? = null,
     onOpenDeveloperOptions: (() -> Unit)? = null,
     onOpenAccessibilitySettings: (() -> Unit)? = null,
+    onRequestNotificationPermission: (() -> Unit)? = null,
+    onEnterManualPairing: (() -> Unit)? = null,
     onResetAutoSetup: (() -> Unit)? = null,
 ) {
-    var preferManualGuide by remember(status) { mutableStateOf(false) }
+    var preferManualGuide by remember(status) {
+        mutableStateOf(status == ShizukuStatus.NOT_AUTHORIZED)
+    }
+
+    BackHandler(onBack = onExit)
 
     Box(modifier = modifier.fillMaxSize()) {
         if (status != ShizukuStatus.READY && !preferManualGuide && onStartAutoSetup != null) {
@@ -152,10 +160,13 @@ fun ShizukuGuideScreen(
                 autoSetupState = autoSetupState,
                 discoveredPairingPort = discoveredPairingPort,
                 a11yAutoReadEnabled = a11yAutoReadEnabled,
+                notificationPermissionGranted = notificationPermissionGranted,
                 onStartAutoSetup = onStartAutoSetup,
                 onSubmitPairingCode = onSubmitPairingCode ?: { _, _ -> },
                 onOpenDeveloperOptions = onOpenDeveloperOptions ?: {},
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onRequestNotificationPermission = onRequestNotificationPermission,
+                onEnterManualPairing = onEnterManualPairing,
                 onResetAutoSetup = onResetAutoSetup ?: {},
                 onSwitchToManual = { preferManualGuide = true },
                 modifier = Modifier
@@ -193,19 +204,30 @@ fun ShizukuGuideScreen(
                 onSecondaryAction = onRefresh,
             )
 
-            ShizukuStatus.NOT_AUTHORIZED -> HostingNotice(
-                title = "Shizuku 已运行，本应用还没被授权",
-                steps = listOf(
-                    "点「请求授权」后会弹出 Shizuku 的授权窗口。",
-                    "请在弹窗里自己点「允许」—— 这一步只能由你确认，本应用不会、也无法代替你点击。",
-                    "授权后本页会自动继续。",
-                ),
-                note = "重启手机后 Shizuku 会停，需要重新点一次「启动」（已授予的授权通常保留）。",
-                primaryAction = "请求授权",
-                onPrimaryAction = onRequestPermission,
-                secondaryAction = "重新检测",
-                onSecondaryAction = onRefresh,
-            )
+            ShizukuStatus.NOT_AUTHORIZED -> {
+                val permanentlyDenied = ShizukuGate.isPermissionPermanentlyDenied()
+                HostingNotice(
+                    title = "Shizuku 已运行，本应用还没被授权",
+                    steps = if (permanentlyDenied) {
+                        listOf(
+                            "你之前拒绝过本应用的 Shizuku 授权，系统可能不再弹出授权窗。",
+                            "请点击下方「打开 Shizuku」→「已授权应用」→ 开启 One Step。",
+                            "授权后回到本页点「重新检测」（也可改用内置无线调试）。",
+                        )
+                    } else {
+                        listOf(
+                            "点「请求授权」后会弹出 Shizuku 的授权窗口。",
+                            "请在弹窗里自己点「允许」—— 这一步只能由你确认，本应用不会、也无法代替你点击。",
+                            "授权后本页会自动继续。",
+                        )
+                    },
+                    note = "重启手机后 Shizuku 会停，需要重新点一次「启动」（已授予的授权通常保留）。",
+                    primaryAction = if (permanentlyDenied) "打开 Shizuku" else "请求授权",
+                    onPrimaryAction = if (permanentlyDenied) onOpenShizuku else onRequestPermission,
+                    secondaryAction = "重新检测",
+                    onSecondaryAction = onRefresh,
+                )
+            }
 
             ShizukuStatus.READY -> HostingNotice(
                 title = "Shizuku 运行中",
@@ -239,10 +261,13 @@ private fun EmbeddedAutoSetupCard(
     autoSetupState: AutoSetupState,
     discoveredPairingPort: Int?,
     a11yAutoReadEnabled: Boolean,
+    notificationPermissionGranted: Boolean,
     onStartAutoSetup: () -> Unit,
     onSubmitPairingCode: (code: String, port: Int?) -> Unit,
     onOpenDeveloperOptions: () -> Unit,
     onOpenAccessibilitySettings: (() -> Unit)?,
+    onRequestNotificationPermission: (() -> Unit)?,
+    onEnterManualPairing: (() -> Unit)?,
     onResetAutoSetup: () -> Unit,
     onSwitchToManual: () -> Unit,
     modifier: Modifier = Modifier,
@@ -334,6 +359,15 @@ private fun EmbeddedAutoSetupCard(
                             Text("重试自动配置", color = Color.White)
                         }
                     }
+                    if (onEnterManualPairing != null) {
+                        TextButton(onClick = onEnterManualPairing) {
+                            Text(
+                                text = "已开无线调试？手动输入配对码",
+                                color = Color(0xFF93C5FD),
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
                 }
 
                 is AutoSetupState.NeedPairing -> {
@@ -342,6 +376,19 @@ private fun EmbeddedAutoSetupCard(
                         color = Color(0xFFBFDBFE),
                         fontSize = 13.sp,
                     )
+                    autoSetupState.errorMessage?.let { errMsg ->
+                        Text(
+                            text = errMsg,
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    if (!notificationPermissionGranted && onRequestNotificationPermission != null) {
+                        OutlinedButton(onClick = onRequestNotificationPermission) {
+                            Text("开启通知权限（支持在系统弹窗下拉直接输配对码）", color = Color(0xFFFDE68A))
+                        }
+                    }
                     if (a11yAutoReadEnabled) {
                         Text(
                             text = "已开启自动读取配对码：前往系统打开「使用配对码配对设备」弹窗即可自动识别配对。",
@@ -356,7 +403,11 @@ private fun EmbeddedAutoSetupCard(
                     }
                     val activePort = autoSetupState.pairingPort ?: discoveredPairingPort
                     Text(
-                        text = if (activePort != null) "已发现配对端口：$activePort" else "未发现配对端口（可先打开系统配对弹窗，或手动填写端口）",
+                        text = if (activePort != null) {
+                            "已发现配对端口：$activePort（若弹窗端口不同可直接修改下方端口）"
+                        } else {
+                            "未发现配对端口（可先打开系统配对弹窗，或手动填写端口）"
+                        },
                         color = Color.White.copy(alpha = 0.72f),
                         fontSize = 12.sp,
                     )
@@ -370,19 +421,17 @@ private fun EmbeddedAutoSetupCard(
                             placeholder = "6 位配对码",
                             modifier = Modifier.weight(1f),
                         )
-                        if (activePort == null) {
-                            CompactInputBox(
-                                value = manualPortText,
-                                onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) manualPortText = it },
-                                placeholder = "端口(可选)",
-                                modifier = Modifier.weight(0.75f),
-                            )
-                        }
+                        CompactInputBox(
+                            value = manualPortText,
+                            onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) manualPortText = it },
+                            placeholder = if (activePort != null) "端口:$activePort" else "端口号",
+                            modifier = Modifier.weight(0.75f),
+                        )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = {
-                                onSubmitPairingCode(pairingCode, manualPortText.toIntOrNull())
+                                onSubmitPairingCode(pairingCode, manualPortText.toIntOrNull() ?: activePort)
                             },
                             enabled = pairingCode.length == 6,
                         ) {
@@ -404,8 +453,14 @@ private fun EmbeddedAutoSetupCard(
                         Button(onClick = onStartAutoSetup) {
                             Text("重试自动配置")
                         }
-                        OutlinedButton(onClick = onResetAutoSetup) {
-                            Text("重置", color = Color.White)
+                        if (onEnterManualPairing != null) {
+                            OutlinedButton(onClick = onEnterManualPairing) {
+                                Text("重新输入配对码", color = Color.White)
+                            }
+                        } else {
+                            OutlinedButton(onClick = onResetAutoSetup) {
+                                Text("重置", color = Color.White)
+                            }
                         }
                     }
                 }

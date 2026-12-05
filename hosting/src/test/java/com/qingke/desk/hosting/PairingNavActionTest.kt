@@ -36,4 +36,10 @@ class PairingNavActionTest {
         val intent = PairingNavAction.decide(listOf("无线调试", "使用配对码配对设备", "192.168.1.2:41234"))
         assertEquals(PairingNavIntent.CLICK_PAIR_WITH_CODE, intent)
     }
+
+    @Test
+    fun togglesSwitchOnWirelessDebugDetailWhenSwitchIsOff() {
+        val intent = PairingNavAction.decide(listOf("无线调试"))
+        assertEquals(PairingNavIntent.TOGGLE_WIRELESS_SWITCH, intent)
+    }
 }

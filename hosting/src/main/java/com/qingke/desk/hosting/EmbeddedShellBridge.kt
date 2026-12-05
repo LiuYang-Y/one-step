@@ -18,18 +18,23 @@ object EmbeddedShellBridge {
     @Volatile
     private var expectedToken: String? = null
 
+    private val lock = Any()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
 
     private val deathRecipient = IBinder.DeathRecipient {
         HostLog.w("embedded shell binder died")
-        shell = null
+        synchronized(lock) {
+            shell = null
+        }
         notifyListeners()
     }
 
     /** 生成一次性的启动校验 token，供 [EmbeddedShellMain] 回传 Binder 时校验身份。 */
     fun prepareLaunchToken(): String {
         val token = UUID.randomUUID().toString()
-        expectedToken = token
+        synchronized(lock) {
+            expectedToken = token
+        }
         return token
     }
 
@@ -38,26 +43,34 @@ object EmbeddedShellBridge {
      * 校验 token 后保存 Binder 并通知监听方刷新状态。
      */
     fun onBinderDelivered(token: String?, binder: IBinder?): Boolean {
-        val expected = expectedToken
-        if (token.isNullOrBlank() || expected.isNullOrBlank() || token != expected) {
-            runCatching { HostLog.w("embedded shell token mismatch") }
-            return false
+        val iface = synchronized(lock) {
+            val expected = expectedToken
+            if (token.isNullOrBlank() || expected.isNullOrBlank() || token != expected) {
+                runCatching { HostLog.w("embedded shell token mismatch") }
+                return false
+            }
+            if (binder == null) {
+                runCatching { HostLog.w("embedded shell delivered null binder") }
+                return false
+            }
+            val parsed = runCatching { IHostShell.Stub.asInterface(binder) }.getOrNull()
+            if (parsed == null) {
+                runCatching { HostLog.w("embedded shell binder is not IHostShell") }
+                return false
+            }
+            expectedToken = null
+            shell?.asBinder()?.let { prev ->
+                if (prev !== binder) {
+                    runCatching { prev.unlinkToDeath(deathRecipient, 0) }
+                }
+            }
+            shell = parsed
+            runCatching { binder.linkToDeath(deathRecipient, 0) }
+            parsed
         }
-        if (binder == null) {
-            runCatching { HostLog.w("embedded shell delivered null binder") }
-            return false
-        }
-        val iface = runCatching { IHostShell.Stub.asInterface(binder) }.getOrNull()
-        if (iface == null) {
-            runCatching { HostLog.w("embedded shell binder is not IHostShell") }
-            return false
-        }
-        expectedToken = null
-        shell = iface
-        runCatching { binder.linkToDeath(deathRecipient, 0) }
         runCatching { HostLog.i("embedded shell binder delivered and linked") }
         notifyListeners()
-        return true
+        return iface != null
     }
 
     fun isAlive(): Boolean {
@@ -65,7 +78,11 @@ object EmbeddedShellBridge {
         val binder = current.asBinder()
         val alive = runCatching { binder.isBinderAlive && binder.pingBinder() }.getOrDefault(false)
         if (!alive) {
-            shell = null
+            synchronized(lock) {
+                if (shell === current) {
+                    shell = null
+                }
+            }
         }
         return alive
     }
@@ -73,8 +90,13 @@ object EmbeddedShellBridge {
     fun getShell(): IHostShell? = if (isAlive()) shell else null
 
     fun clear() {
-        expectedToken = null
-        shell = null
+        synchronized(lock) {
+            expectedToken = null
+            shell?.asBinder()?.let { prev ->
+                runCatching { prev.unlinkToDeath(deathRecipient, 0) }
+            }
+            shell = null
+        }
         notifyListeners()
     }
 

@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -45,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.qingke.desk.core.data.SidebarSide
 import com.qingke.desk.core.ui.DeskLiquidGlassBox
 import com.qingke.desk.hosting.ShizukuStatus
 
@@ -54,6 +57,10 @@ internal fun MiStepWorkspaceOptionsSheet(
     onInfiniteWindowsChange: (Boolean) -> Unit,
     swapInPlace: Boolean,
     onSwapInPlaceChange: (Boolean) -> Unit,
+    edgeIndexEnabled: Boolean,
+    onEdgeIndexEnabledChange: (Boolean) -> Unit,
+    edgeIndexSide: SidebarSide,
+    onEdgeIndexSideChange: (SidebarSide) -> Unit,
     shizukuStatus: ShizukuStatus,
     onRequestShizuku: () -> Unit,
     onFlipLayout: () -> Unit,
@@ -89,7 +96,9 @@ internal fun MiStepWorkspaceOptionsSheet(
             tintAlpha = 0.96f,
         ) {
             Column(
-                modifier = Modifier.padding(14.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
@@ -130,6 +139,50 @@ internal fun MiStepWorkspaceOptionsSheet(
                         Text("关闭则固定主区域位置，仅交换应用画面", color = Color.White.copy(alpha = 0.6f), fontSize = 10.sp)
                     }
                     Switch(checked = swapInPlace, onCheckedChange = onSwapInPlaceChange)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("全局侧滑索引", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("边缘上下滑动或轻按呼出曲线索引，自动避让系统返回手势", color = Color.White.copy(alpha = 0.6f), fontSize = 10.sp)
+                    }
+                    Switch(checked = edgeIndexEnabled, onCheckedChange = onEdgeIndexEnabledChange)
+                }
+
+                if (edgeIndexEnabled) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("触发边缘", color = Color.White.copy(alpha = 0.85f), fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                SidebarSide.LEFT to "左侧",
+                                SidebarSide.RIGHT to "右侧",
+                            ).forEach { (sideOption, label) ->
+                                val selected = edgeIndexSide == sideOption
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) Color(0xFF3B82F6) else Color.White.copy(alpha = 0.10f))
+                                        .clickable { onEdgeIndexSideChange(sideOption) }
+                                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Row(
@@ -208,8 +261,16 @@ internal fun MiStepPinAppsDialog(
     var filter by remember { mutableStateOf("") }
     val shown = remember(allApps, filter) {
         val q = filter.trim()
-        if (q.isEmpty()) allApps
-        else allApps.filter { it.label.contains(q, ignoreCase = true) }
+        if (q.isEmpty()) {
+            allApps
+        } else {
+            allApps.filter {
+                it.label.contains(q, ignoreCase = true) ||
+                    it.pinyinFull.contains(q, ignoreCase = true) ||
+                    it.pinyinInitials.contains(q, ignoreCase = true) ||
+                    it.packageName.contains(q, ignoreCase = true)
+            }
+        }
     }
 
     Box(

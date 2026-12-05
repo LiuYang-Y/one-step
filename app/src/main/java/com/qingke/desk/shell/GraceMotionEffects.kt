@@ -194,12 +194,12 @@ internal class GraceOrbTransition(
 
     fun revealRadius(softEdge: Float): Float {
         val center = revealCenter()
-        val farthest = listOf(
-            viewport.topLeft,
-            viewport.topRight,
-            viewport.bottomLeft,
-            viewport.bottomRight,
-        ).maxOf { (it - center).getDistance() } + softEdge
+        val farthest = maxOf(
+            (viewport.topLeft - center).getDistance(),
+            (viewport.topRight - center).getDistance(),
+            (viewport.bottomLeft - center).getDistance(),
+            (viewport.bottomRight - center).getDistance(),
+        ) + softEdge
         return graceMix(origin.bounds.maxDimension / 2f, farthest, fraction)
     }
 
@@ -532,10 +532,15 @@ internal fun GraceWaveAlphabetRail(
                     .height(cellHeightDp)
                     .offset { IntOffset(0, (index * cellHeightPx).roundToInt()) }
                     .graphicsLayer {
-                        val distance = (index + 0.5f) * cellHeightPx - state.fingerY
-                        val gaussian = exp(-(distance * distance) / (2f * waveRadius * waveRadius))
-                        val extraPull = (state.inwardDistance * 0.35f).coerceIn(0f, basePull)
-                        translationX = -(basePull + extraPull) * gaussian * wave
+                        translationX = computeAlphabetWaveDisplacementPx(
+                            itemCenterY = (index + 0.5f) * cellHeightPx,
+                            fingerY = state.fingerY,
+                            waveRadiusPx = waveRadius,
+                            basePullPx = basePull,
+                            inwardDistancePx = state.inwardDistance,
+                            waveProgress = wave,
+                            directionSign = -1f,
+                        )
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -622,4 +627,30 @@ private fun graceMix(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 private fun graceSmoothStep(start: Float, end: Float, value: Float): Float {
     val t = ((value - start) / (end - start)).coerceIn(0f, 1f)
     return t * t * (3f - 2f * t)
+}
+
+internal fun computeAlphabetWaveFactor(
+    itemCenterY: Float,
+    fingerY: Float,
+    waveRadiusPx: Float,
+): Float {
+    val safeRadius = waveRadiusPx.coerceAtLeast(1f)
+    val distance = itemCenterY - fingerY
+    return exp(-(distance * distance) / (2f * safeRadius * safeRadius))
+}
+
+internal fun computeAlphabetWaveDisplacementPx(
+    itemCenterY: Float,
+    fingerY: Float,
+    waveRadiusPx: Float,
+    basePullPx: Float,
+    inwardDistancePx: Float,
+    waveProgress: Float,
+    directionSign: Float,
+    inwardMultiplier: Float = 0.35f,
+    maxExtraPullPx: Float = basePullPx,
+): Float {
+    val gaussian = computeAlphabetWaveFactor(itemCenterY, fingerY, waveRadiusPx)
+    val extraPull = (inwardDistancePx * inwardMultiplier).coerceIn(0f, maxExtraPullPx)
+    return directionSign * (basePullPx + extraPull) * gaussian * waveProgress
 }
