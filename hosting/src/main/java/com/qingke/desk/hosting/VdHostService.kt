@@ -35,7 +35,7 @@ import kotlinx.coroutines.sync.withLock
  *
  * 同时支持：
  * 1. 兼容旧版单槽位托管（[switchTarget] / [attach]）；
- * 2. **MiStep 多任务并发虚拟屏池**（[openOrUpdateSlot] / [attachSlotSurface] / [setSlotAspect] / [injectSlotTap] 等），
+ * 2. **OneStep 多任务并发虚拟屏池**（[openOrUpdateSlot] / [attachSlotSurface] / [setSlotAspect] / [injectSlotTap] 等），
  *    支持「1 个主区域 + 多个顶部真实副任务 + 1 个独立竖屏副窗」同时在线，超额槽位自动休眠与唤醒。
  */
 class VdHostService : Service() {
@@ -59,10 +59,16 @@ class VdHostService : Service() {
         var releasing: Boolean = false,
         var lastActiveAtMs: Long = System.currentTimeMillis(),
         var buildJob: Job? = null,
+        var fixedViewport: SlotViewportSpec? = null,
         var viewportOverride: SlotViewportSpec? = null,
+        var lockedDensityDpi: Int = 0,
+        var appliedWidth: Int = 0,
+        var appliedHeight: Int = 0,
         var lastBackTopActivity: String? = null,
         var lastBackAtMs: Long = 0L,
         var consecutiveRootBackCount: Int = 0,
+        var imePolicy: Int = IME_POLICY_FALLBACK_DISPLAY,
+        var requestedOrientation: SlotOrientationRequest = SlotOrientationRequest.UNSPECIFIED,
         val opMutex: Mutex = Mutex(),
         val backCheckMutex: Mutex = Mutex(),
     ) {
@@ -77,6 +83,7 @@ class VdHostService : Service() {
             state = state,
             hibernated = hibernated,
             lastActiveAtMs = lastActiveAtMs,
+            requestedOrientation = requestedOrientation,
         )
     }
 
@@ -108,7 +115,7 @@ class VdHostService : Service() {
     private val _state = MutableStateFlow<HostState>(HostState.Idle)
     val state: StateFlow<HostState> = _state.asStateFlow()
 
-    // ---- MiStep 多槽位并发池 ----
+    // ---- OneStep 多槽位并发池 ----
     private val viewportSpecs = EnumMap<SlotAspect, SlotViewportSpec>(SlotAspect::class.java).apply {
         put(SlotAspect.LANDSCAPE, SlotAspect.LANDSCAPE.defaultSpec())
         put(SlotAspect.PORTRAIT, SlotAspect.PORTRAIT.defaultSpec())
@@ -119,11 +126,33 @@ class VdHostService : Service() {
     private val _slotsState = MutableStateFlow<Map<String, HostedSlotSnapshot>>(emptyMap())
     val slotsState: StateFlow<Map<String, HostedSlotSnapshot>> = _slotsState.asStateFlow()
 
+    @Volatile
+    private var orientationMonitorEnabled: Boolean = false
+    @Volatile
+    private var hasActiveLiveSlots: Boolean = false
+    @Volatile
+    private var isTouchActive: Boolean = false
+    @Volatile
+    private var lastOrientationProbeMs: Long = 0L
+    private var lastTouchDownX: Float = 0f
+    private var lastTouchDownY: Float = 0f
+    private var lastTouchDownMs: Long = 0L
+    private var orientationLoopJob: Job? = null
+    private var orientationFastProbeJob: Job? = null
+    private val orientationProbeMutex = Mutex()
+
     private fun specFor(aspect: SlotAspect): SlotViewportSpec =
         viewportSpecs[aspect] ?: aspect.defaultSpec()
 
-    private fun effectiveSpecFor(entry: ManagedSlot): SlotViewportSpec =
-        entry.viewportOverride ?: specFor(entry.aspect)
+    private fun effectiveSpecFor(entry: ManagedSlot): SlotViewportSpec {
+        val base = entry.fixedViewport ?: entry.viewportOverride ?: specFor(entry.aspect)
+        val lockedDpi = entry.lockedDensityDpi
+        return if (lockedDpi > 0 && base.densityDpi != lockedDpi) {
+            base.copy(densityDpi = lockedDpi)
+        } else {
+            base
+        }
+    }
 
     val currentDisplayId: Int get() = displayId
     val currentTarget: HostTarget get() = target
@@ -190,20 +219,35 @@ class VdHostService : Service() {
         super.onDestroy()
     }
 
-    // ================================================================ MiStep 多槽位接口
+    // ================================================================ OneStep 多槽位接口
 
-    fun openOrUpdateSlot(slotId: String, targetApp: HostTarget, aspect: SlotAspect) {
+    fun openOrUpdateSlot(
+        slotId: String,
+        targetApp: HostTarget,
+        aspect: SlotAspect,
+        fixedViewport: SlotViewportSpec? = null,
+    ) {
         stopped = false
         val now = System.currentTimeMillis()
         val existing = slots[slotId]
         if (existing != null) {
             val prevPackage = existing.target.packageName
-            val targetChanged = existing.target.component != targetApp.component
+            val targetChanged = existing.target.component != targetApp.component ||
+                existing.target.userId != targetApp.userId
             val aspectChanged = existing.aspect != aspect
             existing.target = targetApp
             existing.aspect = aspect
             existing.lastActiveAtMs = now
-            if (aspectChanged) {
+            if (targetChanged) {
+                existing.fixedViewport = fixedViewport
+                existing.viewportOverride = null
+                val targetSpec = effectiveSpecFor(existing)
+                if (abs(existing.appliedWidth - targetSpec.logicalWidth) > 8 ||
+                    abs(existing.appliedHeight - targetSpec.logicalHeight) > 8
+                ) {
+                    resizeSlotDisplay(existing, targetSpec)
+                }
+            } else if (aspectChanged && existing.fixedViewport == null) {
                 val spec = specFor(aspect)
                 resizeSlotDisplay(existing, spec)
                 if (existing.displayId != Display.INVALID_DISPLAY) {
@@ -219,7 +263,11 @@ class VdHostService : Service() {
                         if (prevPackage != targetApp.packageName && !isPackageHostedElsewhere(prevPackage, slotId)) {
                             ensureShell().setHostedPackageDisplay(prevPackage, Display.INVALID_DISPLAY)
                         }
-                        ensureShell().setHostedPackageDisplay(targetApp.packageName, dId)
+                        if (isPackageHostedElsewhere(targetApp.packageName, slotId)) {
+                            ensureShell().setHostedPackageDisplay(targetApp.packageName, Display.INVALID_DISPLAY)
+                        } else {
+                            ensureShell().setHostedPackageDisplay(targetApp.packageName, dId)
+                        }
                         launchAppInSlot(existing)
                     }
                 } else if (existing.surface != null) {
@@ -237,6 +285,7 @@ class VdHostService : Service() {
             aspect = aspect,
             state = HostState.Starting(null, 1),
             lastActiveAtMs = now,
+            fixedViewport = fixedViewport,
         )
         slots[slotId] = entry
         enforceLiveSlotBudget(protectedSlotId = slotId)
@@ -254,20 +303,31 @@ class VdHostService : Service() {
         HostLog.i("attachSlotSurface($slotId) token=$token ${spec.logicalWidth}x${spec.logicalHeight}@${spec.densityDpi}")
 
         if (entry.hasLiveDisplay && !entry.hibernated) {
+            val needResize = abs(entry.appliedWidth - spec.logicalWidth) > 8 ||
+                abs(entry.appliedHeight - spec.logicalHeight) > 8
+            if (needResize) {
+                entry.appliedWidth = spec.logicalWidth
+                entry.appliedHeight = spec.logicalHeight
+            }
             if (entry.shellOwnedDisplay) {
                 val dId = entry.displayId
                 scope.launch {
                     entry.opMutex.withLock {
                         if (entry.displayId != dId || entry.surface !== surface) return@withLock
                         val shell = ensureShell()
-                        shell.resizeVirtualDisplay(dId, spec.logicalWidth, spec.logicalHeight, spec.densityDpi)
+                        if (needResize) {
+                            shell.resizeVirtualDisplay(dId, spec.logicalWidth, spec.logicalHeight, spec.densityDpi)
+                        }
                         shell.setVirtualDisplaySurface(dId, surface)
+                        shell.setDisplayImePolicy(dId, entry.imePolicy)
                     }
                 }
             } else {
                 entry.virtualDisplay?.let { vd ->
                     runCatching {
-                        vd.resize(spec.logicalWidth, spec.logicalHeight, spec.densityDpi)
+                        if (needResize) {
+                            vd.resize(spec.logicalWidth, spec.logicalHeight, spec.densityDpi)
+                        }
                         vd.setSurface(surface)
                     }.onFailure {
                         HostLog.w("re-attach slot $slotId surface failed: ${it.javaClass.simpleName}")
@@ -309,23 +369,34 @@ class VdHostService : Service() {
     }
 
     fun setSlotAspect(slotId: String, aspect: SlotAspect) {
+        switchSlotAspectWithSpec(slotId, aspect, null)
+    }
+
+    fun switchSlotAspectWithSpec(slotId: String, aspect: SlotAspect, spec: SlotViewportSpec? = null) {
+        if (spec != null && spec.logicalWidth > 0 && spec.logicalHeight > 0 && spec.densityDpi > 0) {
+            updateViewportSpec(aspect, spec)
+        }
         val entry = slots[slotId] ?: return
-        if (entry.aspect == aspect && entry.viewportOverride == null) return
+        if (entry.fixedViewport != null) {
+            if (entry.aspect == aspect) return
+            entry.fixedViewport = null
+        }
+        val targetSpec = effectiveSpecFor(entry).takeIf {
+            spec == null && entry.aspect == aspect && entry.viewportOverride == null
+        }
+        if (targetSpec != null) return
         entry.aspect = aspect
         entry.viewportOverride = null
         entry.lastActiveAtMs = System.currentTimeMillis()
-        val spec = effectiveSpecFor(entry)
-        resizeSlotDisplay(entry, spec)
-        if (entry.displayId != Display.INVALID_DISPLAY) {
-            val dId = entry.displayId
-            scope.launch { configureVirtualDisplayWindowing(dId) }
-        }
+        val resolvedSpec = effectiveSpecFor(entry)
+        resizeSlotDisplay(entry, resolvedSpec, reconfigureWindowing = true)
         publishSlots()
     }
 
     fun updateSlotViewport(slotId: String, spec: SlotViewportSpec) {
         if (spec.logicalWidth <= 0 || spec.logicalHeight <= 0 || spec.densityDpi <= 0) return
         val entry = slots[slotId] ?: return
+        if (entry.fixedViewport != null) return
         val prev = effectiveSpecFor(entry)
         if (abs(prev.logicalWidth - spec.logicalWidth) <= 8 &&
             abs(prev.logicalHeight - spec.logicalHeight) <= 8 &&
@@ -339,22 +410,50 @@ class VdHostService : Service() {
         publishSlots()
     }
 
+    fun clearSlotViewportOverride(slotId: String) {
+        val entry = slots[slotId] ?: return
+        if (entry.fixedViewport != null) return
+        if (entry.viewportOverride == null) return
+        entry.viewportOverride = null
+        entry.lastActiveAtMs = System.currentTimeMillis()
+        val resolved = effectiveSpecFor(entry)
+        resizeSlotDisplay(entry, resolved)
+        publishSlots()
+    }
+
+    fun setSlotImePolicy(slotId: String, local: Boolean) {
+        val entry = slots[slotId] ?: return
+        val desired = if (local) IME_POLICY_LOCAL else IME_POLICY_FALLBACK_DISPLAY
+        if (entry.imePolicy == desired) return
+        entry.imePolicy = desired
+        val dId = entry.displayId
+        if (dId > Display.DEFAULT_DISPLAY) {
+            scope.launch {
+                ensureShell().setDisplayImePolicy(dId, desired)
+            }
+        }
+    }
+
     fun updateViewportSpec(aspect: SlotAspect, spec: SlotViewportSpec) {
         if (spec.logicalWidth <= 0 || spec.logicalHeight <= 0 || spec.densityDpi <= 0) return
         val prev = specFor(aspect)
-        if (abs(prev.logicalWidth - spec.logicalWidth) <= 8 &&
-            abs(prev.logicalHeight - spec.logicalHeight) <= 8 &&
-            prev.densityDpi == spec.densityDpi
-        ) {
-            return
+        val specChanged = abs(prev.logicalWidth - spec.logicalWidth) > 8 ||
+            abs(prev.logicalHeight - spec.logicalHeight) > 8 ||
+            prev.densityDpi != spec.densityDpi
+        if (specChanged) {
+            viewportSpecs[aspect] = spec
+            HostLog.i("updateViewportSpec($aspect) -> ${spec.logicalWidth}x${spec.logicalHeight}@${spec.densityDpi}")
         }
-        viewportSpecs[aspect] = spec
-        HostLog.i("updateViewportSpec($aspect) -> ${spec.logicalWidth}x${spec.logicalHeight}@${spec.densityDpi}")
         var anyChanged = false
         slots.values.forEach { slot ->
-            if (slot.aspect == aspect && slot.viewportOverride == null) {
-                anyChanged = true
-                resizeSlotDisplay(slot, spec)
+            if (slot.aspect == aspect && slot.fixedViewport == null && slot.viewportOverride == null) {
+                val needResize = specChanged ||
+                    abs(slot.appliedWidth - spec.logicalWidth) > 8 ||
+                    abs(slot.appliedHeight - spec.logicalHeight) > 8
+                if (needResize) {
+                    anyChanged = true
+                    resizeSlotDisplay(slot, spec)
+                }
             }
         }
         if (anyChanged) {
@@ -362,19 +461,46 @@ class VdHostService : Service() {
         }
     }
 
-    private fun resizeSlotDisplay(entry: ManagedSlot, spec: SlotViewportSpec) {
+    private fun resizeSlotDisplay(
+        entry: ManagedSlot,
+        spec: SlotViewportSpec,
+        reconfigureWindowing: Boolean = false,
+    ) {
+        val lockedDpi = entry.lockedDensityDpi.takeIf { it > 0 } ?: spec.densityDpi
+        val safeW = spec.logicalWidth
+        val safeH = spec.logicalHeight
+        if (entry.hasLiveDisplay && entry.appliedWidth == safeW && entry.appliedHeight == safeH) {
+            return
+        }
+        val prevW = entry.appliedWidth
+        val prevH = entry.appliedHeight
+        entry.appliedWidth = safeW
+        entry.appliedHeight = safeH
         if (entry.shellOwnedDisplay && entry.displayId != Display.INVALID_DISPLAY) {
             val dId = entry.displayId
             scope.launch {
                 entry.opMutex.withLock {
                     if (entry.displayId == dId) {
-                        ensureShell().resizeVirtualDisplay(dId, spec.logicalWidth, spec.logicalHeight, spec.densityDpi)
+                        ensureShell().resizeVirtualDisplay(dId, safeW, safeH, lockedDpi)
+                        if (reconfigureWindowing) {
+                            configureVirtualDisplayWindowing(dId)
+                        }
                     }
                 }
             }
         } else {
             entry.virtualDisplay?.let { vd ->
-                runCatching { vd.resize(spec.logicalWidth, spec.logicalHeight, spec.densityDpi) }
+                runCatching {
+                    val curSurface = entry.surface
+                    val needRebind = shouldRebindSurfaceOnResize(prevW, prevH, safeW, safeH)
+                    if (needRebind && curSurface != null && curSurface.isValid) {
+                        vd.setSurface(null)
+                        vd.resize(safeW, safeH, lockedDpi)
+                        vd.setSurface(curSurface)
+                    } else {
+                        vd.resize(safeW, safeH, lockedDpi)
+                    }
+                }
             }
         }
     }
@@ -434,17 +560,49 @@ class VdHostService : Service() {
         downTimeMs: Long,
         eventTimeMs: Long,
     ) {
-        val entry = slots[slotId] ?: return
-        val dId = entry.displayId
-        if (dId <= Display.DEFAULT_DISPLAY) return
-        if (action == android.view.MotionEvent.ACTION_DOWN || action == android.view.MotionEvent.ACTION_UP) {
-            entry.lastActiveAtMs = System.currentTimeMillis()
-            if (action == android.view.MotionEvent.ACTION_DOWN) {
-                entry.consecutiveRootBackCount = 0
-                entry.lastBackTopActivity = null
+        val entry = slots[slotId]
+        val masked = action and android.view.MotionEvent.ACTION_MASK
+        if (entry == null) {
+            if (HostLog.isFileLoggingEnabled && masked != android.view.MotionEvent.ACTION_MOVE) {
+                HostLog.event("VD_TOUCH", "DROPPED slot=$slotId act=$masked reason=slot_missing")
             }
+            return
         }
-        ensureShell().injectTouchFast(dId, action, x, y, downTimeMs, eventTimeMs)
+        val dId = entry.displayId
+        if (dId <= Display.DEFAULT_DISPLAY) {
+            if (HostLog.isFileLoggingEnabled && masked != android.view.MotionEvent.ACTION_MOVE) {
+                HostLog.event("VD_TOUCH", "DROPPED slot=$slotId display=$dId act=$masked reason=invalid_display")
+            }
+            return
+        }
+        if (masked == android.view.MotionEvent.ACTION_DOWN) {
+            isTouchActive = true
+            lastTouchDownX = x
+            lastTouchDownY = y
+            lastTouchDownMs = eventTimeMs
+            entry.lastActiveAtMs = System.currentTimeMillis()
+            entry.consecutiveRootBackCount = 0
+            entry.lastBackTopActivity = null
+        } else if (masked == android.view.MotionEvent.ACTION_UP) {
+            isTouchActive = false
+            entry.lastActiveAtMs = System.currentTimeMillis()
+            if (isTapLikeGestureForOrientationProbe(
+                    downX = lastTouchDownX,
+                    downY = lastTouchDownY,
+                    upX = x,
+                    upY = y,
+                    durationMs = eventTimeMs - lastTouchDownMs,
+                )
+            ) {
+                scheduleFastOrientationProbe()
+            }
+        } else if (masked == android.view.MotionEvent.ACTION_CANCEL) {
+            isTouchActive = false
+        }
+        val sent = ensureShell().injectTouchFast(dId, action, x, y, downTimeMs, eventTimeMs)
+        if (!sent && HostLog.isFileLoggingEnabled && masked != android.view.MotionEvent.ACTION_MOVE) {
+            HostLog.event("VD_TOUCH", "DROPPED slot=$slotId display=$dId act=$masked reason=shell_not_bound")
+        }
     }
 
     fun injectSlotMultiTouch(
@@ -457,18 +615,49 @@ class VdHostService : Service() {
         downTimeMs: Long,
         eventTimeMs: Long,
     ) {
-        val entry = slots[slotId] ?: return
-        val dId = entry.displayId
-        if (dId <= Display.DEFAULT_DISPLAY || pointerCount <= 0) return
+        val entry = slots[slotId]
         val masked = action and android.view.MotionEvent.ACTION_MASK
-        if (masked == android.view.MotionEvent.ACTION_DOWN || masked == android.view.MotionEvent.ACTION_UP) {
-            entry.lastActiveAtMs = System.currentTimeMillis()
-            if (masked == android.view.MotionEvent.ACTION_DOWN) {
-                entry.consecutiveRootBackCount = 0
-                entry.lastBackTopActivity = null
+        if (entry == null) {
+            if (HostLog.isFileLoggingEnabled && masked != android.view.MotionEvent.ACTION_MOVE) {
+                HostLog.event("VD_TOUCH", "DROPPED slot=$slotId act=$masked reason=slot_missing")
             }
+            return
         }
-        ensureShell().injectMultiTouchFast(dId, action, pointerCount, pointerIds, xs, ys, downTimeMs, eventTimeMs)
+        val dId = entry.displayId
+        if (dId <= Display.DEFAULT_DISPLAY || pointerCount <= 0) {
+            if (HostLog.isFileLoggingEnabled && masked != android.view.MotionEvent.ACTION_MOVE) {
+                HostLog.event("VD_TOUCH", "DROPPED slot=$slotId display=$dId act=$masked ptrs=$pointerCount reason=invalid_display_or_ptrs")
+            }
+            return
+        }
+        if (masked == android.view.MotionEvent.ACTION_DOWN) {
+            isTouchActive = true
+            lastTouchDownX = xs[0]
+            lastTouchDownY = ys[0]
+            lastTouchDownMs = eventTimeMs
+            entry.lastActiveAtMs = System.currentTimeMillis()
+            entry.consecutiveRootBackCount = 0
+            entry.lastBackTopActivity = null
+        } else if (masked == android.view.MotionEvent.ACTION_UP) {
+            isTouchActive = false
+            entry.lastActiveAtMs = System.currentTimeMillis()
+            if (isTapLikeGestureForOrientationProbe(
+                    downX = lastTouchDownX,
+                    downY = lastTouchDownY,
+                    upX = xs[0],
+                    upY = ys[0],
+                    durationMs = eventTimeMs - lastTouchDownMs,
+                )
+            ) {
+                scheduleFastOrientationProbe()
+            }
+        } else if (masked == android.view.MotionEvent.ACTION_CANCEL) {
+            isTouchActive = false
+        }
+        val sent = ensureShell().injectMultiTouchFast(dId, action, pointerCount, pointerIds, xs, ys, downTimeMs, eventTimeMs)
+        if (!sent && HostLog.isFileLoggingEnabled && masked != android.view.MotionEvent.ACTION_MOVE) {
+            HostLog.event("VD_TOUCH", "DROPPED slot=$slotId display=$dId act=$masked reason=shell_not_bound")
+        }
     }
 
     fun injectSlotTap(slotId: String, x: Int, y: Int) {
@@ -492,6 +681,60 @@ class VdHostService : Service() {
         }
     }
 
+    fun deleteCharInSlot(slotId: String) {
+        injectSlotKey(slotId, android.view.KeyEvent.KEYCODE_DEL)
+    }
+
+    fun clearInputInSlot(slotId: String) {
+        val entry = slots[slotId] ?: return
+        val dId = entry.displayId
+        if (dId <= Display.DEFAULT_DISPLAY) return
+        entry.lastActiveAtMs = System.currentTimeMillis()
+        scope.launch(inputDispatcher) {
+            val shell = ensureShell()
+            val meta = android.view.KeyEvent.META_CTRL_ON or android.view.KeyEvent.META_CTRL_LEFT_ON
+            if (!shell.injectKeyComboFast(dId, android.view.KeyEvent.KEYCODE_A, meta)) {
+                shell.exec("/system/bin/input -d $dId keycombination ${android.view.KeyEvent.KEYCODE_CTRL_LEFT} ${android.view.KeyEvent.KEYCODE_A}")
+            }
+            delay(45L)
+            if (!shell.injectKeyFast(dId, android.view.KeyEvent.KEYCODE_DEL)) {
+                shell.exec("/system/bin/input -d $dId keyevent ${android.view.KeyEvent.KEYCODE_DEL}")
+            }
+        }
+    }
+
+    fun pasteClipboardToSlot(
+        slotId: String,
+        sendEnter: Boolean,
+        initialDelayMs: Long = 80L,
+        enterDelayMs: Long = 100L,
+        onComplete: (Boolean) -> Unit = {},
+    ) {
+        val entry = slots[slotId]
+        val dId = entry?.displayId ?: Display.INVALID_DISPLAY
+        if (entry == null || dId <= Display.DEFAULT_DISPLAY) {
+            onComplete(false)
+            return
+        }
+        entry.lastActiveAtMs = System.currentTimeMillis()
+        scope.launch(inputDispatcher) {
+            if (initialDelayMs > 0L) delay(initialDelayMs)
+            val shell = ensureShell()
+            if (!shell.injectKeyFast(dId, android.view.KeyEvent.KEYCODE_PASTE)) {
+                shell.exec("/system/bin/input -d $dId keyevent ${android.view.KeyEvent.KEYCODE_PASTE}")
+            }
+            if (sendEnter) {
+                if (enterDelayMs > 0L) delay(enterDelayMs)
+                if (!shell.injectKeyFast(dId, android.view.KeyEvent.KEYCODE_ENTER)) {
+                    shell.exec("/system/bin/input -d $dId keyevent ${android.view.KeyEvent.KEYCODE_ENTER}")
+                }
+            }
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                onComplete(true)
+            }
+        }
+    }
+
     /**
      * 向指定槽位虚拟屏注入返回键，并在动画结束后检查该虚拟屏是否已无前台 Activity，
      * 或应用（如微信 `LauncherUI`）在根页面调用 `moveTaskToBack` 滞留原地；
@@ -505,6 +748,7 @@ class VdHostService : Service() {
         if (!ensureShell().injectKeyFast(dId, android.view.KeyEvent.KEYCODE_BACK)) {
             injectToDisplay(dId, "/system/bin/input -d $dId keyevent ${android.view.KeyEvent.KEYCODE_BACK}")
         }
+        scheduleFastOrientationProbe()
         scope.launch {
             entry.backCheckMutex.withLock {
                 delay(320L)
@@ -563,6 +807,30 @@ class VdHostService : Service() {
         scope.launch {
             val res = ensureShell().exec(command)
             onResult(res)
+        }
+    }
+
+    fun syncDiagnosticLogging(enabled: Boolean) {
+        shellPort?.syncDiagnosticLoggingEnabled(enabled)
+    }
+
+    fun isShellReady(): Boolean = ShizukuGate.status(this) == ShizukuStatus.READY
+
+    suspend fun dumpShellDiagnosticLog(): String? {
+        if (!isShellReady()) return null
+        return ensureShell().dumpDiagnosticLog()
+    }
+
+    suspend fun execShellBounded(command: String, maxOutputBytes: Int = 150_000): ShellResult {
+        if (!isShellReady()) return ShellResult(-1, "", "shell not ready")
+        return ensureShell().execBounded(command, maxOutputBytes)
+    }
+
+    fun describeActiveSlots(): String {
+        if (slots.isEmpty()) return "(no active slots)"
+        return slots.values.joinToString("\n") { s ->
+            val spec = effectiveSpecFor(s)
+            "slot=${s.slotId} pkg=${s.target.packageName} label=${s.target.label} displayId=${s.displayId} shellOwned=${s.shellOwnedDisplay} aspect=${s.aspect} vp=${spec.logicalWidth}x${spec.logicalHeight}@${spec.densityDpi} state=${s.state} hibernated=${s.hibernated} hasSurface=${s.surface != null}"
         }
     }
 
@@ -640,6 +908,9 @@ class VdHostService : Service() {
             entry.virtualDisplay = null
             entry.shellOwnedDisplay = true
             entry.displayId = shellDisplayId
+            entry.lockedDensityDpi = spec.densityDpi
+            entry.appliedWidth = spec.logicalWidth
+            entry.appliedHeight = spec.logicalHeight
             HostLog.i("slot(${entry.slotId}) created trusted shell virtual display id=$shellDisplayId ${spec.logicalWidth}x${spec.logicalHeight}@${spec.densityDpi}")
         } else {
             val vd = try {
@@ -662,16 +933,24 @@ class VdHostService : Service() {
             entry.virtualDisplay = vd
             entry.shellOwnedDisplay = false
             entry.displayId = vd.display.displayId
+            entry.lockedDensityDpi = spec.densityDpi
+            entry.appliedWidth = spec.logicalWidth
+            entry.appliedHeight = spec.logicalHeight
             HostLog.w("slot(${entry.slotId}) fell back to local virtual display id=${entry.displayId}")
-            shell.setDisplayImePolicy(entry.displayId, 1)
+            shell.setDisplayImePolicy(entry.displayId, entry.imePolicy)
         }
 
         entry.hibernated = false
         entry.state = HostState.Starting(entry.displayId, entry.attempt)
         publishSlots()
 
-        // 注册防逃逸任务栈守卫：即便遇到特殊 singleTask/ROM 路由逃逸到 display 0，也会毫秒级拉回本小窗
-        shell.setHostedPackageDisplay(entry.target.packageName, entry.displayId)
+        // 注册防逃逸任务栈守卫：若同包名正同时运行原版+双开多个实例，则解除单包名防逃逸绑定避免互相抢拉
+        if (isPackageHostedElsewhere(entry.target.packageName, entry.slotId)) {
+            shell.setHostedPackageDisplay(entry.target.packageName, Display.INVALID_DISPLAY)
+        } else {
+            shell.setHostedPackageDisplay(entry.target.packageName, entry.displayId)
+        }
+        shell.setDisplayImePolicy(entry.displayId, entry.imePolicy)
         configureVirtualDisplayWindowing(entry.displayId)
         launchAppInSlot(entry)
     }
@@ -746,12 +1025,21 @@ class VdHostService : Service() {
         if (oldDisplayId != Display.INVALID_DISPLAY) {
             val activeShell = synchronized(shellLock) { shellPort }
             if (activeShell != null) {
+                val remainingSamePkg = slots.values.firstOrNull {
+                    it.slotId != entry.slotId &&
+                        it.hasLiveDisplay &&
+                        !it.hibernated &&
+                        it.target.packageName == oldPkg
+                }
                 scope.launch {
                     entry.opMutex.withLock {
                         if (wasShellOwned) {
                             activeShell.releaseVirtualDisplay(oldDisplayId)
                         } else if (!isPackageHostedElsewhere(oldPkg, entry.slotId)) {
                             activeShell.setHostedPackageDisplay(oldPkg, Display.INVALID_DISPLAY)
+                        }
+                        if (remainingSamePkg != null && !isPackageHostedElsewhere(oldPkg, remainingSamePkg.slotId)) {
+                            activeShell.setHostedPackageDisplay(oldPkg, remainingSamePkg.displayId)
                         }
                     }
                 }
@@ -765,6 +1053,7 @@ class VdHostService : Service() {
     }
 
     private fun publishSlots() {
+        hasActiveLiveSlots = slots.values.any { it.hasLiveDisplay && !it.hibernated }
         _slotsState.value = slots.mapValues { (_, v) -> v.toSnapshot(effectiveSpecFor(v)) }
     }
 
@@ -806,10 +1095,14 @@ class VdHostService : Service() {
             // 用户主动外发到主屏自由小窗/全屏前，先解除该包名的小窗防逃逸锁定
             shell.setHostedPackageDisplay(targetApp.packageName, Display.INVALID_DISPLAY)
             shell.exec("/system/bin/settings put global enable_freeform_support 1")
-            val startCmd = if (targetApp.activityName.isNotBlank()) {
-                "/system/bin/am start --windowingMode 5 -n ${targetApp.component}"
-            } else {
-                "/system/bin/monkey -p ${targetApp.packageName} -c android.intent.category.LAUNCHER 1"
+            val userFlag = if (targetApp.userId != 0) " --user ${targetApp.userId}" else ""
+            val startCmd = when {
+                targetApp.activityName.isNotBlank() ->
+                    "/system/bin/am start$userFlag --windowingMode 5 -n ${targetApp.component}"
+                targetApp.userId != 0 ->
+                    "/system/bin/am start$userFlag --windowingMode 5 ${targetApp.packageName}"
+                else ->
+                    "/system/bin/monkey -p ${targetApp.packageName} -c android.intent.category.LAUNCHER 1"
             }
             val res = shell.exec(startCmd)
             HostLog.i("launchFreeformViaShell(${targetApp.label}) -> ${res.summary()}")
@@ -926,9 +1219,85 @@ class VdHostService : Service() {
         }
     }
 
+    fun setOrientationMonitorEnabled(enabled: Boolean) {
+        if (orientationMonitorEnabled == enabled && (enabled == (orientationLoopJob?.isActive == true))) {
+            return
+        }
+        orientationMonitorEnabled = enabled
+        if (!enabled) {
+            orientationLoopJob?.cancel()
+            orientationLoopJob = null
+            orientationFastProbeJob?.cancel()
+            orientationFastProbeJob = null
+            return
+        }
+        if (orientationLoopJob?.isActive == true) return
+        orientationLoopJob = scope.launch(Dispatchers.IO) {
+            while (orientationMonitorEnabled && !stopped) {
+                if (!isTouchActive &&
+                    hasActiveLiveSlots &&
+                    ShizukuGate.status(this@VdHostService) == ShizukuStatus.READY
+                ) {
+                    probeDisplayOrientationsOnce(force = false)
+                }
+                delay(450L)
+            }
+        }
+    }
+
+    private fun scheduleFastOrientationProbe() {
+        if (!orientationMonitorEnabled || stopped) return
+        orientationFastProbeJob?.cancel()
+        orientationFastProbeJob = scope.launch(Dispatchers.IO) {
+            val delays = longArrayOf(90L, 130L, 200L)
+            for (waitMs in delays) {
+                delay(waitMs)
+                if (!orientationMonitorEnabled || stopped || isTouchActive) return@launch
+                if (probeDisplayOrientationsOnce(force = true)) {
+                    return@launch
+                }
+            }
+        }
+    }
+
+    private suspend fun probeDisplayOrientationsOnce(force: Boolean = false): Boolean {
+        if (!orientationMonitorEnabled || stopped || isTouchActive) return false
+        val nowUptime = android.os.SystemClock.uptimeMillis()
+        if (!force && (nowUptime - lastOrientationProbeMs) < 120L) return false
+        if (!hasActiveLiveSlots || ShizukuGate.status(this) != ShizukuStatus.READY) return false
+        return orientationProbeMutex.withLock {
+            if (!orientationMonitorEnabled || stopped || isTouchActive) return@withLock false
+            lastOrientationProbeMs = android.os.SystemClock.uptimeMillis()
+            val res = ensureShell().exec("dumpsys activity activities | grep -E 'Display #|Hist  #|state=|requestedOrientation='")
+            if (!res.isSuccess || res.stdout.isBlank()) return@withLock false
+            val parsed = parseDisplayTopOrientationRequests(res.stdout)
+            if (parsed.isEmpty()) return@withLock false
+            var changed = false
+            kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                for (entry in slots.values) {
+                    if (!entry.hasLiveDisplay || entry.hibernated) continue
+                    val nextOrient = parsed[entry.displayId] ?: continue
+                    if (entry.requestedOrientation != nextOrient) {
+                        entry.requestedOrientation = nextOrient
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    publishSlots()
+                }
+            }
+            changed
+        }
+    }
+
     fun stopHosting() {
         HostLog.i("stop hosting")
         stopped = true
+        orientationMonitorEnabled = false
+        orientationLoopJob?.cancel()
+        orientationLoopJob = null
+        orientationFastProbeJob?.cancel()
+        orientationFastProbeJob = null
         legacyBuildJob?.cancel()
         legacyBuildJob = null
         val remoteIds = ArrayList<Int>()
@@ -1011,10 +1380,11 @@ class VdHostService : Service() {
         clearTask: Boolean = false,
     ): String {
         val clearFlag = if (clearTask) " --activity-clear-task -f 0x10000000" else " -f 0x10000000"
+        val userFlag = if (appTarget.userId != 0) " --user ${appTarget.userId}" else ""
         return if (appTarget.activityName.isNotBlank()) {
-            "/system/bin/am start --display $targetDisplayId$clearFlag -n ${appTarget.component}"
+            "/system/bin/am start$userFlag --display $targetDisplayId$clearFlag -n ${appTarget.component}"
         } else {
-            "/system/bin/am start --display $targetDisplayId$clearFlag ${appTarget.packageName}"
+            "/system/bin/am start$userFlag --display $targetDisplayId$clearFlag ${appTarget.packageName}"
         }
     }
 
@@ -1205,8 +1575,8 @@ class VdHostService : Service() {
         const val VD_NAME = "DeskTerminal:hosting"
         const val VD_FLAGS = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
 
-        /** 最大同时保活的真实虚拟屏数量（1 主区 + 1 竖屏副窗 + 4 顶部副窗 = 6）。超额副窗自动休眠。 */
-        const val MAX_LIVE_SLOTS = 6
+        /** 最大同时保活的真实虚拟屏数量（超额副窗自动休眠，点按换回主屏时秒唤醒）。 */
+        const val MAX_LIVE_SLOTS = 8
 
         const val MAX_ATTEMPTS = 3
         const val REBUILD_DELAY_MS = 600L
@@ -1217,7 +1587,23 @@ class VdHostService : Service() {
 
         const val CHANNEL_ID = "desk_hosting"
         const val NOTIFICATION_ID = 9101
+
+        const val IME_POLICY_LOCAL = 0
+        const val IME_POLICY_FALLBACK_DISPLAY = 1
     }
+}
+
+internal fun isTapLikeGestureForOrientationProbe(
+    downX: Float,
+    downY: Float,
+    upX: Float,
+    upY: Float,
+    durationMs: Long,
+): Boolean {
+    if (durationMs !in 0L..600L) return false
+    val dx = upX - downX
+    val dy = upY - downY
+    return (dx * dx + dy * dy) <= 48f * 48f
 }
 
 internal data class DisplayTopState(

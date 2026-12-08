@@ -31,6 +31,9 @@ import android.view.Surface
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -79,6 +82,8 @@ class HostShellService : IHostShell.Stub {
     private class HeldDisplay(
         val virtualDisplay: VirtualDisplay,
         var surface: Surface?,
+        var width: Int = 0,
+        var height: Int = 0,
     )
 
     private data class SimpleTaskInfo(
@@ -99,6 +104,19 @@ class HostShellService : IHostShell.Stub {
 
     @Volatile
     private var atmMoveTaskToFrontMethod: Method? = null
+
+    @Volatile
+    private var atmSetFocusedTaskMethod: Method? = null
+
+    private val lastImePolicyEnsureMs = ConcurrentHashMap<Int, Long>()
+
+    private val desiredImePolicyByDisplay = ConcurrentHashMap<Int, Int>()
+
+    @Volatile
+    private var lastFocusEnsureDisplayId: Int = Display.INVALID_DISPLAY
+
+    @Volatile
+    private var lastFocusEnsureMs: Long = 0L
 
     @Volatile
     private var boundClientToken: IBinder? = null
@@ -157,6 +175,17 @@ class HostShellService : IHostShell.Stub {
     }
     private val inputInjectLock = Any()
     private val touchSanitizer = TouchStreamSanitizer()
+    private val singleTouchIds = intArrayOf(0)
+    private val singleTouchXs = FloatArray(1)
+    private val singleTouchYs = FloatArray(1)
+
+    @Volatile
+    private var diagnosticLoggingEnabled: Boolean = false
+    private val diagRingLock = Any()
+    private val diagRing = ArrayDeque<String>(2048)
+    private val diagTimeFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT)
+    @Volatile
+    private var lastOrphanMoveLogMs: Long = 0L
 
     private val containmentInitialized = AtomicBoolean(false)
     private val containmentExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -190,9 +219,55 @@ class HostShellService : IHostShell.Stub {
     @Volatile
     private var audioFocusIgnoredPackage: String? = null
 
-    // ================================================================ 1. Shell 命令通道
+    // ================================================================ 1. Shell 命令通道与诊断环形日志
 
-    override fun exec(command: String): Array<String> {
+    private fun recordDiag(level: String, message: String, toLogcat: Boolean = true) {
+        if (toLogcat) {
+            when (level) {
+                "W" -> Log.w(TAG, message)
+                "E" -> Log.e(TAG, message)
+                else -> Log.i(TAG, message)
+            }
+        }
+        val ts = diagTimeFormat.format(LocalTime.now())
+        val line = "$ts $level $message"
+        synchronized(diagRingLock) {
+            if (diagRing.size >= DIAG_RING_MAX_LINES) {
+                diagRing.removeFirst()
+            }
+            diagRing.addLast(line)
+        }
+    }
+
+    override fun setDiagnosticLoggingEnabled(enabled: Boolean) {
+        diagnosticLoggingEnabled = enabled
+        recordDiag("I", "diagLogging=$enabled")
+    }
+
+    override fun dumpDiagnosticLog(): String {
+        val snapshot = synchronized(diagRingLock) { diagRing.toList() }
+        if (snapshot.isEmpty()) return ""
+        val selected = ArrayList<String>(snapshot.size)
+        var chars = 0
+        for (i in snapshot.lastIndex downTo 0) {
+            val line = snapshot[i]
+            val add = line.length + 1
+            if (chars + add > DIAG_DUMP_MAX_CHARS && selected.isNotEmpty()) break
+            selected.add(line)
+            chars += add
+        }
+        selected.reverse()
+        return selected.joinToString("\n")
+    }
+
+    override fun exec(command: String): Array<String> = execBoundedInternal(command, Int.MAX_VALUE)
+
+    override fun execBounded(command: String, maxOutputBytes: Int): Array<String> {
+        val limit = maxOutputBytes.coerceIn(4_096, EXEC_BOUNDED_MAX_CHARS)
+        return execBoundedInternal(command, limit)
+    }
+
+    private fun execBoundedInternal(command: String, maxChars: Int): Array<String> {
         return try {
             val process = Runtime.getRuntime().exec(
                 arrayOf(SH, "-c", command),
@@ -205,15 +280,43 @@ class HostShellService : IHostShell.Stub {
             )
             val stdout = StringBuilder()
             val stderr = StringBuilder()
+            var stdoutTotal = 0L
+            var stderrTotal = 0L
             val outThread = Thread(
                 Runnable {
-                    runCatching { process.inputStream.bufferedReader().use { stdout.append(it.readText()) } }
+                    runCatching {
+                        process.inputStream.bufferedReader().use { reader ->
+                            val buf = CharArray(4096)
+                            while (true) {
+                                val n = reader.read(buf)
+                                if (n <= 0) break
+                                stdoutTotal += n
+                                val remain = maxChars - stdout.length
+                                if (remain > 0) {
+                                    stdout.append(buf, 0, minOf(n, remain))
+                                }
+                            }
+                        }
+                    }
                 },
                 "host-shell-stdout",
             )
             val errThread = Thread(
                 Runnable {
-                    runCatching { process.errorStream.bufferedReader().use { stderr.append(it.readText()) } }
+                    runCatching {
+                        process.errorStream.bufferedReader().use { reader ->
+                            val buf = CharArray(4096)
+                            while (true) {
+                                val n = reader.read(buf)
+                                if (n <= 0) break
+                                stderrTotal += n
+                                val remain = maxChars - stderr.length
+                                if (remain > 0) {
+                                    stderr.append(buf, 0, minOf(n, remain))
+                                }
+                            }
+                        }
+                    }
                 },
                 "host-shell-stderr",
             )
@@ -227,6 +330,13 @@ class HostShellService : IHostShell.Stub {
             }
             outThread.join(1000L)
             errThread.join(1000L)
+
+            if (stdoutTotal > maxChars) {
+                stdout.append("\n[truncated totalChars=$stdoutTotal limit=$maxChars]")
+            }
+            if (stderrTotal > maxChars) {
+                stderr.append("\n[truncated totalChars=$stderrTotal limit=$maxChars]")
+            }
 
             val exitCode = runCatching { process.exitValue() }.getOrDefault(-1)
             arrayOf(exitCode.toString(), stdout.toString(), stderr.toString())
@@ -296,8 +406,8 @@ class HostShellService : IHostShell.Stub {
             created = tryCreateVd(dm, name, width, height, densityDpi, surface, flags, targetRefreshRate)
             if (created != null) {
                 val id = created.display?.displayId ?: Display.INVALID_DISPLAY
-                Log.i(
-                    TAG,
+                recordDiag(
+                    "I",
                     "createVirtualDisplay($name) succeeded on tier=${idx + 1} flags=0x${flags.toString(16)} displayId=$id ${width}x${height}@${densityDpi} ${targetRefreshRate}Hz",
                 )
                 break
@@ -316,10 +426,12 @@ class HostShellService : IHostShell.Stub {
             return Display.INVALID_DISPLAY
         }
 
-        virtualDisplays[displayId] = HeldDisplay(created, surface)
-        // 默认将虚拟屏软键盘策略设为 FALLBACK_DISPLAY (1)：打字时键盘在主屏全宽弹出并回输到虚拟屏，
-        // 避免在窄竖屏小窗里弹出键盘挤爆或遮挡聊天/搜索内容（参考 Mi-Freeform）。
-        val imeOk = runCatching { setDisplayImePolicy(displayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY) }.getOrDefault(false)
+        virtualDisplays[displayId] = HeldDisplay(created, surface, width, height)
+        // 默认将虚拟屏软键盘策略设为 FALLBACK_DISPLAY (1)：在宿主主屏全宽弹出并回输到虚拟屏，
+        // 避免虚拟屏无系统装饰时系统拒绝挂载 IME 窗口导致键盘无法呼出。
+        val imeOk = runCatching {
+            setDisplayImePolicy(displayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY)
+        }.getOrDefault(false)
         System.err.println("HostShellService: createVirtualDisplay($name) -> id=$displayId imePolicyOk=$imeOk")
         System.err.flush()
         return displayId
@@ -361,7 +473,7 @@ class HostShellService : IHostShell.Stub {
                 dm.createVirtualDisplay(name, width, height, densityDpi, surface, flags)
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "tryCreateVd(flags=0x${flags.toString(16)}) failed: ${t.javaClass.simpleName}: ${t.message}")
+            recordDiag("W", "tryCreateVd(flags=0x${flags.toString(16)}) failed: ${t.javaClass.simpleName}: ${t.message}")
             null
         }
     }
@@ -370,7 +482,17 @@ class HostShellService : IHostShell.Stub {
         val held = virtualDisplays[displayId] ?: return false
         if (width <= 0 || height <= 0 || densityDpi <= 0) return false
         return runCatching {
-            held.virtualDisplay.resize(width, height, densityDpi)
+            val needRebind = shouldRebindSurfaceOnResize(held.width, held.height, width, height)
+            val curSurface = held.surface
+            if (needRebind && curSurface != null && curSurface.isValid) {
+                held.virtualDisplay.surface = null
+                held.virtualDisplay.resize(width, height, densityDpi)
+                held.virtualDisplay.surface = curSurface
+            } else {
+                held.virtualDisplay.resize(width, height, densityDpi)
+            }
+            held.width = width
+            held.height = height
             true
         }.getOrElse { t ->
             Log.w(TAG, "resizeVirtualDisplay($displayId) failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -400,6 +522,8 @@ class HostShellService : IHostShell.Stub {
 
     override fun releaseVirtualDisplay(displayId: Int) {
         touchSanitizer.clearDisplay(displayId)
+        desiredImePolicyByDisplay.remove(displayId)
+        lastImePolicyEnsureMs.remove(displayId)
         val held = virtualDisplays.remove(displayId) ?: return
         hostedPackages.entries.removeIf { it.value == displayId }
         runCatching { held.virtualDisplay.release() }
@@ -473,6 +597,12 @@ class HostShellService : IHostShell.Stub {
                     m.parameterTypes[1] == Int::class.javaPrimitiveType
             }
 
+            atmSetFocusedTaskMethod = service.javaClass.methods.firstOrNull { m ->
+                (m.name == "setFocusedRootTask" || m.name == "setFocusedStack") &&
+                    m.parameterTypes.size == 1 &&
+                    m.parameterTypes[0] == Int::class.javaPrimitiveType
+            }
+
             // 查找 getTasks 重载（兼容 Android 10~17 的 1/3/4 参版本）
             atmGetTasksMethod = service.javaClass.methods
                 .filter { it.name == "getTasks" && it.parameterTypes.firstOrNull() == Int::class.javaPrimitiveType }
@@ -529,7 +659,7 @@ class HostShellService : IHostShell.Stub {
             if (registerMethod != null) {
                 registerMethod.invoke(service, proxy)
                 taskListenerRegistered = true
-                Log.i(TAG, "registerTaskStackListener succeeded (txChanged=$txChanged txCreated=$txCreated txFront=$txMovedToFront)")
+                recordDiag("I", "registerTaskStackListener succeeded (txChanged=$txChanged txCreated=$txCreated txFront=$txMovedToFront)")
             }
         } catch (t: Throwable) {
             Log.w(TAG, "initActivityTaskManagerAndListener failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -606,7 +736,7 @@ class HostShellService : IHostShell.Stub {
             lastBackInjectAtMs = 0L
             val hostTaskId = display0Tasks[deskIdx].taskId
             bringHostTaskToFront(service, hostTaskId)
-            Log.i(TAG, "containment blocked HOME hijack after BACK -> restored $hostAppPackage (task=$hostTaskId)")
+            recordDiag("I", "containment blocked HOME hijack after BACK -> restored $hostAppPackage (task=$hostTaskId)")
             return
         }
         if (!allBelongToHosted) return
@@ -624,9 +754,9 @@ class HostShellService : IHostShell.Stub {
             recentPullBackMs[task.taskId] = now
             runCatching {
                 moveTask.invoke(service, task.taskId, targetDisplayId)
-                Log.i(TAG, "containment pulled escaped task=${task.taskId} (${task.packageName}) from display 0 -> display $targetDisplayId")
+                recordDiag("I", "containment pulled escaped task=${task.taskId} (${task.packageName}) from display 0 -> display $targetDisplayId")
             }.onFailure { t ->
-                Log.w(TAG, "moveRootTaskToDisplay(${task.taskId} -> $targetDisplayId) failed: ${t.javaClass.simpleName}: ${t.message}")
+                recordDiag("W", "moveRootTaskToDisplay(${task.taskId} -> $targetDisplayId) failed: ${t.javaClass.simpleName}: ${t.message}")
             }
         }
     }
@@ -725,23 +855,34 @@ class HostShellService : IHostShell.Stub {
         eventTimeMs: Long,
     ) {
         if (displayId <= Display.DEFAULT_DISPLAY) return
+        if ((action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_DOWN) {
+            ensureVirtualDisplayFocusedAsync(displayId)
+        }
         ensureInputInjectorReady()
         val im = inputManagerObj ?: return
         val inject = injectInputEventMethod ?: return
 
         synchronized(inputInjectLock) {
-            val events = touchSanitizer.sanitize(
+            singleTouchIds[0] = 0
+            singleTouchXs[0] = x
+            singleTouchYs[0] = y
+            val trace = touchSanitizer.sanitizeWithTrace(
                 displayId = displayId,
                 action = action,
                 pointerCount = 1,
-                pointerIds = intArrayOf(0),
-                xs = floatArrayOf(x),
-                ys = floatArrayOf(y),
+                pointerIds = singleTouchIds,
+                xs = singleTouchXs,
+                ys = singleTouchYs,
                 downTimeMs = downTimeMs,
                 eventTimeMs = eventTimeMs,
             )
-            for (sanitized in events) {
-                injectSanitizedMotionEvent(displayId, im, inject, sanitized)
+            if (trace.events.isEmpty()) {
+                logSkippedTouch(displayId, action, 1, x, y, downTimeMs, eventTimeMs, trace.note)
+                return
+            }
+            for (sanitized in trace.events) {
+                val res = injectSanitizedMotionEvent(displayId, im, inject, sanitized)
+                logInjectedTouch(displayId, action, sanitized, trace.note, res)
             }
         }
     }
@@ -758,13 +899,16 @@ class HostShellService : IHostShell.Stub {
     ) {
         if (displayId <= Display.DEFAULT_DISPLAY || pointerCount <= 0) return
         if (pointerIds == null || xs == null || ys == null) return
+        if ((action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_DOWN) {
+            ensureVirtualDisplayFocusedAsync(displayId)
+        }
 
         ensureInputInjectorReady()
         val im = inputManagerObj ?: return
         val inject = injectInputEventMethod ?: return
 
         synchronized(inputInjectLock) {
-            val events = touchSanitizer.sanitize(
+            val trace = touchSanitizer.sanitizeWithTrace(
                 displayId = displayId,
                 action = action,
                 pointerCount = pointerCount,
@@ -774,21 +918,91 @@ class HostShellService : IHostShell.Stub {
                 downTimeMs = downTimeMs,
                 eventTimeMs = eventTimeMs,
             )
-            for (sanitized in events) {
-                injectSanitizedMotionEvent(displayId, im, inject, sanitized)
+            if (trace.events.isEmpty()) {
+                logSkippedTouch(displayId, action, pointerCount, xs[0], ys[0], downTimeMs, eventTimeMs, trace.note)
+                return
+            }
+            for (sanitized in trace.events) {
+                val res = injectSanitizedMotionEvent(displayId, im, inject, sanitized)
+                logInjectedTouch(displayId, action, sanitized, trace.note, res)
             }
         }
     }
+
+    private fun logSkippedTouch(
+        displayId: Int,
+        rawAction: Int,
+        pointerCount: Int,
+        x: Float,
+        y: Float,
+        downTimeMs: Long,
+        eventTimeMs: Long,
+        note: String?,
+    ) {
+        if (!diagnosticLoggingEnabled) return
+        val masked = rawAction and MotionEvent.ACTION_MASK
+        if (masked == MotionEvent.ACTION_MOVE) {
+            if (note == null) return
+            val now = SystemClock.uptimeMillis()
+            if (now - lastOrphanMoveLogMs < 500L) return
+            lastOrphanMoveLogMs = now
+        }
+        recordDiag(
+            "W",
+            "[SHELL_TOUCH] d=$displayId raw=${actionName(rawAction)} emitted=NONE ptrs=$pointerCount pos=(${fmtCoord(x)},${fmtCoord(y)}) downMs=$downTimeMs evtMs=$eventTimeMs note=${note ?: "-"}",
+            toLogcat = false,
+        )
+    }
+
+    private fun logInjectedTouch(
+        displayId: Int,
+        rawAction: Int,
+        sanitized: SanitizedTouchEvent,
+        note: String?,
+        injected: Boolean?,
+    ) {
+        val maskedSanitized = sanitized.action and MotionEvent.ACTION_MASK
+        val isNormalMove = maskedSanitized == MotionEvent.ACTION_MOVE && note == null && injected == true
+        if (!diagnosticLoggingEnabled) {
+            if (injected != true) {
+                recordDiag(
+                    "W",
+                    "[SHELL_TOUCH] d=$displayId raw=${actionName(rawAction)} emitted=${actionName(sanitized.action)} res=$injected note=${note ?: "-"}",
+                )
+            }
+            return
+        }
+        if (isNormalMove) return
+        val x = sanitized.xs.firstOrNull() ?: 0f
+        val y = sanitized.ys.firstOrNull() ?: 0f
+        recordDiag(
+            if (injected == true) "I" else "W",
+            "[SHELL_TOUCH] d=$displayId raw=${actionName(rawAction)} emitted=${actionName(sanitized.action)} ptrs=${sanitized.pointerIds.size} pos=(${fmtCoord(x)},${fmtCoord(y)}) downMs=${sanitized.downTimeMs} evtMs=${sanitized.eventTimeMs} dt=${sanitized.eventTimeMs - sanitized.downTimeMs}ms setDisp=${motionSetDisplayIdMethod != null} res=$injected note=${note ?: "-"}",
+            toLogcat = false,
+        )
+    }
+
+    private fun actionName(action: Int): String = when (action and MotionEvent.ACTION_MASK) {
+        MotionEvent.ACTION_DOWN -> "DOWN"
+        MotionEvent.ACTION_UP -> "UP"
+        MotionEvent.ACTION_MOVE -> "MOVE"
+        MotionEvent.ACTION_CANCEL -> "CANCEL"
+        MotionEvent.ACTION_POINTER_DOWN -> "PTR_DOWN(${(action and MotionEvent.ACTION_POINTER_INDEX_MASK) ushr MotionEvent.ACTION_POINTER_INDEX_SHIFT})"
+        MotionEvent.ACTION_POINTER_UP -> "PTR_UP(${(action and MotionEvent.ACTION_POINTER_INDEX_MASK) ushr MotionEvent.ACTION_POINTER_INDEX_SHIFT})"
+        else -> "ACT($action)"
+    }
+
+    private fun fmtCoord(v: Float): String = String.format(Locale.ROOT, "%.1f", v)
 
     private fun injectSanitizedMotionEvent(
         displayId: Int,
         im: Any,
         inject: Method,
         sanitized: SanitizedTouchEvent,
-    ) {
+    ): Boolean? {
         val count = sanitized.pointerIds.size.coerceIn(1, MAX_POINTERS)
-        val props = pointerPropsCache.get() ?: return
-        val coords = pointerCoordsCache.get() ?: return
+        val props = pointerPropsCache.get() ?: return false
+        val coords = pointerCoordsCache.get() ?: return false
         for (i in 0 until count) {
             props[i].clear()
             props[i].id = sanitized.pointerIds[i]
@@ -815,13 +1029,52 @@ class HostShellService : IHostShell.Stub {
             InputDevice.SOURCE_TOUCHSCREEN,
             0,
         )
-        try {
+        return try {
             motionSetDisplayIdMethod?.invoke(event, displayId)
-            inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC)
+            (inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC) as? Boolean)
         } catch (t: Throwable) {
-            Log.w(TAG, "injectSanitizedMotionEvent(d=$displayId, action=${sanitized.action}, n=$count) failed: ${t.javaClass.simpleName}: ${t.message}")
+            recordDiag("W", "injectSanitizedMotionEvent(d=$displayId, action=${sanitized.action}, n=$count) failed: ${t.javaClass.simpleName}: ${t.message}")
+            false
         } finally {
             event.recycle()
+        }
+    }
+
+    private fun ensureVirtualDisplayFocusedNow(displayId: Int) {
+        if (displayId <= Display.DEFAULT_DISPLAY) return
+        runCatching {
+            if (atmService == null) {
+                initActivityTaskManagerAndListener()
+            }
+            val service = atmService
+            val getTasks = atmGetTasksMethod
+            val setFocused = atmSetFocusedTaskMethod
+            if (service != null && getTasks != null && setFocused != null) {
+                val targetTask = queryRunningTasks(service, getTasks, 16)
+                    .firstOrNull { it.displayId == displayId }
+                if (targetTask != null) {
+                    setFocused.invoke(service, targetTask.taskId)
+                }
+            }
+        }
+    }
+
+    private fun ensureVirtualDisplayFocusedAsync(displayId: Int) {
+        if (displayId <= Display.DEFAULT_DISPLAY) return
+        val now = SystemClock.uptimeMillis()
+        if (lastFocusEnsureDisplayId == displayId && now - lastFocusEnsureMs < 250L) return
+        lastFocusEnsureDisplayId = displayId
+        lastFocusEnsureMs = now
+        containmentExecutor.execute {
+            runCatching {
+                ensureVirtualDisplayFocusedNow(displayId)
+                val lastImeMs = lastImePolicyEnsureMs[displayId] ?: 0L
+                if (now - lastImeMs > 5000L) {
+                    lastImePolicyEnsureMs[displayId] = now
+                    val policy = desiredImePolicyByDisplay[displayId] ?: DISPLAY_IME_POLICY_FALLBACK_DISPLAY
+                    setDisplayImePolicy(displayId, policy)
+                }
+            }
         }
     }
 
@@ -853,7 +1106,9 @@ class HostShellService : IHostShell.Stub {
         val setPolicy = wmSetDisplayImePolicyMethod ?: return false
         return try {
             setPolicy.invoke(wmService, displayId, imePolicy)
-            Log.i(TAG, "setDisplayImePolicy(d=$displayId, policy=$imePolicy) succeeded")
+            desiredImePolicyByDisplay[displayId] = imePolicy
+            lastImePolicyEnsureMs[displayId] = SystemClock.uptimeMillis()
+            recordDiag("I", "setDisplayImePolicy(d=$displayId, policy=$imePolicy) succeeded")
             true
         } catch (t: Throwable) {
             Log.w(TAG, "setDisplayImePolicy(d=$displayId, policy=$imePolicy) failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -868,6 +1123,16 @@ class HostShellService : IHostShell.Stub {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             lastBackInjectAtMs = System.currentTimeMillis()
         }
+        if (keyCode == KeyEvent.KEYCODE_PASTE ||
+            keyCode == KeyEvent.KEYCODE_ENTER ||
+            keyCode == KeyEvent.KEYCODE_DEL ||
+            keyCode == KeyEvent.KEYCODE_FORWARD_DEL
+        ) {
+            ensureVirtualDisplayFocusedNow(displayId)
+        }
+        if (diagnosticLoggingEnabled) {
+            recordDiag("I", "injectKeyEvent(d=$displayId, key=$keyCode)")
+        }
         ensureInputInjectorReady()
         val im = inputManagerObj
         val inject = injectInputEventMethod
@@ -880,15 +1145,75 @@ class HostShellService : IHostShell.Stub {
             }
             return
         }
-        val now = SystemClock.uptimeMillis()
-        for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-            val event = KeyEvent(now, now, action, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
-            runCatching {
-                setDisp.invoke(event, displayId)
-                inject.invoke(im, event, INJECT_INPUT_EVENT_MODE_ASYNC)
-            }.onFailure { t ->
-                Log.w(TAG, "injectKeyEvent(d=$displayId, key=$keyCode) failed: ${t.javaClass.simpleName}")
+        val downTime = SystemClock.uptimeMillis()
+        val downEvent = KeyEvent(downTime, downTime, KeyEvent.ACTION_DOWN, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        runCatching {
+            setDisp.invoke(downEvent, displayId)
+            inject.invoke(im, downEvent, INJECT_INPUT_EVENT_MODE_ASYNC)
+        }.onFailure { t ->
+            Log.w(TAG, "injectKeyEvent DOWN(d=$displayId, key=$keyCode) failed: ${t.javaClass.simpleName}")
+        }
+        SystemClock.sleep(10L)
+        val upTime = downTime + 12L
+        val upEvent = KeyEvent(downTime, upTime, KeyEvent.ACTION_UP, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        runCatching {
+            setDisp.invoke(upEvent, displayId)
+            inject.invoke(im, upEvent, INJECT_INPUT_EVENT_MODE_ASYNC)
+        }.onFailure { t ->
+            Log.w(TAG, "injectKeyEvent UP(d=$displayId, key=$keyCode) failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    override fun injectKeyCombo(displayId: Int, keyCode: Int, metaState: Int) {
+        if (displayId <= Display.DEFAULT_DISPLAY) return
+        ensureVirtualDisplayFocusedNow(displayId)
+        if (diagnosticLoggingEnabled) {
+            recordDiag("I", "injectKeyCombo(d=$displayId, key=$keyCode, meta=0x${metaState.toString(16)})")
+        }
+        ensureInputInjectorReady()
+        val im = inputManagerObj
+        val inject = injectInputEventMethod
+        val setDisp = keySetDisplayIdMethod
+        val hasCtrl = (metaState and KeyEvent.META_CTRL_ON) != 0
+        if (im == null || inject == null || setDisp == null) {
+            if (hasCtrl) {
+                runCatching {
+                    Runtime.getRuntime().exec(
+                        arrayOf(
+                            "/system/bin/input",
+                            "-d",
+                            displayId.toString(),
+                            "keycombination",
+                            KeyEvent.KEYCODE_CTRL_LEFT.toString(),
+                            keyCode.toString(),
+                        ),
+                    )
+                }.onFailure { t ->
+                    Log.w(TAG, "fallback input keycombination(d=$displayId, key=$keyCode) failed: ${t.javaClass.simpleName}")
+                }
             }
+            return
+        }
+        val effectiveMeta = if (hasCtrl) metaState or KeyEvent.META_CTRL_LEFT_ON else metaState
+        val downTime = SystemClock.uptimeMillis()
+        fun send(t: Long, action: Int, code: Int, meta: Int) {
+            val ev = KeyEvent(downTime, t, action, code, 0, meta, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
+            runCatching {
+                setDisp.invoke(ev, displayId)
+                inject.invoke(im, ev, INJECT_INPUT_EVENT_MODE_ASYNC)
+            }.onFailure { err ->
+                Log.w(TAG, "injectKeyCombo(d=$displayId, key=$code, act=$action) failed: ${err.javaClass.simpleName}")
+            }
+        }
+        if (hasCtrl) {
+            send(downTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON)
+        }
+        send(downTime + 2L, KeyEvent.ACTION_DOWN, keyCode, effectiveMeta)
+        SystemClock.sleep(10L)
+        val upTime = downTime + 12L
+        send(upTime, KeyEvent.ACTION_UP, keyCode, effectiveMeta)
+        if (hasCtrl) {
+            send(upTime + 2L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CTRL_LEFT, 0)
         }
     }
 
@@ -925,8 +1250,8 @@ class HostShellService : IHostShell.Stub {
                 KeyEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
             }.getOrNull()
 
-            Log.i(
-                TAG,
+            recordDiag(
+                "I",
                 "InputInjector ready: im=${inputManagerObj?.javaClass?.simpleName} inject=${injectInputEventMethod != null} setDisplayId=${motionSetDisplayIdMethod != null} keySetDisplayId=${keySetDisplayIdMethod != null}",
             )
         } catch (t: Throwable) {
@@ -1400,6 +1725,8 @@ class HostShellService : IHostShell.Stub {
 
     private fun releaseAllResources() {
         touchSanitizer.clearAll()
+        desiredImePolicyByDisplay.clear()
+        lastImePolicyEnsureMs.clear()
         stopAudioCapture()
         hostedPackages.clear()
         stopFallbackPoller()
@@ -1432,6 +1759,9 @@ class HostShellService : IHostShell.Stub {
         const val SH = "/system/bin/sh"
         const val PATH_VALUE = "/system/bin:/system/xbin:/vendor/bin:/apex/com.android.runtime/bin"
         const val TIMEOUT_SECONDS = 20L
+        const val DIAG_RING_MAX_LINES = 2000
+        const val DIAG_DUMP_MAX_CHARS = 180_000
+        const val EXEC_BOUNDED_MAX_CHARS = 200_000
         const val PULL_BACK_COOLDOWN_MS = 120L
         const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
         const val MAX_POINTERS = 10

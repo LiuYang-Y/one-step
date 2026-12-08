@@ -64,11 +64,11 @@ one-step/
             ├── ShellPort.kt                  # Shizuku UserService 生命周期与 Binder 通道封装
             ├── VdHostService.kt              # 前台多槽位并发虚拟屏池（自动休眠/唤醒与退出检测）
             ├── VdHostController.kt           # Compose 侧状态流与槽位调度控制器
-            ├── MiStepSlotModels.kt           # 槽位宽高比与动态视窗逻辑分辨率模型
+            ├── OneStepSlotModels.kt           # 槽位宽高比与动态视窗逻辑分辨率模型
             ├── ShizukuGate.kt                # Shizuku 安装/运行/授权状态检测与监听
             ├── adb/                          # 无线调试自动发现、配对与本地 ADB 连接管理
             └── ui/
-                ├── MiStepSlotView.kt         # TextureView 零黑边硬件渲染 + 10 指多点触控透传组件
+                ├── OneStepSlotView.kt         # TextureView 零黑边硬件渲染 + 10 指多点触控透传组件
                 └── ShizukuGuide.kt           # Shizuku 一键授权与无线调试引导页
 ```
 

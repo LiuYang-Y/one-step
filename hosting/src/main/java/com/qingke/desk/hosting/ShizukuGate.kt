@@ -3,7 +3,9 @@ package com.qingke.desk.hosting
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Process
 import android.provider.Settings
+import java.io.File
 import rikka.shizuku.Shizuku
 
 /**
@@ -132,7 +134,11 @@ object ShizukuGate {
      */
     fun describeIdentity(): String {
         if (EmbeddedShellBridge.isAlive()) {
-            return "内置无线调试（shell / 免 Shizuku）"
+            return if (EmbeddedShellBridge.getDeliveredUid() == Process.ROOT_UID) {
+                "内置 Root 授权（UID 0 / 免 Shizuku）"
+            } else {
+                "内置无线调试（shell / 免 Shizuku）"
+            }
         }
         return runCatching {
             val uid = Shizuku.getUid()
@@ -142,5 +148,21 @@ object ShizukuGate {
                 else -> "uid=$uid"
             }
         }.getOrDefault("未知")
+    }
+
+    fun isRootBinaryAvailable(): Boolean {
+        val candidates = listOf(
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/sbin/su",
+            "/vendor/bin/su",
+            "/data/adb/ksu/bin/su",
+            "/data/adb/ap/bin/su",
+        )
+        if (candidates.any { File(it).canExecute() }) return true
+        val pathEnv = System.getenv("PATH").orEmpty()
+        return pathEnv.split(':')
+            .filter { it.isNotBlank() }
+            .any { dir -> File(dir, "su").canExecute() }
     }
 }

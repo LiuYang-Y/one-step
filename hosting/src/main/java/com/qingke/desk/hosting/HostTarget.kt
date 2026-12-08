@@ -15,9 +15,12 @@ data class HostTarget(
      *  按包名启动会落空，这一点在可行性实验里踩过。 */
     val activityName: String,
     val label: String,
+    val userId: Int = 0,
 ) {
     /** `am start -n` 需要的 "pkg/activity" 形式。 */
     val component: String get() = "$packageName/$activityName"
+
+    val instanceKey: String get() = if (userId == 0) packageName else "$packageName@$userId"
 }
 
 object HostTargets {
@@ -45,10 +48,13 @@ object HostTargets {
 private fun HostTarget.info(context: Context) =
     context.packageManager.getPackageInfo(packageName, 0)
 
-fun HostTarget.isInstalled(context: Context): Boolean = runCatching {
-    info(context)
-    true
-}.getOrDefault(false)
+fun HostTarget.isInstalled(context: Context): Boolean {
+    if (userId != 0) return true
+    return runCatching {
+        info(context)
+        true
+    }.getOrDefault(false)
+}
 
 /** 版本名，用于提示页上"到底装的是哪个版本"这类自助信息。 */
 fun HostTarget.versionName(context: Context): String? = runCatching {

@@ -2,6 +2,7 @@ package com.qingke.desk.shell
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -38,17 +39,21 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -73,9 +78,32 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.qingke.desk.core.data.SidebarSide
+import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+private val EdgeGlyphShadow = Shadow(
+    color = Color.Black.copy(alpha = 0.65f),
+    offset = Offset(0f, 1f),
+    blurRadius = 3f,
+)
+
+@Stable
+private class EdgeIndexScrubState(initialY: Float) {
+    var anchorYInHost by mutableFloatStateOf(initialY)
+    var externalFingerY by mutableFloatStateOf(initialY)
+    var externalInwardPx by mutableFloatStateOf(0f)
+    var externalWaveActive by mutableStateOf(false)
+    var groupHeightPx by mutableFloatStateOf(0f)
+}
+
+private class EdgeIndexGeometry {
+    var handleOriginInRoot: Offset = Offset.Zero
+    var hostRectInRoot: Rect = Rect.Zero
+    var railRectInRoot: Rect = Rect.Zero
+    val iconRects = HashMap<String, Rect>()
+}
 
 private enum class EdgeIndexPhase {
     IDLE,
@@ -142,21 +170,15 @@ internal fun GlobalEdgeAppIndexOverlay(
 
     var phase by remember { mutableStateOf(EdgeIndexPhase.IDLE) }
     var selectedLetter by remember { mutableStateOf('A') }
-    var anchorYInHost by remember { mutableFloatStateOf(hostBounds.height * 0.5f) }
-    var externalRailFingerY by remember { mutableFloatStateOf(hostBounds.height * 0.5f) }
-    var externalRailInwardPx by remember { mutableFloatStateOf(0f) }
-    var externalWaveActive by remember { mutableStateOf(false) }
+    val scrubState = remember { EdgeIndexScrubState(hostBounds.height * 0.5f) }
     var hoveredAppKey by remember { mutableStateOf<String?>(null) }
 
-    var handleOriginInRoot by remember { mutableStateOf(Offset.Zero) }
-    var hostRectInRoot by remember { mutableStateOf(Rect.Zero) }
-    var railRectInRoot by remember { mutableStateOf(Rect.Zero) }
-    val iconRects = remember { mutableStateMapOf<String, Rect>() }
+    val geometry = remember { EdgeIndexGeometry() }
 
     LaunchedEffect(suppressed) {
         if (suppressed) {
             phase = EdgeIndexPhase.IDLE
-            externalWaveActive = false
+            scrubState.externalWaveActive = false
             hoveredAppKey = null
         }
     }
@@ -166,12 +188,12 @@ internal fun GlobalEdgeAppIndexOverlay(
     }
 
     LaunchedEffect(selectedLetter) {
-        iconRects.clear()
+        geometry.iconRects.clear()
     }
 
     BackHandler(enabled = phase == EdgeIndexPhase.PINNED) {
         phase = EdgeIndexPhase.IDLE
-        externalWaveActive = false
+        scrubState.externalWaveActive = false
         hoveredAppKey = null
     }
 
@@ -199,11 +221,14 @@ internal fun GlobalEdgeAppIndexOverlay(
     }
 
     val currentApps = groupedApps[selectedLetter].orEmpty()
-    val revealProgress by animateFloatAsState(
+    val revealProgressState = animateFloatAsState(
         targetValue = if (phase != EdgeIndexPhase.IDLE) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.88f, stiffness = 520f),
         label = "globalEdgeIndexReveal",
     )
+    val showOverlay by remember {
+        derivedStateOf { phase != EdgeIndexPhase.IDLE || revealProgressState.value > 0.01f }
+    }
 
     val hostWidthDp = with(density) { hostBounds.width.toDp() }
     val hostHeightDp = with(density) { hostBounds.height.toDp() }
@@ -213,25 +238,31 @@ internal fun GlobalEdgeAppIndexOverlay(
             .offset { IntOffset(hostBounds.left.roundToInt(), hostBounds.top.roundToInt()) }
             .size(hostWidthDp, hostHeightDp)
             .clipToBounds()
-            .onGloballyPositioned { hostRectInRoot = it.boundsInRoot() },
+            .onGloballyPositioned { geometry.hostRectInRoot = it.boundsInRoot() },
     ) {
-        if (phase != EdgeIndexPhase.IDLE || revealProgress > 0.01f) {
+        if (showOverlay) {
             val centerFocusX = if (side == SidebarSide.RIGHT) {
                 hostBounds.width * 0.72f
             } else {
                 hostBounds.width * 0.28f
             }
-            val mistBrush = Brush.radialGradient(
-                0f to Color(0xA6080D16).copy(alpha = 0.65f * revealProgress),
-                1f to Color(0x6E080D16).copy(alpha = 0.43f * revealProgress),
-                center = Offset(centerFocusX, anchorYInHost.coerceIn(0f, hostBounds.height)),
-                radius = maxOf(hostBounds.width, hostBounds.height).coerceAtLeast(1f) * 0.9f,
-            )
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(mistBrush)
+                    .drawBehind {
+                        val r = revealProgressState.value
+                        if (r > 0.001f) {
+                            drawRect(
+                                brush = Brush.radialGradient(
+                                    0f to Color(0xA6080D16).copy(alpha = 0.65f * r),
+                                    1f to Color(0x6E080D16).copy(alpha = 0.43f * r),
+                                    center = Offset(centerFocusX, scrubState.anchorYInHost.coerceIn(0f, hostBounds.height)),
+                                    radius = maxOf(hostBounds.width, hostBounds.height).coerceAtLeast(1f) * 0.9f,
+                                ),
+                            )
+                        }
+                    }
                     .then(
                         if (phase == EdgeIndexPhase.PINNED) {
                             Modifier.clickable(
@@ -239,7 +270,7 @@ internal fun GlobalEdgeAppIndexOverlay(
                                 indication = null,
                                 onClick = {
                                     phase = EdgeIndexPhase.IDLE
-                                    externalWaveActive = false
+                                    scrubState.externalWaveActive = false
                                     hoveredAppKey = null
                                 },
                             )
@@ -255,23 +286,26 @@ internal fun GlobalEdgeAppIndexOverlay(
                     .toInt()
                     .coerceIn(3, 5)
                 val shownApps = currentApps.take(maxPerRow * 3)
-                val rows = shownApps.chunked(maxPerRow)
 
-                var groupHeightPx by remember { mutableFloatStateOf(0f) }
                 val topSafePx = with(density) { (topInset + 8.dp).toPx() }
                 val bottomSafePx = with(density) { 12.dp.toPx() }
-                val targetGroupTopY = (anchorYInHost - groupHeightPx * 0.42f).coerceIn(
-                    topSafePx,
-                    (hostBounds.height - groupHeightPx - bottomSafePx).coerceAtLeast(topSafePx),
-                )
-                val animatedGroupTopY by animateFloatAsState(
-                    targetValue = targetGroupTopY,
-                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 480f),
-                    label = "floatingGroupY",
-                )
+                val animatedGroupTopY = remember { Animatable(hostBounds.height * 0.5f) }
+                LaunchedEffect(scrubState, hostBounds.height, topSafePx, bottomSafePx) {
+                    snapshotFlow {
+                        (scrubState.anchorYInHost - scrubState.groupHeightPx * 0.42f).coerceIn(
+                            topSafePx,
+                            (hostBounds.height - scrubState.groupHeightPx - bottomSafePx).coerceAtLeast(topSafePx),
+                        )
+                    }.collectLatest { target ->
+                        animatedGroupTopY.animateTo(
+                            targetValue = target,
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 820f),
+                        )
+                    }
+                }
 
                 val hoveredApp = if (hoveredAppKey != null) {
-                    shownApps.firstOrNull { "${it.packageName}/${it.activityName}" == hoveredAppKey }
+                    shownApps.firstOrNull { it.uniqueUiKey == hoveredAppKey }
                 } else {
                     null
                 }
@@ -284,11 +318,12 @@ internal fun GlobalEdgeAppIndexOverlay(
                             start = if (side == SidebarSide.LEFT) 58.dp else 12.dp,
                             end = if (side == SidebarSide.RIGHT) 58.dp else 12.dp,
                         )
-                        .offset { IntOffset(0, animatedGroupTopY.roundToInt()) }
-                        .onSizeChanged { groupHeightPx = it.height.toFloat() }
+                        .offset { IntOffset(0, animatedGroupTopY.value.roundToInt()) }
+                        .onSizeChanged { scrubState.groupHeightPx = it.height.toFloat() }
                         .graphicsLayer {
-                            alpha = revealProgress
-                            val s = 0.92f + 0.08f * revealProgress
+                            val r = revealProgressState.value
+                            alpha = r
+                            val s = 0.92f + 0.08f * r
                             scaleX = s
                             scaleY = s
                         },
@@ -306,7 +341,7 @@ internal fun GlobalEdgeAppIndexOverlay(
                         if (side == SidebarSide.RIGHT && phase == EdgeIndexPhase.PINNED && hoveredApp == null) {
                             PinnedHintRow(onClose = {
                                 phase = EdgeIndexPhase.IDLE
-                                externalWaveActive = false
+                                scrubState.externalWaveActive = false
                                 hoveredAppKey = null
                             })
                         }
@@ -329,7 +364,7 @@ internal fun GlobalEdgeAppIndexOverlay(
                         if (side == SidebarSide.LEFT && phase == EdgeIndexPhase.PINNED && hoveredApp == null) {
                             PinnedHintRow(onClose = {
                                 phase = EdgeIndexPhase.IDLE
-                                externalWaveActive = false
+                                scrubState.externalWaveActive = false
                                 hoveredAppKey = null
                             })
                         }
@@ -342,21 +377,23 @@ internal fun GlobalEdgeAppIndexOverlay(
                             fadeIn(tween(120)) togetherWith fadeOut(tween(90))
                         },
                         label = "floatingIconGrid",
-                    ) { _ ->
+                    ) { letter ->
+                        val letterApps = groupedApps[letter].orEmpty().take(maxPerRow * 3)
+                        val letterRows = letterApps.chunked(maxPerRow)
                         Column(
                             horizontalAlignment = if (side == SidebarSide.RIGHT) Alignment.End else Alignment.Start,
                             verticalArrangement = Arrangement.spacedBy(iconGap),
                         ) {
-                            rows.forEach { rowApps ->
+                            letterRows.forEach { rowApps ->
                                 Row(
                                     horizontalArrangement = Arrangement.spacedBy(iconGap),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     rowApps.forEach { app ->
-                                        val appKey = "${app.packageName}/${app.activityName}"
+                                        val appKey = app.uniqueUiKey
                                         val isHovered = hoveredAppKey == appKey
                                         val hasAnyHover = hoveredAppKey != null
-                                        val isRunning = app.packageName in activePackages
+                                        val isRunning = app.appKey in activePackages
 
                                         val hoverProgress by animateFloatAsState(
                                             targetValue = if (isHovered) 1f else 0f,
@@ -372,7 +409,7 @@ internal fun GlobalEdgeAppIndexOverlay(
                                             modifier = Modifier
                                                 .zIndex(if (isHovered) 5f else 1f)
                                                 .onGloballyPositioned { coords ->
-                                                    iconRects[appKey] = coords.boundsInRoot()
+                                                    geometry.iconRects[appKey] = coords.boundsInRoot()
                                                 }
                                                 .graphicsLayer {
                                                     val s = dimScale + 0.28f * hoverProgress
@@ -388,14 +425,14 @@ internal fun GlobalEdgeAppIndexOverlay(
                                                             indication = null,
                                                             onClick = {
                                                                 phase = EdgeIndexPhase.IDLE
-                                                                externalWaveActive = false
+                                                                scrubState.externalWaveActive = false
                                                                 hoveredAppKey = null
                                                                 onLaunchInMain(app)
                                                             },
                                                             onLongClick = {
                                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                                 phase = EdgeIndexPhase.IDLE
-                                                                externalWaveActive = false
+                                                                scrubState.externalWaveActive = false
                                                                 hoveredAppKey = null
                                                                 onLaunchInSide(app)
                                                             },
@@ -406,7 +443,7 @@ internal fun GlobalEdgeAppIndexOverlay(
                                                 ),
                                         ) {
                                             val iconShape = RoundedCornerShape(12.dp)
-                                            val iconBmp = rememberAppIcon(app.packageName, app.activityName)
+                                            val iconBmp = rememberAppIcon(app.packageName, app.activityName, app.userId)
                                             Box(
                                                 modifier = Modifier
                                                     .size(iconSize)
@@ -457,10 +494,8 @@ internal fun GlobalEdgeAppIndexOverlay(
                         letters = letters,
                         side = side,
                         selectedLetter = selectedLetter,
-                        externalWaveActive = externalWaveActive,
-                        externalFingerY = externalRailFingerY,
-                        externalInwardPx = externalRailInwardPx,
-                        onRailBoundsChanged = { railRectInRoot = it },
+                        scrubState = scrubState,
+                        onRailBoundsChanged = { geometry.railRectInRoot = it },
                         onSelectLetter = { ch ->
                             if (selectedLetter != ch) {
                                 selectedLetter = ch
@@ -468,7 +503,7 @@ internal fun GlobalEdgeAppIndexOverlay(
                             }
                         },
                         onFingerYChanged = { localY ->
-                            anchorYInHost = (railRectInRoot.top - hostRectInRoot.top) + localY
+                            scrubState.anchorYInHost = (geometry.railRectInRoot.top - geometry.hostRectInRoot.top) + localY
                         },
                         modifier = Modifier
                             .align(if (side == SidebarSide.RIGHT) Alignment.CenterEnd else Alignment.CenterStart)
@@ -493,7 +528,7 @@ internal fun GlobalEdgeAppIndexOverlay(
                 .padding(top = topInset, bottom = 8.dp)
                 .width(16.dp)
                 .fillMaxHeight(0.64f)
-                .onGloballyPositioned { handleOriginInRoot = it.positionInRoot() }
+                .onGloballyPositioned { geometry.handleOriginInRoot = it.positionInRoot() }
                 .pointerInput(side, letters, suppressed, hostBounds) {
                     if (suppressed || letters.isEmpty()) return@pointerInput
                     val verticalActivationPx = with(density) { 24.dp.toPx() }
@@ -518,14 +553,14 @@ internal fun GlobalEdgeAppIndexOverlay(
                         fun activateAt(pos: Offset) {
                             activated = true
                             phase = EdgeIndexPhase.SCRUBBING
-                            externalWaveActive = true
+                            scrubState.externalWaveActive = true
                             hoveredAppKey = null
-                            val pointerInRoot = handleOriginInRoot + pos
-                            anchorYInHost = (pointerInRoot.y - hostRectInRoot.top).coerceIn(0f, hostBounds.height)
-                            val activeRailRect = if (!railRectInRoot.isEmpty) railRectInRoot else hostRectInRoot
+                            val pointerInRoot = geometry.handleOriginInRoot + pos
+                            scrubState.anchorYInHost = (pointerInRoot.y - geometry.hostRectInRoot.top).coerceIn(0f, hostBounds.height)
+                            val activeRailRect = if (!geometry.railRectInRoot.isEmpty) geometry.railRectInRoot else geometry.hostRectInRoot
                             val railHeight = activeRailRect.height.coerceAtLeast(1f)
-                            externalRailFingerY = (pointerInRoot.y - activeRailRect.top).coerceIn(0f, railHeight)
-                            externalRailInwardPx = 0f
+                            scrubState.externalFingerY = (pointerInRoot.y - activeRailRect.top).coerceIn(0f, railHeight)
+                            scrubState.externalInwardPx = 0f
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
 
@@ -587,27 +622,27 @@ internal fun GlobalEdgeAppIndexOverlay(
                                 }
 
                                 change.consume()
-                                val pointerInRoot = handleOriginInRoot + change.position
-                                anchorYInHost = (pointerInRoot.y - hostRectInRoot.top).coerceIn(0f, hostBounds.height)
+                                val pointerInRoot = geometry.handleOriginInRoot + change.position
+                                scrubState.anchorYInHost = (pointerInRoot.y - geometry.hostRectInRoot.top).coerceIn(0f, hostBounds.height)
 
-                                val activeRailRect = if (!railRectInRoot.isEmpty) railRectInRoot else hostRectInRoot
+                                val activeRailRect = if (!geometry.railRectInRoot.isEmpty) geometry.railRectInRoot else geometry.hostRectInRoot
                                 val railHeight = activeRailRect.height.coerceAtLeast(1f)
                                 val localY = (pointerInRoot.y - activeRailRect.top).coerceIn(0f, railHeight)
-                                externalRailFingerY = localY
+                                scrubState.externalFingerY = localY
 
                                 val inwardPx = if (side == SidebarSide.RIGHT) {
                                     (activeRailRect.right - pointerInRoot.x).coerceAtLeast(0f)
                                 } else {
                                     (pointerInRoot.x - activeRailRect.left).coerceAtLeast(0f)
                                 }
-                                externalRailInwardPx = inwardPx
+                                scrubState.externalInwardPx = inwardPx
 
                                 if (!letterLocked && inwardPx >= lockInwardPx) {
                                     letterLocked = true
-                                    externalWaveActive = false
+                                    scrubState.externalWaveActive = false
                                 } else if (letterLocked && inwardPx <= unlockInwardPx) {
                                     letterLocked = false
-                                    externalWaveActive = true
+                                    scrubState.externalWaveActive = true
                                     hoveredAppKey = null
                                     lastHoveredKey = null
                                 }
@@ -626,7 +661,7 @@ internal fun GlobalEdgeAppIndexOverlay(
                                 } else {
                                     val hitKey = findBestIconHit(
                                         pointerInRoot = pointerInRoot,
-                                        iconRects = iconRects,
+                                        iconRects = geometry.iconRects,
                                         inflatePx = inflateHitPx,
                                         snapMarginPx = snapMarginPx,
                                     )
@@ -638,12 +673,12 @@ internal fun GlobalEdgeAppIndexOverlay(
                                 }
                             }
                         } finally {
-                            externalWaveActive = false
+                            scrubState.externalWaveActive = false
                             if (activated) {
                                 val targetKey = hoveredAppKey
                                 val activeList = groupedApps[selectedLetter].orEmpty()
                                 val hitApp = if (targetKey != null) {
-                                    activeList.firstOrNull { "${it.packageName}/${it.activityName}" == targetKey }
+                                    activeList.firstOrNull { it.uniqueUiKey == targetKey }
                                 } else {
                                     null
                                 }
@@ -779,14 +814,20 @@ private fun PinnedHintRow(onClose: () -> Unit) {
     }
 }
 
+@Stable
+private class InternalRailScrubState {
+    var active by mutableStateOf(false)
+    var fingerY by mutableFloatStateOf(0f)
+    var inwardPx by mutableFloatStateOf(0f)
+    var selectedIndex by mutableIntStateOf(0)
+}
+
 @Composable
 private fun GraceCurveEdgeAlphabetRail(
     letters: List<Char>,
     side: SidebarSide,
     selectedLetter: Char,
-    externalWaveActive: Boolean,
-    externalFingerY: Float,
-    externalInwardPx: Float,
+    scrubState: EdgeIndexScrubState,
     onRailBoundsChanged: (Rect) -> Unit,
     onSelectLetter: (Char) -> Unit,
     onFingerYChanged: (Float) -> Unit,
@@ -795,19 +836,19 @@ private fun GraceCurveEdgeAlphabetRail(
     if (letters.isEmpty()) return
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val currentOnRailBoundsChanged by rememberUpdatedState(onRailBoundsChanged)
+    val currentOnSelectLetter by rememberUpdatedState(onSelectLetter)
+    val currentOnFingerYChanged by rememberUpdatedState(onFingerYChanged)
 
     var railHeightPx by remember { mutableFloatStateOf(1f) }
     var railWidthPx by remember { mutableFloatStateOf(with(density) { 24.dp.toPx() }) }
-    var internalActive by remember { mutableStateOf(false) }
-    var internalFingerY by remember { mutableFloatStateOf(0f) }
-    var internalInwardPx by remember { mutableFloatStateOf(0f) }
-    var internalIndex by remember { mutableIntStateOf(0) }
+    val internalState = remember { InternalRailScrubState() }
 
-    val waveActive = internalActive || externalWaveActive
-    val activeFingerY = if (internalActive) internalFingerY else externalFingerY
-    val activeInwardPx = if (internalActive) internalInwardPx else externalInwardPx
+    val waveActive by remember(scrubState) {
+        derivedStateOf { internalState.active || scrubState.externalWaveActive }
+    }
 
-    val waveProgress by animateFloatAsState(
+    val waveProgressState = animateFloatAsState(
         targetValue = if (waveActive) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.86f, stiffness = 700f),
         label = "edgeCurveWave",
@@ -819,7 +860,7 @@ private fun GraceCurveEdgeAlphabetRail(
 
     Box(
         modifier = modifier
-            .onGloballyPositioned { onRailBoundsChanged(it.boundsInRoot()) }
+            .onGloballyPositioned { currentOnRailBoundsChanged(it.boundsInRoot()) }
             .onSizeChanged {
                 railHeightPx = it.height.toFloat().coerceAtLeast(1f)
                 railWidthPx = it.width.toFloat().coerceAtLeast(1f)
@@ -830,7 +871,7 @@ private fun GraceCurveEdgeAlphabetRail(
                     val pointerId = down.id
                     var change = down
                     var previousIndex = -1
-                    internalActive = true
+                    internalState.active = true
                     try {
                         while (true) {
                             if (!change.pressed) {
@@ -838,27 +879,27 @@ private fun GraceCurveEdgeAlphabetRail(
                                 break
                             }
                             val y = change.position.y.coerceIn(0f, railHeightPx)
-                            internalFingerY = y
-                            internalInwardPx = if (side == SidebarSide.RIGHT) {
+                            internalState.fingerY = y
+                            internalState.inwardPx = if (side == SidebarSide.RIGHT) {
                                 (railWidthPx - change.position.x).coerceAtLeast(0f)
                             } else {
                                 change.position.x.coerceAtLeast(0f)
                             }
-                            onFingerYChanged(y)
+                            currentOnFingerYChanged(y)
                             val index = ((y / railHeightPx.coerceAtLeast(1f)) * letters.size)
                                 .toInt()
                                 .coerceIn(0, letters.lastIndex)
-                            internalIndex = index
+                            internalState.selectedIndex = index
                             if (index != previousIndex) {
                                 previousIndex = index
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSelectLetter(letters[index])
+                                currentOnSelectLetter(letters[index])
                             }
                             change.consume()
                             change = awaitPointerEvent().changes.firstOrNull { it.id == pointerId } ?: break
                         }
                     } finally {
-                        internalActive = false
+                        internalState.active = false
                     }
                 }
             },
@@ -867,7 +908,7 @@ private fun GraceCurveEdgeAlphabetRail(
         val cellHeightDp = with(density) { cellHeightPx.toDp() }
 
         letters.forEachIndexed { index, ch ->
-            val isSelected = if (internalActive) internalIndex == index else ch == selectedLetter
+            val isSelected = if (internalState.active) internalState.selectedIndex == index else ch == selectedLetter
             val itemCenterY = (index + 0.5f) * cellHeightPx
             Box(
                 modifier = Modifier
@@ -876,6 +917,9 @@ private fun GraceCurveEdgeAlphabetRail(
                     .height(cellHeightDp)
                     .offset { IntOffset(0, (index * cellHeightPx).roundToInt()) }
                     .graphicsLayer {
+                        val activeFingerY = if (internalState.active) internalState.fingerY else scrubState.externalFingerY
+                        val activeInwardPx = if (internalState.active) internalState.inwardPx else scrubState.externalInwardPx
+                        val wp = waveProgressState.value
                         val gaussian = computeAlphabetWaveFactor(itemCenterY, activeFingerY, waveRadiusPx)
                         translationX = computeAlphabetWaveDisplacementPx(
                             itemCenterY = itemCenterY,
@@ -883,12 +927,12 @@ private fun GraceCurveEdgeAlphabetRail(
                             waveRadiusPx = waveRadiusPx,
                             basePullPx = basePullPx,
                             inwardDistancePx = activeInwardPx,
-                            waveProgress = waveProgress,
+                            waveProgress = wp,
                             directionSign = directionSign,
                             inwardMultiplier = 0.25f,
                             maxExtraPullPx = basePullPx * 0.6f,
                         )
-                        val s = 1f + 0.35f * gaussian * waveProgress
+                        val s = 1f + 0.35f * gaussian * wp
                         scaleX = s
                         scaleY = s
                     },
@@ -904,11 +948,7 @@ private fun GraceCurveEdgeAlphabetRail(
                     style = TextStyle(
                         fontSize = if (isSelected) 11.5.sp else 9.5.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                        shadow = Shadow(
-                            color = Color.Black.copy(alpha = 0.65f),
-                            offset = Offset(0f, 1f),
-                            blurRadius = 3f,
-                        ),
+                        shadow = EdgeGlyphShadow,
                     ),
                     modifier = Modifier.wrapContentSize(unbounded = true),
                     maxLines = 1,

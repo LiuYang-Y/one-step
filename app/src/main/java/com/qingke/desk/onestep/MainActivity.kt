@@ -1,10 +1,15 @@
 package com.qingke.desk.onestep
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.DragEvent
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -43,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -50,6 +56,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.qingke.desk.hosting.HostLog
 import com.qingke.desk.hosting.ShizukuGate
 import com.qingke.desk.hosting.ShizukuStatusMonitor
 import com.qingke.desk.hosting.VdHostController
@@ -58,6 +65,10 @@ import com.qingke.desk.hosting.adb.AutoSetupState
 import com.qingke.desk.hosting.adb.ShizukuAutoSetup
 import com.qingke.desk.hosting.ui.ShizukuGuideScreen
 import com.qingke.desk.shell.AppCenterPage
+import com.qingke.desk.shell.OneStepTransferRepository
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * One Step 独立入口：
@@ -68,14 +79,37 @@ class MainActivity : ComponentActivity() {
 
     private var lastAppliedDisplayModeId: Int = -1
 
+    @Volatile
+    private var hasWinFocus: Boolean = false
+
+    @Volatile
+    private var onVolumeSnapshotTrigger: (() -> Unit)? = null
+
+    private val volDownTimestamps = LongArray(3)
+    private var volDownCount = 0
+    private var consumeNextVolDownUp = false
+
+    private val _incomingTransferEvent = MutableStateFlow(0)
+    private val _incomingCaptureApp = MutableStateFlow<Pair<String, String>?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        HostLog.init(applicationContext)
         window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -83,26 +117,147 @@ class MainActivity : ComponentActivity() {
         }
         applyImmersiveSystemBars()
         requestMaxRefreshRate()
+        handleIncomingIntent(intent)
+        installNativeDragDropReceiver()
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                OneStepStandaloneRoot()
+                OneStepStandaloneRoot(
+                    hasWindowFocusProvider = { hasWinFocus },
+                    registerVolumeSnapshotTrigger = { cb -> onVolumeSnapshotTrigger = cb },
+                    incomingTransferEvent = _incomingTransferEvent.asStateFlow(),
+                    incomingCaptureApp = _incomingCaptureApp.asStateFlow(),
+                    onConsumeCaptureApp = { _incomingCaptureApp.value = null },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val capPkg = intent.getStringExtra(CornerQuickTriggerService.EXTRA_CAPTURE_PACKAGE)
+        val capAct = intent.getStringExtra(CornerQuickTriggerService.EXTRA_CAPTURE_ACTIVITY)
+        if (!capPkg.isNullOrBlank() && !capAct.isNullOrBlank()) {
+            _incomingCaptureApp.value = capPkg to capAct
+        }
+    }
+
+    private fun installNativeDragDropReceiver() {
+        window.decorView.setOnDragListener { _, event ->
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> true
+                DragEvent.ACTION_DROP -> {
+                    val dropPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        runCatching { requestDragAndDropPermissions(event) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val count = try {
+                        OneStepTransferRepository.importFromClipData(applicationContext, event.clipData)
+                    } finally {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            runCatching { dropPerm?.release() }
+                        }
+                    }
+                    if (count > 0) {
+                        OneStepTransferRepository.notifyExternalShareReceived(count)
+                        Toast.makeText(applicationContext, "已收入 $count 项到一步中转匣", Toast.LENGTH_SHORT).show()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                else -> true
             }
         }
     }
 
     override fun onResume() {
         super.onResume()
+        CornerQuickTriggerService.setHostForeground(true)
+        CornerQuickTriggerService.sync(this)
         requestMaxRefreshRate()
+    }
+
+    override fun onPause() {
+        CornerQuickTriggerService.setHostForeground(false)
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        hasWinFocus = hasFocus
+        if (HostLog.isFileLoggingEnabled) {
+            HostLog.event("ACT_FOCUS", "hasFocus=$hasFocus")
+        }
         if (hasFocus) {
-            applyImmersiveSystemBars()
+            val imeVisible = ViewCompat.getRootWindowInsets(window.decorView)
+                ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+            if (!imeVisible) {
+                applyImmersiveSystemBars()
+            }
             requestMaxRefreshRate()
         }
     }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (!HostLog.isFileLoggingEnabled) {
+            return super.dispatchTouchEvent(ev)
+        }
+        val masked = ev.actionMasked
+        if (masked == MotionEvent.ACTION_DOWN ||
+            masked == MotionEvent.ACTION_UP ||
+            masked == MotionEvent.ACTION_CANCEL
+        ) {
+            val label = when (masked) {
+                MotionEvent.ACTION_DOWN -> "DOWN"
+                MotionEvent.ACTION_UP -> "UP"
+                else -> "CANCEL"
+            }
+            HostLog.event(
+                "ACT_TOUCH",
+                "$label raw=(${fmtTouchPx(ev.rawX)},${fmtTouchPx(ev.rawY)}) win=(${fmtTouchPx(ev.x)},${fmtTouchPx(ev.y)}) ptrs=${ev.pointerCount} focus=$hasWinFocus downMs=${ev.downTime} evtMs=${ev.eventTime} dt=${ev.eventTime - ev.downTime}ms",
+            )
+            val handled = super.dispatchTouchEvent(ev)
+            if (!handled && masked == MotionEvent.ACTION_DOWN) {
+                HostLog.event("ACT_TOUCH", "DOWN_UNHANDLED")
+            }
+            return handled
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (HostLog.isFileLoggingEnabled && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                val now = SystemClock.uptimeMillis()
+                if (volDownCount == 0 || now - volDownTimestamps[0] > 1200L) {
+                    volDownTimestamps[0] = now
+                    volDownCount = 1
+                } else if (volDownCount == 1) {
+                    volDownTimestamps[1] = now
+                    volDownCount = 2
+                } else {
+                    volDownCount = 0
+                    consumeNextVolDownUp = true
+                    onVolumeSnapshotTrigger?.invoke()
+                    return true
+                }
+            } else if (event.action == KeyEvent.ACTION_UP && consumeNextVolDownUp) {
+                consumeNextVolDownUp = false
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun fmtTouchPx(v: Float): String = java.lang.String.format(java.util.Locale.ROOT, "%.1f", v)
 
     private fun requestMaxRefreshRate() {
         runCatching {
@@ -133,14 +288,20 @@ class MainActivity : ComponentActivity() {
 
     private fun applyImmersiveSystemBars() {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+        controller.hide(WindowInsetsCompat.Type.statusBars())
+        controller.show(WindowInsetsCompat.Type.navigationBars())
     }
 }
 
 @Composable
-private fun OneStepStandaloneRoot() {
+private fun OneStepStandaloneRoot(
+    hasWindowFocusProvider: () -> Boolean = { true },
+    registerVolumeSnapshotTrigger: ((() -> Unit)?) -> Unit = {},
+    incomingTransferEvent: StateFlow<Int> = MutableStateFlow(0),
+    incomingCaptureApp: StateFlow<Pair<String, String>?> = MutableStateFlow(null),
+    onConsumeCaptureApp: () -> Unit = {},
+) {
     val context = LocalContext.current
     val appContext = context.applicationContext
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -156,6 +317,13 @@ private fun OneStepStandaloneRoot() {
     DisposableEffect(shizukuMonitor) {
         shizukuMonitor.start()
         onDispose { shizukuMonitor.stop() }
+    }
+    LaunchedEffect(Unit) {
+        if (ShizukuGate.status(appContext) != com.qingke.desk.hosting.ShizukuStatus.READY &&
+            autoSetup.isRootAutoStartEnabled()
+        ) {
+            autoSetup.startRootSetup(silentIfFailed = true)
+        }
     }
     DisposableEffect(autoSetup) {
         onDispose { autoSetup.close() }
@@ -229,8 +397,6 @@ private fun OneStepStandaloneRoot() {
     var initialAppsReady by remember { mutableStateOf(false) }
     var curtainDismissed by remember { mutableStateOf(false) }
     val curtainAlpha = remember { Animatable(1f) }
-    val curtainScale = remember { Animatable(1f) }
-    val contentScale = remember { Animatable(0.985f) }
 
     LaunchedEffect(initialAppsReady) {
         if (!curtainDismissed) {
@@ -242,11 +408,6 @@ private fun OneStepStandaloneRoot() {
             curtainAlpha.animateTo(0f, tween(260, easing = FastOutSlowInEasing))
             curtainDismissed = true
         }
-    }
-    LaunchedEffect(curtainAlpha.value) {
-        val p = 1f - curtainAlpha.value
-        curtainScale.snapTo(1f + 0.04f * p)
-        contentScale.snapTo(0.985f + 0.015f * p)
     }
 
     Box(
@@ -266,7 +427,7 @@ private fun OneStepStandaloneRoot() {
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val s = contentScale.value
+                    val s = 0.985f + 0.015f * (1f - curtainAlpha.value)
                     scaleX = s
                     scaleY = s
                 },
@@ -314,6 +475,7 @@ private fun OneStepStandaloneRoot() {
                         autoSetup.enterManualPairing()
                     },
                     onResetAutoSetup = { autoSetup.reset() },
+                    onStartRootSetup = { autoSetup.startRootSetup(silentIfFailed = false) },
                 )
             } else {
                 AppCenterPage(
@@ -322,6 +484,11 @@ private fun OneStepStandaloneRoot() {
                     onOpenShizukuGuide = { showShizukuGuide = true },
                     onMessage = showToast,
                     onInitialAppsReady = { initialAppsReady = true },
+                    hasWindowFocusProvider = hasWindowFocusProvider,
+                    registerVolumeSnapshotTrigger = registerVolumeSnapshotTrigger,
+                    incomingTransferEvent = incomingTransferEvent,
+                    incomingCaptureApp = incomingCaptureApp,
+                    onConsumeCaptureApp = onConsumeCaptureApp,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -329,8 +496,7 @@ private fun OneStepStandaloneRoot() {
 
         if (!curtainDismissed) {
             LaunchRevealCurtain(
-                alpha = curtainAlpha.value,
-                scale = curtainScale.value,
+                alphaProvider = { curtainAlpha.value },
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(99f),
@@ -341,16 +507,17 @@ private fun OneStepStandaloneRoot() {
 
 @Composable
 private fun LaunchRevealCurtain(
-    alpha: Float,
-    scale: Float,
+    alphaProvider: () -> Float,
     modifier: Modifier = Modifier,
 ) {
     Box(
         modifier = modifier
             .graphicsLayer {
-                this.alpha = alpha
-                scaleX = scale
-                scaleY = scale
+                val a = alphaProvider()
+                val s = 1f + 0.04f * (1f - a)
+                alpha = a
+                scaleX = s
+                scaleY = s
             }
             .background(
                 Brush.verticalGradient(

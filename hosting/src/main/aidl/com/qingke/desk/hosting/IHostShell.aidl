@@ -80,6 +80,9 @@ interface IHostShell {
     /** 异步（oneway）向指定虚拟屏注入按键事件（如返回键 / 粘贴键 / 回车键）。 */
     oneway void injectKeyEvent(int displayId, int keyCode);
 
+    /** 异步（oneway）向指定虚拟屏注入带修饰键的组合按键（如 Ctrl+A 全选）。 */
+    oneway void injectKeyCombo(int displayId, int keyCode, int metaState);
+
     /**
      * 以 shell（UID 2000）权限通过 AudioPolicy Loopback / REMOTE_SUBMIX 捕获系统内录音频（48kHz 16-bit 立体声 PCM），
      * 并将原始 PCM 流实时写入传入管道，供局域网无线投屏同步传声（零弹窗、免 Root）。
@@ -105,4 +108,13 @@ interface IHostShell {
     void destroy();
 
     void exit();
+
+    /** 同步主进程的诊断日志开关，开启后记录触摸注入与清洗细节到环形缓冲。 */
+    void setDiagnosticLoggingEnabled(boolean enabled);
+
+    /** 拉取 HostShellService 环形诊断日志（受 Binder 体积保护截断）。 */
+    String dumpDiagnosticLog();
+
+    /** 执行有界输出上限的 shell 命令（防止 dumpsys / logcat 触发 Binder 1MB 上限）。 */
+    String[] execBounded(String command, int maxOutputBytes);
 }

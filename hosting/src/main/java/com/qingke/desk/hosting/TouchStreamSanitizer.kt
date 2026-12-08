@@ -17,10 +17,17 @@ internal data class SanitizedTouchEvent(
     val eventTimeMs: Long,
 )
 
+internal data class SanitizeTrace(
+    val events: List<SanitizedTouchEvent>,
+    val note: String? = null,
+)
+
 internal class TouchStreamSanitizer {
 
+    private class PointerPos(var x: Float, var y: Float)
+
     private class DisplayTouchState {
-        val activePointers = LinkedHashMap<Int, Pair<Float, Float>>()
+        val activePointers = LinkedHashMap<Int, PointerPos>()
         var downTimeMs: Long = 0L
         var lastEventTimeMs: Long = 0L
     }
@@ -36,25 +43,54 @@ internal class TouchStreamSanitizer {
         ys: FloatArray,
         downTimeMs: Long,
         eventTimeMs: Long,
-    ): List<SanitizedTouchEvent> {
+    ): List<SanitizedTouchEvent> = sanitizeWithTrace(
+        displayId = displayId,
+        action = action,
+        pointerCount = pointerCount,
+        pointerIds = pointerIds,
+        xs = xs,
+        ys = ys,
+        downTimeMs = downTimeMs,
+        eventTimeMs = eventTimeMs,
+    ).events
+
+    fun sanitizeWithTrace(
+        displayId: Int,
+        action: Int,
+        pointerCount: Int,
+        pointerIds: IntArray,
+        xs: FloatArray,
+        ys: FloatArray,
+        downTimeMs: Long,
+        eventTimeMs: Long,
+    ): SanitizeTrace {
         val count = minOf(pointerCount, pointerIds.size, xs.size, ys.size, MAX_POINTERS)
-        if (count <= 0) return emptyList()
+        if (count <= 0) {
+            return SanitizeTrace(emptyList(), "invalid_count($pointerCount)")
+        }
 
         val state = states.getOrPut(displayId) { DisplayTouchState() }
         val masked = action and ACTION_MASK
         val actionIndex = (action and ACTION_POINTER_INDEX_MASK) ushr ACTION_POINTER_INDEX_SHIFT
         val safeDown = if (downTimeMs > 0L) downTimeMs else eventTimeMs.coerceAtLeast(1L)
         val safeEvent = eventTimeMs.coerceAtLeast(safeDown)
+        val timeNote = if (eventTimeMs < safeDown) "clamped_time($eventTimeMs->$safeDown)" else null
 
-        return when (masked) {
+        val trace = when (masked) {
             ACTION_DOWN -> handleDown(state, pointerIds[0], xs[0], ys[0], safeDown, safeEvent)
             ACTION_POINTER_DOWN -> handlePointerDown(state, actionIndex, count, pointerIds, xs, ys, safeDown, safeEvent)
             ACTION_MOVE -> handleMove(state, count, pointerIds, xs, ys, safeEvent)
             ACTION_POINTER_UP -> handlePointerUp(state, actionIndex, count, pointerIds, xs, ys, safeEvent)
             ACTION_UP -> handleUp(state, count, pointerIds, xs, ys, safeEvent)
             ACTION_CANCEL -> handleCancel(state, safeEvent)
-            else -> emptyList()
+            else -> SanitizeTrace(emptyList(), "unknown_action($masked)")
         }
+        val combinedNote = when {
+            timeNote != null && trace.note != null -> "$timeNote;${trace.note}"
+            timeNote != null -> timeNote
+            else -> trace.note
+        }
+        return if (combinedNote == trace.note) trace else trace.copy(note = combinedNote)
     }
 
     fun clearDisplay(displayId: Int) {
@@ -72,16 +108,18 @@ internal class TouchStreamSanitizer {
         y: Float,
         downTimeMs: Long,
         eventTimeMs: Long,
-    ): List<SanitizedTouchEvent> {
+    ): SanitizeTrace {
         val out = ArrayList<SanitizedTouchEvent>(2)
+        var note: String? = null
         if (state.activePointers.isNotEmpty()) {
+            note = "auto_cancel_dangling(ids=${state.activePointers.keys.joinToString(",")})"
             val cancelTime = maxOf(eventTimeMs, state.lastEventTimeMs)
             out.add(snapshotEvent(ACTION_CANCEL, state.activePointers, state.downTimeMs, cancelTime))
             state.activePointers.clear()
         }
         state.downTimeMs = downTimeMs
         state.lastEventTimeMs = maxOf(eventTimeMs, downTimeMs)
-        state.activePointers[pointerId] = x to y
+        state.activePointers[pointerId] = PointerPos(x, y)
         out.add(
             SanitizedTouchEvent(
                 action = ACTION_DOWN,
@@ -92,7 +130,7 @@ internal class TouchStreamSanitizer {
                 eventTimeMs = state.lastEventTimeMs,
             ),
         )
-        return out
+        return SanitizeTrace(out, note)
     }
 
     private fun handlePointerDown(
@@ -104,21 +142,28 @@ internal class TouchStreamSanitizer {
         ys: FloatArray,
         downTimeMs: Long,
         eventTimeMs: Long,
-    ): List<SanitizedTouchEvent> {
-        if (actionIndex !in 0 until count) return emptyList()
+    ): SanitizeTrace {
+        if (actionIndex !in 0 until count) {
+            return SanitizeTrace(emptyList(), "bad_ptr_down_idx($actionIndex/$count)")
+        }
         val newId = pointerIds[actionIndex]
         if (state.activePointers.isEmpty()) {
-            return handleDown(state, newId, xs[actionIndex], ys[actionIndex], downTimeMs, eventTimeMs)
+            val promoted = handleDown(state, newId, xs[actionIndex], ys[actionIndex], downTimeMs, eventTimeMs)
+            return promoted.copy(note = "ptr_down_promoted_to_down")
         }
-        if (newId in state.activePointers) return emptyList()
+        if (newId in state.activePointers) {
+            return SanitizeTrace(emptyList(), "dup_ptr_down_dropped(id=$newId)")
+        }
 
         updateActiveCoords(state, count, pointerIds, xs, ys)
-        state.activePointers[newId] = xs[actionIndex] to ys[actionIndex]
+        state.activePointers[newId] = PointerPos(xs[actionIndex], ys[actionIndex])
         state.lastEventTimeMs = maxOf(eventTimeMs, state.lastEventTimeMs, state.downTimeMs)
 
         val emitIndex = state.activePointers.keys.indexOf(newId)
         val composedAction = (emitIndex shl ACTION_POINTER_INDEX_SHIFT) or ACTION_POINTER_DOWN
-        return listOf(snapshotEvent(composedAction, state.activePointers, state.downTimeMs, state.lastEventTimeMs))
+        return SanitizeTrace(
+            listOf(snapshotEvent(composedAction, state.activePointers, state.downTimeMs, state.lastEventTimeMs)),
+        )
     }
 
     private fun handleMove(
@@ -128,11 +173,15 @@ internal class TouchStreamSanitizer {
         xs: FloatArray,
         ys: FloatArray,
         eventTimeMs: Long,
-    ): List<SanitizedTouchEvent> {
-        if (state.activePointers.isEmpty()) return emptyList()
+    ): SanitizeTrace {
+        if (state.activePointers.isEmpty()) {
+            return SanitizeTrace(emptyList(), "orphan_move_dropped")
+        }
         updateActiveCoords(state, count, pointerIds, xs, ys)
         state.lastEventTimeMs = maxOf(eventTimeMs, state.lastEventTimeMs, state.downTimeMs)
-        return listOf(snapshotEvent(ACTION_MOVE, state.activePointers, state.downTimeMs, state.lastEventTimeMs))
+        return SanitizeTrace(
+            listOf(snapshotEvent(ACTION_MOVE, state.activePointers, state.downTimeMs, state.lastEventTimeMs)),
+        )
     }
 
     private fun handlePointerUp(
@@ -143,10 +192,14 @@ internal class TouchStreamSanitizer {
         xs: FloatArray,
         ys: FloatArray,
         eventTimeMs: Long,
-    ): List<SanitizedTouchEvent> {
-        if (actionIndex !in 0 until count) return emptyList()
+    ): SanitizeTrace {
+        if (actionIndex !in 0 until count) {
+            return SanitizeTrace(emptyList(), "bad_ptr_up_idx($actionIndex/$count)")
+        }
         val upId = pointerIds[actionIndex]
-        if (upId !in state.activePointers) return emptyList()
+        if (upId !in state.activePointers) {
+            return SanitizeTrace(emptyList(), "unknown_ptr_up_dropped(id=$upId)")
+        }
 
         updateActiveCoords(state, count, pointerIds, xs, ys)
         state.lastEventTimeMs = maxOf(eventTimeMs, state.lastEventTimeMs, state.downTimeMs)
@@ -154,14 +207,14 @@ internal class TouchStreamSanitizer {
         if (state.activePointers.size == 1) {
             val event = snapshotEvent(ACTION_UP, state.activePointers, state.downTimeMs, state.lastEventTimeMs)
             state.activePointers.clear()
-            return listOf(event)
+            return SanitizeTrace(listOf(event), "ptr_up_collapsed_to_up")
         }
 
         val emitIndex = state.activePointers.keys.indexOf(upId)
         val composedAction = (emitIndex shl ACTION_POINTER_INDEX_SHIFT) or ACTION_POINTER_UP
         val event = snapshotEvent(composedAction, state.activePointers, state.downTimeMs, state.lastEventTimeMs)
         state.activePointers.remove(upId)
-        return listOf(event)
+        return SanitizeTrace(listOf(event))
     }
 
     private fun handleUp(
@@ -171,26 +224,32 @@ internal class TouchStreamSanitizer {
         xs: FloatArray,
         ys: FloatArray,
         eventTimeMs: Long,
-    ): List<SanitizedTouchEvent> {
-        if (state.activePointers.isEmpty()) return emptyList()
+    ): SanitizeTrace {
+        if (state.activePointers.isEmpty()) {
+            return SanitizeTrace(emptyList(), "orphan_up_dropped")
+        }
         updateActiveCoords(state, count, pointerIds, xs, ys)
         state.lastEventTimeMs = maxOf(eventTimeMs, state.lastEventTimeMs, state.downTimeMs)
 
-        val actionToEmit = if (state.activePointers.size == 1) ACTION_UP else ACTION_CANCEL
+        val activeSize = state.activePointers.size
+        val actionToEmit = if (activeSize == 1) ACTION_UP else ACTION_CANCEL
+        val note = if (activeSize > 1) "multi_up_to_cancel(active=$activeSize)" else null
         val event = snapshotEvent(actionToEmit, state.activePointers, state.downTimeMs, state.lastEventTimeMs)
         state.activePointers.clear()
-        return listOf(event)
+        return SanitizeTrace(listOf(event), note)
     }
 
     private fun handleCancel(
         state: DisplayTouchState,
         eventTimeMs: Long,
-    ): List<SanitizedTouchEvent> {
-        if (state.activePointers.isEmpty()) return emptyList()
+    ): SanitizeTrace {
+        if (state.activePointers.isEmpty()) {
+            return SanitizeTrace(emptyList(), "orphan_cancel_dropped")
+        }
         state.lastEventTimeMs = maxOf(eventTimeMs, state.lastEventTimeMs, state.downTimeMs)
         val event = snapshotEvent(ACTION_CANCEL, state.activePointers, state.downTimeMs, state.lastEventTimeMs)
         state.activePointers.clear()
-        return listOf(event)
+        return SanitizeTrace(listOf(event))
     }
 
     private fun updateActiveCoords(
@@ -202,15 +261,17 @@ internal class TouchStreamSanitizer {
     ) {
         for (i in 0 until count) {
             val id = pointerIds[i]
-            if (id in state.activePointers) {
-                state.activePointers[id] = xs[i] to ys[i]
+            val pos = state.activePointers[id]
+            if (pos != null) {
+                pos.x = xs[i]
+                pos.y = ys[i]
             }
         }
     }
 
     private fun snapshotEvent(
         action: Int,
-        active: LinkedHashMap<Int, Pair<Float, Float>>,
+        active: LinkedHashMap<Int, PointerPos>,
         downTimeMs: Long,
         eventTimeMs: Long,
     ): SanitizedTouchEvent {
@@ -221,8 +282,8 @@ internal class TouchStreamSanitizer {
         var idx = 0
         for ((id, pos) in active) {
             ids[idx] = id
-            xs[idx] = pos.first
-            ys[idx] = pos.second
+            xs[idx] = pos.x
+            ys[idx] = pos.y
             idx++
         }
         return SanitizedTouchEvent(

@@ -66,6 +66,90 @@ class ShizukuAutoSetup(context: Context) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val discovery = WirelessAdbDiscovery(appContext)
+    private val rootPrefs by lazy {
+        appContext.getSharedPreferences("onestep_root_prefs", Context.MODE_PRIVATE)
+    }
+
+    fun isRootAutoStartEnabled(): Boolean = rootPrefs.getBoolean("root_auto_start", false)
+
+    fun setRootAutoStartEnabled(enabled: Boolean) {
+        rootPrefs.edit().putBoolean("root_auto_start", enabled).apply()
+    }
+
+    fun startRootSetup(silentIfFailed: Boolean = false) {
+        if (EmbeddedShellBridge.isAlive()) {
+            _state.value = AutoSetupState.Success(ShizukuGate.describeIdentity())
+            return
+        }
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            if (!silentIfFailed) {
+                _state.value = AutoSetupState.StartingService
+            }
+            val token = EmbeddedShellBridge.prepareLaunchToken()
+            val pkg = appContext.packageName
+            val authority = "$pkg.embedded_shell"
+            val appInfo = appContext.applicationInfo
+            val apkPaths = buildList {
+                appInfo.sourceDir?.let(::add)
+                appInfo.splitSourceDirs?.forEach(::add)
+            }
+            val mainClass = EmbeddedShellMain::class.java.name
+            val userId = Process.myUserHandle().hashCode()
+            val logPath = "/data/local/tmp/onestep_root_shell.log"
+            val launchCmd = buildLaunchEmbeddedShellCommand(
+                apkPaths = apkPaths,
+                nativeLibDir = appInfo.nativeLibraryDir,
+                mainClass = mainClass,
+                pkg = pkg,
+                authority = authority,
+                token = token,
+                userId = userId,
+                logPath = logPath,
+            )
+            val script = buildRootSuInputScript(launchCmd)
+            val suResult = runCatching {
+                val proc = ProcessBuilder("su")
+                    .redirectErrorStream(true)
+                    .start()
+                proc.outputStream.use { out ->
+                    out.write(script.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+                val finished = proc.waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                }
+                val output = runCatching {
+                    proc.inputStream.bufferedReader().readText().trim()
+                }.getOrDefault("")
+                val code = if (finished) runCatching { proc.exitValue() }.getOrDefault(-1) else -1
+                code to output
+            }.getOrElse { t ->
+                -1 to (t.message ?: t.javaClass.simpleName)
+            }
+
+            val deadline = System.currentTimeMillis() + 8_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (EmbeddedShellBridge.isAlive()) {
+                    setRootAutoStartEnabled(true)
+                    discovery.stop()
+                    cancelPairingNotification()
+                    _state.value = AutoSetupState.Success("内置 Root 授权（UID 0）")
+                    if (!silentIfFailed) {
+                        bringAppToForeground()
+                    }
+                    return@launch
+                }
+                delay(180L)
+            }
+            setRootAutoStartEnabled(false)
+            if (!silentIfFailed) {
+                val detail = suResult.second.takeIf { it.isNotBlank() }?.take(120) ?: "exit=${suResult.first}"
+                _state.value = AutoSetupState.Failed("未获取到 Root 权限，请在 Magisk / KernelSU / APatch 中允许 One Step 授权（$detail）")
+            }
+        }
+    }
 
     private val _state = MutableStateFlow<AutoSetupState>(AutoSetupState.Idle)
     val state: StateFlow<AutoSetupState> = _state.asStateFlow()
@@ -621,3 +705,5 @@ internal fun buildLaunchEmbeddedShellCommand(
         "else (nohup $appProc & echo \$! >'$pidPath'); fi; " +
         "sleep 1"
 }
+
+internal fun buildRootSuInputScript(launchCommand: String): String = "$launchCommand\nexit\n"

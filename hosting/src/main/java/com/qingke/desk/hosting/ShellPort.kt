@@ -56,8 +56,8 @@ class ShellPort(
         .daemon(false)
         // 进程名后缀，方便 `ps` 里一眼认出来是哪个服务
         .processNameSuffix("host-shell")
-        // 扩展 startAudioCapture 支持按应用 UID 音频分离（RULE_MATCH_UID）与双音区共存后递增版本
-        .version(10)
+        // 扩展组合键注入后递增版本
+        .version(12)
 
     @Volatile
     private var shell: IHostShell? = null
@@ -66,6 +66,56 @@ class ShellPort(
     private var connection: ServiceConnection? = null
     private val bindMutex = Mutex()
 
+    val isBound: Boolean
+        get() = shell?.asBinder()?.isBinderAlive == true
+
+    fun syncDiagnosticLoggingEnabled(enabled: Boolean) {
+        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return
+        Thread(
+            {
+                runCatching { target.setDiagnosticLoggingEnabled(enabled) }
+                    .onFailure { HostLog.w("syncDiagnosticLoggingEnabled failed: ${it.javaClass.simpleName}") }
+            },
+            "host-shell-diag-sync",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    suspend fun dumpDiagnosticLog(): String? = withContext(Dispatchers.IO) {
+        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return@withContext null
+        runCatching { target.dumpDiagnosticLog() }.getOrNull()
+    }
+
+    suspend fun execBounded(command: String, maxOutputBytes: Int = 150_000): ShellResult = withContext(Dispatchers.IO) {
+        val target = try {
+            ensureBound()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            HostLog.e("bind host shell failed", t)
+            return@withContext ShellResult(-1, "", "bind failed: ${t.message}")
+        }
+
+        val raw = try {
+            target.execBounded(command, maxOutputBytes)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            HostLog.e("execBounded failed: $command", t)
+            return@withContext ShellResult(-1, "", "execBounded failed: ${t.javaClass.simpleName}: ${t.message}")
+        }
+
+        if (raw.size < 3) {
+            return@withContext ShellResult(-1, "", "malformed result: ${raw.contentToString()}")
+        }
+        ShellResult(
+            exitCode = raw[0].toIntOrNull() ?: -1,
+            stdout = raw[1],
+            stderr = raw[2],
+        )
+    }
     /**
      * 执行一条 shell 命令。**必须在非主线程调用**（内部会切到 IO）。
      */
@@ -236,6 +286,15 @@ class ShellPort(
         }.getOrDefault(false)
     }
 
+    fun injectKeyComboFast(displayId: Int, keyCode: Int, metaState: Int): Boolean {
+        if (displayId <= Display.DEFAULT_DISPLAY) return false
+        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return false
+        return runCatching {
+            target.injectKeyCombo(displayId, keyCode, metaState)
+            true
+        }.getOrDefault(false)
+    }
+
     suspend fun startAudioCapture(
         writePipe: ParcelFileDescriptor,
         sampleRate: Int = 48_000,
@@ -272,6 +331,7 @@ class ShellPort(
             shell = embedded
             runCatching { embedded.setHostAppPackage(hostPackageName) }
             runCatching { embedded.bindClientToken(clientAliveToken) }
+            runCatching { embedded.setDiagnosticLoggingEnabled(HostLog.isFileLoggingEnabled) }
             HostLog.i("host shell bound via embedded wireless adb bridge")
             return@withLock embedded
         }
@@ -315,6 +375,7 @@ class ShellPort(
         }
         runCatching { boundService.setHostAppPackage(hostPackageName) }
         runCatching { boundService.bindClientToken(clientAliveToken) }
+        runCatching { boundService.setDiagnosticLoggingEnabled(HostLog.isFileLoggingEnabled) }
         boundService
     }
 

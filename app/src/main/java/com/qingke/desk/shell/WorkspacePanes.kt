@@ -16,9 +16,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.rememberScrollState
@@ -52,7 +55,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Smartphone
@@ -62,6 +69,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,6 +78,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -96,7 +105,7 @@ import com.qingke.desk.core.ui.DeskLiquidGlassBox
 import com.qingke.desk.hosting.ShizukuStatus
 import com.qingke.desk.hosting.SlotAspect
 import com.qingke.desk.hosting.VdHostController
-import com.qingke.desk.hosting.ui.MiStepSlotView
+import com.qingke.desk.hosting.ui.OneStepSlotView
 
 @Composable
 internal fun HeaderIconBtn(
@@ -127,7 +136,7 @@ internal fun HeaderIconBtn(
 }
 
 @Composable
-internal fun MiStepTopSubTaskStrip(
+internal fun OneStepTopSubTaskStrip(
     height: Dp,
     gap: Dp,
     slots: List<WorkspaceSlotItem?>,
@@ -138,7 +147,10 @@ internal fun MiStepTopSubTaskStrip(
     onOpenShizukuGuide: () -> Unit,
     onStashFromMain: (Int?) -> Unit,
     transitionBounds: WorkspaceSlotBounds? = null,
+    scrollState: ScrollState = rememberScrollState(),
+    highlightedDropIndex: Int? = null,
 ) {
+    transitionBounds?.topStripInfinite = infiniteWindows
     if (!infiniteWindows) {
         Row(
             modifier = Modifier
@@ -155,22 +167,34 @@ internal fun MiStepTopSubTaskStrip(
                         .onGloballyPositioned { transitionBounds?.update(topZone(i), it.boundsInRoot()) },
                     hasItem = item != null,
                     mainHasLiveApp = mainHasLiveApp,
+                    highlighted = highlightedDropIndex == i,
                     onStashHere = { onStashFromMain(i) },
                 )
             }
         }
     } else {
+        val density = LocalDensity.current
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(height),
+                .height(height)
+                .onGloballyPositioned { transitionBounds?.update(TopStripZone, it.boundsInRoot()) },
         ) {
-            val cellWidth = ((maxWidth - gap * (FIXED_TOP_SLOT_COUNT - 1)) / FIXED_TOP_SLOT_COUNT)
-                .coerceAtLeast(80.dp)
+            val divisor = if (slots.count { it != null } >= FIXED_TOP_SLOT_COUNT || slots.size > FIXED_TOP_SLOT_COUNT) {
+                4.28f
+            } else {
+                FIXED_TOP_SLOT_COUNT.toFloat()
+            }
+            val cellWidth = ((maxWidth - gap * FIXED_TOP_SLOT_COUNT) / divisor)
+                .coerceAtLeast(72.dp)
+            with(density) {
+                transitionBounds?.topStripCellWidthPx = cellWidth.toPx()
+                transitionBounds?.topStripGapPx = gap.toPx()
+            }
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .horizontalScroll(rememberScrollState()),
+                    .horizontalScroll(scrollState),
                 horizontalArrangement = Arrangement.spacedBy(gap),
             ) {
                 slots.forEachIndexed { idx, item ->
@@ -181,6 +205,7 @@ internal fun MiStepTopSubTaskStrip(
                             .onGloballyPositioned { transitionBounds?.update(topZone(idx), it.boundsInRoot()) },
                         hasItem = item != null,
                         mainHasLiveApp = mainHasLiveApp,
+                        highlighted = highlightedDropIndex == idx,
                         onStashHere = { onStashFromMain(idx) },
                     )
                 }
@@ -205,13 +230,21 @@ private fun SubTaskCellPlaceholder(
     mainHasLiveApp: Boolean,
     onStashHere: () -> Unit,
     modifier: Modifier = Modifier,
+    highlighted: Boolean = false,
 ) {
     if (!hasItem) {
         Box(
             modifier = modifier
                 .background(
-                    if (mainHasLiveApp) Color(0xFF10203B).copy(alpha = 0.42f)
-                    else Color(0xFF0C1424).copy(alpha = 0.28f),
+                    when {
+                        highlighted -> Color(0xFF1D4ED8).copy(alpha = 0.42f)
+                        mainHasLiveApp -> Color(0xFF10203B).copy(alpha = 0.42f)
+                        else -> Color(0xFF0C1424).copy(alpha = 0.28f)
+                    },
+                )
+                .then(
+                    if (highlighted) Modifier.border(1.5.dp, Color(0xFF38BDF8), RectangleShape)
+                    else Modifier,
                 )
                 .clickable(onClick = onStashHere),
             contentAlignment = Alignment.Center,
@@ -223,12 +256,24 @@ private fun SubTaskCellPlaceholder(
                 Icon(
                     imageVector = Icons.Default.Add,
                     contentDescription = "收纳当前主应用",
-                    tint = if (mainHasLiveApp) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.55f),
+                    tint = when {
+                        highlighted -> Color(0xFFBAE6FD)
+                        mainHasLiveApp -> Color(0xFF93C5FD)
+                        else -> Color.White.copy(alpha = 0.55f)
+                    },
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = if (mainHasLiveApp) "收纳主区" else "空副窗",
-                    color = if (mainHasLiveApp) Color(0xFFBFDBFE) else Color.White.copy(alpha = 0.42f),
+                    text = when {
+                        highlighted -> "移至此位"
+                        mainHasLiveApp -> "收纳主区"
+                        else -> "空副窗"
+                    },
+                    color = when {
+                        highlighted -> Color(0xFFE0F2FE)
+                        mainHasLiveApp -> Color(0xFFBFDBFE)
+                        else -> Color.White.copy(alpha = 0.42f)
+                    },
                     fontSize = 9.sp,
                 )
             }
@@ -242,9 +287,70 @@ private fun SubTaskCellPlaceholder(
     }
 }
 
+@Composable
+internal fun WorkspaceSplitDivider(
+    isVerticalDivider: Boolean,
+    onDragStart: () -> Unit,
+    onDragDelta: (Float) -> Unit,
+    onDragEnd: () -> Unit,
+    onDoubleTapReset: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var dragging by remember { mutableStateOf(false) }
+    val handleModifier = if (isVerticalDivider) {
+        Modifier
+            .width(3.dp)
+            .height(if (dragging) 46.dp else 34.dp)
+    } else {
+        Modifier
+            .width(if (dragging) 46.dp else 34.dp)
+            .height(3.dp)
+    }
+    Box(
+        modifier = modifier
+            .then(
+                if (isVerticalDivider) Modifier.width(10.dp).fillMaxHeight()
+                else Modifier.fillMaxWidth().height(10.dp),
+            )
+            .background(Color(0xFF050912).copy(alpha = if (dragging) 0.72f else 0.42f))
+            .pointerInput(isVerticalDivider) {
+                detectTapGestures(
+                    onDoubleTap = { onDoubleTapReset() },
+                )
+            }
+            .pointerInput(isVerticalDivider) {
+                detectDragGestures(
+                    onDragStart = {
+                        dragging = true
+                        onDragStart()
+                    },
+                    onDragEnd = {
+                        dragging = false
+                        onDragEnd()
+                    },
+                    onDragCancel = {
+                        dragging = false
+                        onDragEnd()
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        onDragDelta(if (isVerticalDivider) dragAmount.x else dragAmount.y)
+                    },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = handleModifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (dragging) Color(0xFF60A5FA) else Color.White.copy(alpha = 0.42f)),
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun MiStepMainStage(
+internal fun OneStepMainStage(
     mainSlot: WorkspaceSlotItem?,
     slotAspect: SlotAspect,
     isPortraitLayout: Boolean,
@@ -265,6 +371,8 @@ internal fun MiStepMainStage(
     onStashMain: () -> Unit,
     onMoveMainToPortrait: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenTransfer: () -> Unit = {},
+    transferItemCount: Int = 0,
     onCloseMain: () -> Unit,
     hideBuiltInAlphabetRail: Boolean = false,
     transitionBounds: WorkspaceSlotBounds? = null,
@@ -305,10 +413,12 @@ internal fun MiStepMainStage(
             }
         }
 
-        val drawerVisibility = homeListMotion.drawer.value.x
-        val homeVisibility = homeListMotion.home.value.x
-        val homeLift = homeListMotion.home.value.y
-        val drawerLift = homeListMotion.drawer.value.y
+        val showHomeList by remember(homeListMotion) {
+            derivedStateOf { homeListMotion.home.value.x > 0.001f }
+        }
+        val showDrawerList by remember(homeListMotion) {
+            derivedStateOf { homeListMotion.drawer.value.x > 0.001f }
+        }
         val pageLiftDistance = with(LocalDensity.current) { 24.dp.toPx() }
 
         BackHandler(enabled = !hasOverlay && (selectedLetter != null || searchExpanded || showAllApps)) {
@@ -325,7 +435,7 @@ internal fun MiStepMainStage(
         val pinnedSet = remember(pinnedPackages) { pinnedPackages.toSet() }
         val favoriteApps = remember(apps, pinnedPackages) {
             if (pinnedPackages.isNotEmpty()) {
-                apps.filter { it.packageName in pinnedSet }
+                apps.filter { it.appKey in pinnedSet }
             } else {
                 apps.take(8)
             }
@@ -361,22 +471,25 @@ internal fun MiStepMainStage(
             }
         }
 
-        val dimAlphaTarget = when {
-            searchExpanded -> 0.36f * (searchTransition?.searchBackground ?: 1f)
-            drawerOpen -> 0.32f * drawerVisibility
-            else -> 0f
-        }
-        val dimAlpha by animateFloatAsState(
-            targetValue = dimAlphaTarget,
+        val searchDimState = animateFloatAsState(
+            targetValue = if (searchExpanded) 1f else 0f,
             animationSpec = tween(180),
-            label = "graceDimAlpha",
+            label = "graceSearchDim",
         )
 
         Box(
             modifier = mainZoneModifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = dimAlpha))
-                .graceRadialReveal(drawerTransition, reveal = true)
+                .drawBehind {
+                    val alpha = when {
+                        searchExpanded -> 0.36f * searchDimState.value * (searchTransition?.searchBackground ?: 1f)
+                        drawerOpen -> 0.32f * homeListMotion.drawer.value.x
+                        else -> 0.36f * searchDimState.value
+                    }
+                    if (alpha > 0.001f) {
+                        drawRect(Color.Black.copy(alpha = alpha))
+                    }
+                }
                 .padding(start = 18.dp, end = 6.dp, top = 10.dp, bottom = 6.dp),
         ) {
             Column(
@@ -478,6 +591,34 @@ internal fun MiStepMainStage(
                                 if (!searchExpanded) onSearchQueryChange("")
                             },
                         )
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable(onClick = onOpenTransfer)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AttachFile,
+                                    contentDescription = "一步中转匣",
+                                    tint = if (transferItemCount > 0) Color(0xFF60A5FA) else Color.White.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                if (transferItemCount > 0) {
+                                    Text(
+                                        text = "$transferItemCount",
+                                        color = Color(0xFF93C5FD),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
 
                         HeaderIconBtn(
                             icon = Icons.Default.Settings,
@@ -617,10 +758,10 @@ internal fun MiStepMainStage(
                             contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            items(apps, key = { "search-${it.packageName}/${it.activityName}" }) { app ->
+                            items(apps, key = { "search-${it.uniqueUiKey}" }) { app ->
                                 NiagaraAppRow(
                                     app = app,
-                                    isRunning = app.packageName in activePackages,
+                                    isRunning = app.appKey in activePackages,
                                     onClick = { onAppClick(app) },
                                     onLongClick = onAppLongClick,
                                     modifier = Modifier.animateItem(),
@@ -628,13 +769,14 @@ internal fun MiStepMainStage(
                             }
                         }
                     } else {
-                        if (homeVisibility > 0.001f || drawerTransition != null) {
+                        if (showHomeList || drawerTransition != null) {
                             LazyColumn(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
-                                        alpha = homeVisibility
-                                        translationY = if (drawerTransition != null) 0f else homeLift * pageLiftDistance
+                                        val h = homeListMotion.home.value
+                                        alpha = h.x
+                                        translationY = if (drawerTransition != null) 0f else h.y * pageLiftDistance
                                     }
                                     .graceRadialReveal(drawerTransition, reveal = false),
                                 contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp),
@@ -643,10 +785,10 @@ internal fun MiStepMainStage(
                                 item(key = "niagara-spacer") {
                                     Spacer(modifier = Modifier.height(if (isPortraitLayout) 28.dp else 6.dp))
                                 }
-                                items(favoriteApps, key = { "fav-${it.packageName}/${it.activityName}" }) { app ->
+                                items(favoriteApps, key = { "fav-${it.uniqueUiKey}" }) { app ->
                                     NiagaraAppRow(
                                         app = app,
-                                        isRunning = app.packageName in activePackages,
+                                        isRunning = app.appKey in activePackages,
                                         onClick = { onAppClick(app) },
                                         onLongClick = onAppLongClick,
                                         modifier = Modifier.animateItem(),
@@ -675,22 +817,23 @@ internal fun MiStepMainStage(
                             }
                         }
 
-                        if (drawerVisibility > 0.001f || drawerTransition != null) {
+                        if (showDrawerList || drawerTransition != null) {
                             LazyColumn(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
-                                        alpha = drawerVisibility
-                                        translationY = if (drawerTransition != null) 0f else drawerLift * pageLiftDistance
+                                        val d = homeListMotion.drawer.value
+                                        alpha = d.x
+                                        translationY = if (drawerTransition != null) 0f else d.y * pageLiftDistance
                                     }
                                     .graceRadialReveal(drawerTransition, reveal = true),
                                 contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                items(drawerApps, key = { "drawer-${it.packageName}/${it.activityName}" }) { app ->
+                                items(drawerApps, key = { "drawer-${it.uniqueUiKey}" }) { app ->
                                     NiagaraAppRow(
                                         app = app,
-                                        isRunning = app.packageName in activePackages,
+                                        isRunning = app.appKey in activePackages,
                                         onClick = { onAppClick(app) },
                                         onLongClick = onAppLongClick,
                                         modifier = Modifier.animateItem(),
@@ -745,6 +888,12 @@ internal fun MiStepMainStage(
     }
 }
 
+private val NiagaraRowTextShadow = Shadow(
+    color = Color.Black.copy(alpha = 0.50f),
+    offset = Offset(0f, 1f),
+    blurRadius = 3f,
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun NiagaraAppRow(
@@ -756,7 +905,7 @@ private fun NiagaraAppRow(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    val pressScale by animateFloatAsState(
+    val pressScaleState = animateFloatAsState(
         targetValue = if (isPressed) 0.965f else 1f,
         animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
         label = "rowPressScale",
@@ -766,8 +915,9 @@ private fun NiagaraAppRow(
         modifier = modifier
             .fillMaxWidth()
             .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
+                val s = pressScaleState.value
+                scaleX = s
+                scaleY = s
             }
             .clip(RoundedCornerShape(12.dp))
             .combinedClickable(
@@ -788,7 +938,7 @@ private fun NiagaraAppRow(
                 .background(Color.White.copy(alpha = 0.14f)),
             contentAlignment = Alignment.Center,
         ) {
-            val appIconBmp = rememberAppIcon(app.packageName, app.activityName)
+            val appIconBmp = rememberAppIcon(app.packageName, app.activityName, app.userId)
             if (appIconBmp != null) {
                 Image(
                     bitmap = appIconBmp,
@@ -812,11 +962,7 @@ private fun NiagaraAppRow(
                 color = Color.White.copy(alpha = 0.96f),
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,
-                shadow = Shadow(
-                    color = Color.Black.copy(alpha = 0.50f),
-                    offset = Offset(0f, 1f),
-                    blurRadius = 3f,
-                ),
+                shadow = NiagaraRowTextShadow,
             ),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -869,7 +1015,7 @@ private fun MiniStageAction(
 }
 
 @Composable
-internal fun MiStepPortraitSidePane(
+internal fun OneStepPortraitSidePane(
     slot: WorkspaceSlotItem?,
     slotAspect: SlotAspect,
     paneTitle: String,
@@ -959,7 +1105,7 @@ internal fun MiStepPortraitSidePane(
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    items(suggestedApps, key = { "side-${it.packageName}/${it.activityName}" }) { app ->
+                    items(suggestedApps, key = { "side-${it.uniqueUiKey}" }) { app ->
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
@@ -970,7 +1116,7 @@ internal fun MiStepPortraitSidePane(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            val suggestedIconBmp = rememberAppIcon(app.packageName, app.activityName)
+                            val suggestedIconBmp = rememberAppIcon(app.packageName, app.activityName, app.userId)
                             if (suggestedIconBmp != null) {
                                 Image(
                                     bitmap = suggestedIconBmp,
@@ -987,6 +1133,257 @@ internal fun MiStepPortraitSidePane(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+internal fun OneStepVerticalSubTaskRail(
+    width: Dp,
+    gap: Dp,
+    slots: List<WorkspaceSlotItem?>,
+    infiniteWindows: Boolean,
+    mainHasLiveApp: Boolean,
+    onStashFromMain: (Int?) -> Unit,
+    transitionBounds: WorkspaceSlotBounds? = null,
+    scrollState: ScrollState = rememberScrollState(),
+    highlightedDropIndex: Int? = null,
+    modifier: Modifier = Modifier,
+) {
+    transitionBounds?.topStripVertical = true
+    transitionBounds?.topStripInfinite = infiniteWindows
+    if (!infiniteWindows) {
+        val visibleCount = maxOf(
+            PORTRAIT_VISIBLE_SUB_SLOTS,
+            slots.indexOfLast { it != null } + 1,
+        ).coerceAtMost(slots.size)
+        Column(
+            modifier = modifier.width(width),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            for (i in 0 until visibleCount) {
+                val item = slots.getOrNull(i)
+                SubTaskCellPlaceholder(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .onGloballyPositioned { transitionBounds?.update(topZone(i), it.boundsInRoot()) },
+                    hasItem = item != null,
+                    mainHasLiveApp = mainHasLiveApp,
+                    highlighted = highlightedDropIndex == i,
+                    onStashHere = { onStashFromMain(i) },
+                )
+            }
+        }
+    } else {
+        val density = LocalDensity.current
+        BoxWithConstraints(
+            modifier = modifier
+                .width(width)
+                .onGloballyPositioned { transitionBounds?.update(TopStripZone, it.boundsInRoot()) },
+        ) {
+            val divisor = if (slots.count { it != null } >= PORTRAIT_VISIBLE_SUB_SLOTS || slots.size > PORTRAIT_VISIBLE_SUB_SLOTS) {
+                3.22f
+            } else {
+                PORTRAIT_VISIBLE_SUB_SLOTS.toFloat()
+            }
+            val cellHeight = ((maxHeight - gap * (PORTRAIT_VISIBLE_SUB_SLOTS - 1)) / divisor)
+                .coerceAtLeast(80.dp)
+            with(density) {
+                transitionBounds?.topStripCellHeightPx = cellHeight.toPx()
+                transitionBounds?.topStripGapPx = gap.toPx()
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState),
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                slots.forEachIndexed { idx, item ->
+                    SubTaskCellPlaceholder(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(cellHeight)
+                            .onGloballyPositioned { transitionBounds?.update(topZone(idx), it.boundsInRoot()) },
+                        hasItem = item != null,
+                        mainHasLiveApp = mainHasLiveApp,
+                        highlighted = highlightedDropIndex == idx,
+                        onStashHere = { onStashFromMain(idx) },
+                    )
+                }
+                if (slots.none { it == null }) {
+                    SubTaskCellPlaceholder(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(cellHeight),
+                        hasItem = false,
+                        mainHasLiveApp = mainHasLiveApp,
+                        onStashHere = { onStashFromMain(null) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun OneStepTopMediaStage(
+    slot: WorkspaceSlotItem?,
+    collapsed: Boolean,
+    totalHeight: Dp,
+    barHeight: Dp,
+    suggestedApps: List<InstalledLauncherApp>,
+    mainHasApp: Boolean,
+    onPickApp: (InstalledLauncherApp) -> Unit,
+    onMoveMainToMedia: () -> Unit,
+    onToggleCollapsed: () -> Unit,
+    transitionBounds: WorkspaceSlotBounds? = null,
+    modifier: Modifier = Modifier,
+) {
+    if (collapsed) {
+        Box(
+            modifier = modifier
+                .height(totalHeight)
+                .clipToBounds()
+                .background(Color(0xFF0C1424))
+                .clickable(onClick = onToggleCollapsed),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                val slotIconBmp = slot?.let { rememberAppIcon(it.app.packageName, it.app.activityName, it.app.userId) }
+                if (slotIconBmp != null) {
+                    Image(
+                        bitmap = slotIconBmp,
+                        contentDescription = slot.app.label,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = "展开横屏播放区",
+                        tint = Color(0xFF60A5FA),
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "展开横屏播放区",
+                    tint = Color(0xFF93C5FD),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        return
+    }
+
+    val mediaZoneModifier = modifier
+        .height(totalHeight)
+        .clipToBounds()
+        .onGloballyPositioned { transitionBounds?.update(SideZone, it.boundsInRoot()) }
+
+    if (slot != null) {
+        Box(modifier = mediaZoneModifier.background(Color(0xFF0A0F1A)))
+    } else {
+        DeskLiquidGlassBox(
+            modifier = mediaZoneModifier,
+            shape = RectangleShape,
+            cornerRadius = 0.dp,
+            showBorder = false,
+            tintColor = Color(0xFF0C1424),
+            tintAlpha = 0.78f,
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(barHeight)
+                        .background(Color(0xFF111A2E))
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = Color(0xFF60A5FA),
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (mainHasApp) {
+                            HeaderIconBtn(
+                                icon = Icons.Default.VerticalAlignTop,
+                                contentDesc = "移入主应用",
+                                active = true,
+                                onClick = onMoveMainToMedia,
+                            )
+                        }
+                        HeaderIconBtn(
+                            icon = Icons.Default.KeyboardArrowUp,
+                            contentDesc = "折叠播放区",
+                            onClick = onToggleCollapsed,
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(4),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(suggestedApps, key = { "media-${it.uniqueUiKey}" }) { app ->
+                            Column(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.White.copy(alpha = 0.07f))
+                                    .border(0.6.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
+                                    .clickable { onPickApp(app) }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                val iconBmp = rememberAppIcon(app.packageName, app.activityName, app.userId)
+                                if (iconBmp != null) {
+                                    Image(
+                                        bitmap = iconBmp,
+                                        contentDescription = null,
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(RoundedCornerShape(6.dp)),
+                                    )
+                                }
+                                Text(
+                                    text = app.label,
+                                    color = Color.White.copy(alpha = 0.9f),
+                                    fontSize = 9.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }

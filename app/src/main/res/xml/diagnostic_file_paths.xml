@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="diagnostic_exports" path="diagnostic_exports/" />
+    <cache-path name="onestep_transfer" path="onestep_transfer/" />
+</paths>

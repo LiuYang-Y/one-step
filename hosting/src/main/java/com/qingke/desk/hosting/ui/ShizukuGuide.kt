@@ -72,7 +72,7 @@ fun statusColor(status: ShizukuStatus): Color = when (status) {
  */
 @Composable
 fun statusLabel(status: ShizukuStatus): String = when (status) {
-    ShizukuStatus.READY -> "Shizuku 运行中"
+    ShizukuStatus.READY -> "托管服务运行中"
     ShizukuStatus.NOT_RUNNING -> "Shizuku 未运行"
     ShizukuStatus.NOT_AUTHORIZED -> "Shizuku 未授权"
     ShizukuStatus.NOT_INSTALLED -> "未安装 Shizuku"
@@ -146,6 +146,7 @@ fun ShizukuGuideScreen(
     onRequestNotificationPermission: (() -> Unit)? = null,
     onEnterManualPairing: (() -> Unit)? = null,
     onResetAutoSetup: (() -> Unit)? = null,
+    onStartRootSetup: (() -> Unit)? = null,
 ) {
     var preferManualGuide by remember(status) {
         mutableStateOf(status == ShizukuStatus.NOT_AUTHORIZED)
@@ -168,6 +169,7 @@ fun ShizukuGuideScreen(
                 onRequestNotificationPermission = onRequestNotificationPermission,
                 onEnterManualPairing = onEnterManualPairing,
                 onResetAutoSetup = onResetAutoSetup ?: {},
+                onStartRootSetup = onStartRootSetup,
                 onSwitchToManual = { preferManualGuide = true },
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -269,6 +271,7 @@ private fun EmbeddedAutoSetupCard(
     onRequestNotificationPermission: (() -> Unit)?,
     onEnterManualPairing: (() -> Unit)?,
     onResetAutoSetup: () -> Unit,
+    onStartRootSetup: (() -> Unit)?,
     onSwitchToManual: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -290,13 +293,13 @@ private fun EmbeddedAutoSetupCard(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "内置无线调试自动配置（免装 Shizuku）",
+                text = "托管权限配置（Root / 无线调试 / Shizuku）",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
             )
             Text(
-                text = "当前状态：${statusLabel(status)}。首次需在系统「无线调试」完成一次 6 位配对码配对，之后重启只需打开无线调试开关并点「一键自动配置」。",
+                text = "当前状态：${statusLabel(status)}。已 Root 设备可直接点「Root 一键授权」（重启免配对）；未 Root 设备可使用「一键自动配置（无线调试）」。",
                 fontSize = 13.sp,
                 color = Color.White.copy(alpha = 0.78f),
                 lineHeight = 18.sp,
@@ -304,12 +307,19 @@ private fun EmbeddedAutoSetupCard(
 
             when (autoSetupState) {
                 AutoSetupState.Idle -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(onClick = onStartAutoSetup) {
-                            Text("一键自动配置")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (onStartRootSetup != null) {
+                                Button(onClick = onStartRootSetup) {
+                                    Text("Root 一键授权")
+                                }
+                            }
+                            OutlinedButton(onClick = onStartAutoSetup) {
+                                Text("无线调试配置", color = Color.White)
+                            }
                         }
-                        OutlinedButton(onClick = onOpenDeveloperOptions) {
-                            Text("打开开发者选项", color = Color.White)
+                        TextButton(onClick = onOpenDeveloperOptions) {
+                            Text("打开开发者选项", color = Color(0xFF93C5FD), fontSize = 12.sp)
                         }
                     }
                 }
@@ -352,6 +362,11 @@ private fun EmbeddedAutoSetupCard(
                         fontSize = 13.sp,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (onStartRootSetup != null) {
+                            Button(onClick = onStartRootSetup) {
+                                Text("Root 一键授权")
+                            }
+                        }
                         Button(onClick = onOpenDeveloperOptions) {
                             Text(if (a11yAutoReadEnabled) "自动打开无线调试并获取配对码" else "去开启无线调试")
                         }
@@ -450,6 +465,11 @@ private fun EmbeddedAutoSetupCard(
                         fontSize = 13.sp,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (onStartRootSetup != null) {
+                            Button(onClick = onStartRootSetup) {
+                                Text("Root 一键授权")
+                            }
+                        }
                         Button(onClick = onStartAutoSetup) {
                             Text("重试自动配置")
                         }

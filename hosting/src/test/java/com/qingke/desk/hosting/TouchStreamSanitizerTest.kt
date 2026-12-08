@@ -170,4 +170,72 @@ class TouchStreamSanitizerTest {
         assertEquals(TouchStreamSanitizer.ACTION_UP, up2[0].action)
         assertArrayEquals(intArrayOf(2), up2[0].pointerIds)
     }
+
+    @Test
+    fun sanitizeWithTraceReportsAnomalies() {
+        val sanitizer = TouchStreamSanitizer()
+        val displayId = 905
+
+        // 孤立 UP
+        val orphanUp = sanitizer.sanitizeWithTrace(displayId, TouchStreamSanitizer.ACTION_UP, 1, intArrayOf(0), floatArrayOf(1f), floatArrayOf(1f), 10L, 10L)
+        assertEquals(0, orphanUp.events.size)
+        assertEquals("orphan_up_dropped", orphanUp.note)
+
+        // 正常 DOWN -> 悬空后新 DOWN 应记录 auto_cancel_dangling
+        sanitizer.sanitizeWithTrace(displayId, TouchStreamSanitizer.ACTION_DOWN, 1, intArrayOf(0), floatArrayOf(1f), floatArrayOf(1f), 20L, 20L)
+        val recovery = sanitizer.sanitizeWithTrace(displayId, TouchStreamSanitizer.ACTION_DOWN, 1, intArrayOf(0), floatArrayOf(2f), floatArrayOf(2f), 30L, 30L)
+        assertEquals(2, recovery.events.size)
+        assertEquals("auto_cancel_dangling(ids=0)", recovery.note)
+
+        // 时间戳倒流应记录 clamped_time
+        val clamped = sanitizer.sanitizeWithTrace(displayId, TouchStreamSanitizer.ACTION_UP, 1, intArrayOf(0), floatArrayOf(2f), floatArrayOf(2f), 30L, 25L)
+        assertEquals(1, clamped.events.size)
+        assertEquals("clamped_time(25->30)", clamped.note)
+    }
+
+    @Test
+    fun inPlaceMoveUpdatesPreserveMultiPointerCoordinatesWithoutCrossTalk() {
+        val sanitizer = TouchStreamSanitizer()
+        val displayId = 906
+
+        sanitizer.sanitize(displayId, TouchStreamSanitizer.ACTION_DOWN, 1, intArrayOf(0), floatArrayOf(10f), floatArrayOf(20f), 100L, 100L)
+        sanitizer.sanitize(
+            displayId,
+            (1 shl TouchStreamSanitizer.ACTION_POINTER_INDEX_SHIFT) or TouchStreamSanitizer.ACTION_POINTER_DOWN,
+            2,
+            intArrayOf(0, 1),
+            floatArrayOf(10f, 100f),
+            floatArrayOf(20f, 200f),
+            100L,
+            110L,
+        )
+
+        val move1 = sanitizer.sanitize(
+            displayId,
+            TouchStreamSanitizer.ACTION_MOVE,
+            2,
+            intArrayOf(0, 1),
+            floatArrayOf(15f, 110f),
+            floatArrayOf(25f, 210f),
+            100L,
+            120L,
+        )
+        assertEquals(1, move1.size)
+        assertArrayEquals(floatArrayOf(15f, 110f), move1[0].xs, 0.001f)
+        assertArrayEquals(floatArrayOf(25f, 210f), move1[0].ys, 0.001f)
+
+        val move2 = sanitizer.sanitize(
+            displayId,
+            TouchStreamSanitizer.ACTION_MOVE,
+            2,
+            intArrayOf(0, 1),
+            floatArrayOf(22f, 125f),
+            floatArrayOf(32f, 225f),
+            100L,
+            130L,
+        )
+        assertEquals(1, move2.size)
+        assertArrayEquals(floatArrayOf(22f, 125f), move2[0].xs, 0.001f)
+        assertArrayEquals(floatArrayOf(32f, 225f), move2[0].ys, 0.001f)
+    }
 }

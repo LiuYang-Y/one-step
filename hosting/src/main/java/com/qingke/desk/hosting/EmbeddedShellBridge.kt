@@ -1,6 +1,7 @@
 package com.qingke.desk.hosting
 
 import android.os.IBinder
+import android.os.Process
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -18,6 +19,9 @@ object EmbeddedShellBridge {
     @Volatile
     private var expectedToken: String? = null
 
+    @Volatile
+    private var deliveredUid: Int = -1
+
     private val lock = Any()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
 
@@ -25,6 +29,7 @@ object EmbeddedShellBridge {
         HostLog.w("embedded shell binder died")
         synchronized(lock) {
             shell = null
+            deliveredUid = -1
         }
         notifyListeners()
     }
@@ -42,7 +47,11 @@ object EmbeddedShellBridge {
      * 由 [EmbeddedShellProvider] 在收到 UID 2000/0 的回传请求时调用。
      * 校验 token 后保存 Binder 并通知监听方刷新状态。
      */
-    fun onBinderDelivered(token: String?, binder: IBinder?): Boolean {
+    fun onBinderDelivered(
+        token: String?,
+        binder: IBinder?,
+        callingUid: Int = Process.SHELL_UID,
+    ): Boolean {
         val iface = synchronized(lock) {
             val expected = expectedToken
             if (token.isNullOrBlank() || expected.isNullOrBlank() || token != expected) {
@@ -65,6 +74,7 @@ object EmbeddedShellBridge {
                 }
             }
             shell = parsed
+            deliveredUid = callingUid
             runCatching { binder.linkToDeath(deathRecipient, 0) }
             parsed
         }
@@ -89,6 +99,8 @@ object EmbeddedShellBridge {
 
     fun getShell(): IHostShell? = if (isAlive()) shell else null
 
+    fun getDeliveredUid(): Int = if (isAlive()) deliveredUid else -1
+
     fun clear() {
         synchronized(lock) {
             expectedToken = null
@@ -96,6 +108,7 @@ object EmbeddedShellBridge {
                 runCatching { prev.unlinkToDeath(deathRecipient, 0) }
             }
             shell = null
+            deliveredUid = -1
         }
         notifyListeners()
     }

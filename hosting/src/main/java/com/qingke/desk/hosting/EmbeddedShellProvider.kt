@@ -29,7 +29,7 @@ class EmbeddedShellProvider : ContentProvider() {
             return Bundle().apply { putBoolean(KEY_OK, false) }
         }
         val binder = extras?.getBinder(KEY_SHELL_BINDER)
-        val ok = EmbeddedShellBridge.onBinderDelivered(arg, binder)
+        val ok = EmbeddedShellBridge.onBinderDelivered(arg, binder, callingUid)
         return Bundle().apply { putBoolean(KEY_OK, ok) }
     }
 

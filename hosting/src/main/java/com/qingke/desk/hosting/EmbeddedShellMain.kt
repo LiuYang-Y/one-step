@@ -193,6 +193,7 @@ object EmbeddedShellMain {
                     else -> 4
                 }
             }
+        val callerPkg = if (Process.myUid() == Process.ROOT_UID) "android" else "com.android.shell"
         for (m in callMethods) {
             val params = m.parameterTypes
             try {
@@ -201,15 +202,15 @@ object EmbeddedShellMain {
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                         params[0] == AttributionSource::class.java -> {
                         val attr = AttributionSource.Builder(Process.myUid())
-                            .setPackageName("com.android.shell")
+                            .setPackageName(callerPkg)
                             .build()
                         m.invoke(provider, attr, authority, method, token, extras) as? Bundle
                     }
                     params.size == 6 && params[0] == String::class.java -> {
-                        m.invoke(provider, "com.android.shell", null, authority, method, token, extras) as? Bundle
+                        m.invoke(provider, callerPkg, null, authority, method, token, extras) as? Bundle
                     }
                     params.size == 5 && params[0] == String::class.java -> {
-                        m.invoke(provider, "com.android.shell", authority, method, token, extras) as? Bundle
+                        m.invoke(provider, callerPkg, authority, method, token, extras) as? Bundle
                     }
                     params.size == 4 && params[0] == String::class.java -> {
                         m.invoke(provider, hostPackage, method, token, extras) as? Bundle

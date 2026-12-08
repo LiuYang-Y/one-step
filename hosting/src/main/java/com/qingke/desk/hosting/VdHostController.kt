@@ -20,7 +20,7 @@ import kotlinx.coroutines.launch
 /**
  * 界面侧到 [VdHostService] 的控制器把手。
  *
- * 同时支持单槽位托管与 **MiStep 多槽位并发虚拟屏工作区**。
+ * 同时支持单槽位托管与 **OneStep 多槽位并发虚拟屏工作区**。
  */
 class VdHostController(
     context: Context,
@@ -54,6 +54,7 @@ class VdHostController(
     private var pendingAttach: AttachRequest? = null
     private val pendingSlotActions = ArrayDeque<PendingSlotAction>()
     private val cachedViewportSpecs = mutableMapOf<SlotAspect, SlotViewportSpec>()
+    private var orientationMonitorEnabled: Boolean = false
 
     private val _state = MutableStateFlow<HostState>(HostState.Idle)
     val state: StateFlow<HostState> = _state.asStateFlow()
@@ -100,6 +101,7 @@ class VdHostController(
                 for ((aspect, spec) in cachedViewportSpecs) {
                     svc.updateViewportSpec(aspect, spec)
                 }
+                svc.setOrientationMonitorEnabled(orientationMonitorEnabled)
                 while (pendingSlotActions.isNotEmpty()) {
                     val pending = pendingSlotActions.removeFirst()
                     pending.action(svc)
@@ -153,10 +155,15 @@ class VdHostController(
         }
     }
 
-    // ---------------------------------------------------------------- MiStep 多槽位操作
+    // ---------------------------------------------------------------- OneStep 多槽位操作
 
-    fun openOrUpdateSlot(slotId: String, targetApp: HostTarget, aspect: SlotAspect) {
-        withService(slotId = slotId) { it.openOrUpdateSlot(slotId, targetApp, aspect) }
+    fun openOrUpdateSlot(
+        slotId: String,
+        targetApp: HostTarget,
+        aspect: SlotAspect,
+        fixedViewport: SlotViewportSpec? = null,
+    ) {
+        withService(slotId = slotId) { it.openOrUpdateSlot(slotId, targetApp, aspect, fixedViewport) }
     }
 
     fun attachSlotSurface(slotId: String, token: Long, surface: Surface) {
@@ -172,8 +179,25 @@ class VdHostController(
         withService(slotId = slotId) { it.setSlotAspect(slotId, aspect) }
     }
 
+    fun switchSlotAspectWithSpec(slotId: String, aspect: SlotAspect, spec: SlotViewportSpec? = null) {
+        withService(slotId = slotId) { it.switchSlotAspectWithSpec(slotId, aspect, spec) }
+    }
+
+    fun setSlotImePolicy(slotId: String, local: Boolean) {
+        withService(slotId = slotId) { it.setSlotImePolicy(slotId, local) }
+    }
+
+    fun setOrientationMonitorEnabled(enabled: Boolean) {
+        orientationMonitorEnabled = enabled
+        service?.setOrientationMonitorEnabled(enabled)
+    }
+
     fun updateSlotViewport(slotId: String, spec: SlotViewportSpec) {
         withService(slotId = slotId) { it.updateSlotViewport(slotId, spec) }
+    }
+
+    fun clearSlotViewportOverride(slotId: String) {
+        withService(slotId = slotId) { it.clearSlotViewportOverride(slotId) }
     }
 
     fun updateViewportSpec(aspect: SlotAspect, spec: SlotViewportSpec) {
@@ -235,6 +259,29 @@ class VdHostController(
         service?.injectSlotKey(slotId, code)
     }
 
+    fun deleteCharInSlot(slotId: String) {
+        service?.deleteCharInSlot(slotId)
+    }
+
+    fun clearInputInSlot(slotId: String) {
+        service?.clearInputInSlot(slotId)
+    }
+
+    fun pasteClipboardToSlot(
+        slotId: String,
+        sendEnter: Boolean,
+        initialDelayMs: Long = 80L,
+        enterDelayMs: Long = 100L,
+        onComplete: (Boolean) -> Unit = {},
+    ) {
+        val svc = service
+        if (svc == null) {
+            onComplete(false)
+            return
+        }
+        svc.pasteClipboardToSlot(slotId, sendEnter, initialDelayMs, enterDelayMs, onComplete)
+    }
+
     fun injectSlotBackOrDetectExit(slotId: String, onAppExited: () -> Unit) {
         service?.injectSlotBackOrDetectExit(slotId, onAppExited)
     }
@@ -242,6 +289,21 @@ class VdHostController(
     fun execShellAction(command: String, onResult: (ShellResult) -> Unit = {}) {
         withService { it.execShellAction(command, onResult) }
     }
+
+    fun setDiagnosticLoggingEnabled(enabled: Boolean): Boolean {
+        val result = HostLog.setFileLoggingEnabled(appContext, enabled)
+        service?.syncDiagnosticLogging(result)
+        return result
+    }
+
+    fun isShellReady(): Boolean = service?.isShellReady() == true || ShizukuGate.status(appContext) == ShizukuStatus.READY
+
+    fun describeActiveSlots(): String = service?.describeActiveSlots() ?: "(service not bound)"
+
+    suspend fun dumpShellDiagnosticLog(): String? = service?.dumpShellDiagnosticLog()
+
+    suspend fun execShellBounded(command: String, maxOutputBytes: Int = 150_000): ShellResult =
+        service?.execShellBounded(command, maxOutputBytes) ?: ShellResult(-1, "", "service not bound")
 
     // ---------------------------------------------------------------- Legacy 单槽位操作
 
