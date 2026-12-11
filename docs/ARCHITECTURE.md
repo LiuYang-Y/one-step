@@ -1,111 +1,51 @@
-# Architecture
+# 01 / 总体架构
 
-## Scope
+> **Architecture** · 模块职责、关键对象与调用边界
 
-One Step is split into two Gradle modules:
+## 设计概览
 
-- `:app` — Android application, Compose workspace, app discovery, workspace state and transfer UI.
-- `:hosting` — Android library containing the Shizuku integration, host-side service, virtual-display management, input processing and wireless ADB support.
+`:app` 处理用户可见的工作区、Slot 状态和内容传递；`:hosting` 提供宿主服务，负责显示资源和输入注入相关工作。
 
-The modules are included by `settings.gradle.kts`. The app depends on the hosting module with `implementation(project(":hosting"))`.
-
-## High-level component map
-
-```text
-MainActivity
-  |
-  +-- Workspace UI / state
-  |     +-- WorkspaceModels
-  |     +-- WorkspacePanes
-  |     +-- WorkspaceOverlays
-  |     +-- SlotTransitionEffects
-  |     +-- OneStepTransferShelf
-  |
-  +-- VdHostController (:hosting)
-          |
-          +-- ShellPort / ShizukuGate
-          |       |
-          |       +-- IHostShell.aidl
-          |               |
-          |               v
-          |        HostShellService (shell-side)
-          |
-          +-- VdHostService
-                  |
-                  +-- slot records and state
-                  +-- display creation / resize / release
-                  +-- surface attachment
-                  +-- live-display budget
-                  +-- bounded rebuild attempts
+```mermaid
+flowchart TB
+ subgraph APP[":app · Presentation & Coordination"]
+  UI["Compose 工作区 UI"] --> SLOT["Slot 状态 / 转场"]
+  UI --> TRANSFER["Transfer Shelf"]
+  ACCESS["Shizuku / ADB 接入"] --> SLOT
+ end
+ subgraph HOST[":hosting · Display & Input"]
+  CTRL["VdHostController / ShellPort"] --> SERVICE["HostShellService"]
+  SERVICE --> VD["VdHostService"]
+  SERVICE --> INPUT["TouchStreamSanitizer"]
+  VD --> RESOURCE["Display / Surface 生命周期"]
+ end
+ SLOT --> CTRL
 ```
 
-This diagram is a conceptual map of responsibilities. It does not imply that every UI action invokes every component synchronously.
+## 模块边界
 
-## Application layer
+| 模块 | 主要职责 |
+|---|---|
+| `:app` | Activity、Compose UI、工作区交互、状态与传递流程 |
+| `:hosting` | Host 服务、Virtual Display、Surface、输入注入与清理 |
 
-`MainActivity.kt` is the Android entry point. It configures the app window and maintains incoming transfer-related state flows. The manifest declares configuration-change handling for orientation, screen size, density, keyboard visibility and UI mode. This is intended to let the activity handle relevant configuration changes without an automatic full recreation; device behavior should still be verified.
+`:hosting` 通过 Gradle project dependency 被 `:app` 引用，是项目内部实现模块，不应误称为成熟通用 SDK。
 
-The workspace implementation is primarily in `app/src/main/java/com/qingke/desk/shell/`:
+## 关键组件
 
-- `WorkspaceModels.kt` defines workspace data and app-index related models.
-- `WorkspacePanes.kt` contains the main workspace panes.
-- `WorkspaceOverlays.kt` contains workspace overlays and settings surfaces.
-- `SlotTransitionEffects.kt` composes the live-slot layer and slot-card transitions.
-- `GraceMotionEffects.kt` contains motion and visual interaction helpers.
-- `OneStepTransferShelf.kt` handles transfer classification, drop-target selection and clipboard history.
+- `MainActivity`：应用入口、窗口配置及传递状态协调。
+- `VdHostController` / `ShellPort`：应用侧与宿主能力之间的控制边界。
+- `HostShellService`：输入注入入口与集中资源清理。
+- `VdHostService`：维护 Slot 对应的显示承载状态。
+- `TouchStreamSanitizer`：跟踪并清理触控事件流中的异常状态。
+- `OneStepTransferShelf`：识别传递内容、解析拖放目标并构造目标显示命令。
 
-## Hosting boundary
+## 生命周期与清理
 
-The app-facing controller coordinates hosting operations. The hosting module contains both the UI-facing controller/service abstractions and the shell-side implementation.
+`releaseAllResources()` 集中清理触控清理器、IME policy、音频捕获、已托管包状态、fallback poller、pending checks、Virtual Display 和 Surface。集中清理仍需通过反复启动/停止与异常退出测试验证。
 
-`IHostShell.aidl` defines the Binder contract used across the host boundary. `ShellPort.kt`, `ShizukuGate.kt` and related classes manage the Shizuku authorization/connection lifecycle. `HostShellService.kt` performs privileged host operations, while `VdHostService.kt` maintains slot-oriented state and display lifecycle policy.
+## 设计边界
 
-The code uses Android platform APIs and hidden/system-facing behavior. This makes Android version and OEM differences important; it should not be presented as a portable Android multi-window SDK without additional API and compatibility work.
+Android 版本和厂商 ROM 会影响显示、输入和后台服务行为。不能仅凭源码结构推断设备兼容率、帧率或内存占用。
 
-## Main runtime flows
-
-### Open or update a slot
-
-1. The workspace/controller requests a slot operation.
-2. `VdHostService.openOrUpdateSlot(...)` creates or updates the logical slot record.
-3. The slot's target package and viewport/aspect information are updated.
-4. If an existing display needs a changed configuration, the service routes the resize through the applicable host path.
-5. When a surface becomes available, `attachSlotSurface(...)` attaches it and updates activity metadata.
-
-### Input
-
-1. The slot view receives touch input.
-2. The controller forwards the event data with the target display identity.
-3. The shell-side service validates the display and pointer arrays.
-4. `TouchStreamSanitizer` repairs or rejects malformed pointer sequences.
-5. Valid sanitized events are injected into the target display.
-
-See [Input pipeline](INPUT_PIPELINE.md).
-
-### Wireless debugging
-
-1. `WirelessAdbDiscovery` listens for Android wireless-debugging NSD service records.
-2. Pairing and connection endpoints are tracked separately.
-3. `LocalAdbConnectionManager` uses the discovered endpoint and the local ADB library to pair/connect.
-4. ADB shell streams are used for supported local commands.
-
-See [Wireless ADB](ADB_SETUP.md).
-
-## Resource and failure policy
-
-The hosting layer distinguishes logical slot state from the set of currently live display resources. A configured live-slot budget prevents the service from retaining an unbounded number of active display resources. Non-protected candidates can be released and represented as idle/hibernated slots. Rebuild attempts are bounded; a slot can transition to a failed state after the configured attempt limit.
-
-Cleanup is explicit: the shell service releases input/IME/audio-related helpers and display/surface resources during teardown.
-
-## Design constraints
-
-- Virtual displays are system resources, not merely UI containers.
-- A valid `Surface` and display lifecycle are coupled; detachment, resizing and process death must be handled.
-- Binder calls cross a process/service boundary and must tolerate service disconnection.
-- Input event streams are stateful; pointer IDs and action ordering must remain coherent.
-- Wireless debugging discovery does not guarantee that pairing or connection will succeed.
-- Hidden APIs and privileged display flags can change across Android versions and OEM builds.
-
-## Verification boundary
-
-This document was prepared by source inspection. It does not claim a successful build, passing test suite, measured frame rate, measured input latency or broad device compatibility. Record those results only after running the relevant checks.
+[← 文档导航](README.md) · [下一篇：Virtual Display →](VIRTUAL_DISPLAY.md)

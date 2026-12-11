@@ -1,55 +1,28 @@
-# Contributing
+# Contributing to One Step
 
-Thanks for your interest in One Step.
+感谢关注 One Step。项目涉及 Android 显示、输入和系统授权路径，提交改动时请提供可复现信息。
 
-## Before opening a change
+## 提交 Issue
 
-1. Read the relevant implementation and documentation.
-2. Keep changes focused; avoid mixing UI redesigns, hosting lifecycle changes and unrelated cleanup in one pull request.
-3. For behavior changes, add or update tests where practical.
-4. Describe the Android version and device used for manual verification.
-5. Do not include private ADB keys, pairing codes, personal data or unredacted diagnostic logs.
+建议包含设备型号、Android 版本、One Step 版本或 commit、授权方式、复现步骤、预期与实际结果，以及必要日志（注意遮挡个人信息）。
 
-## Build and tests
+## 提交 Pull Request
 
-Use JDK 17 and the Android SDK versions configured in `gradle/libs.versions.toml`.
+- 尽量保持改动范围单一。
+- 说明改动涉及 `:app`、`:hosting` 或两者。
+- 涉及 Slot 生命周期时，说明创建、重建、关闭和资源回收行为。
+- 涉及输入事件时，说明异常序列和多指场景如何处理。
+- 涉及系统授权时，说明前置条件及失败路径。
 
-```bash
-./gradlew :app:assembleDebug
-./gradlew :app:assembleRelease
-./gradlew test
-```
+## 验证清单
 
-If you cannot run device tests, state that clearly in the pull request. Do not report a test as passing unless it was actually executed.
+- [ ] Gradle 构建通过
+- [ ] 相关单元测试通过（如有）
+- [ ] 在目标 Android 设备上完成基本验证
+- [ ] 检查服务退出与资源释放
+- [ ] 更新受影响的技术文档
+- [ ] 未加入密钥、配对码或个人设备信息
 
-## Areas needing careful review
+## 许可证
 
-### Hosting and virtual displays
-
-Changes to `VdHostService`, `HostShellService`, `ShellPort` or `IHostShell.aidl` can affect Binder lifecycle, display ownership, surface validity, focus, task placement and cleanup. Include failure and teardown behavior in the review description.
-
-### Input pipeline
-
-Changes to `TouchStreamSanitizer` should preserve pointer-ID and action-sequence invariants. Add tests for malformed and interrupted streams, not only the happy path.
-
-### Wireless ADB
-
-Keep pairing and connect endpoints distinct. Avoid logging secrets or persisting credentials in plaintext. Handle discovery stop/restart and network changes.
-
-### Workspace UI
-
-Keep layout state and hosting state consistent. Verify portrait and landscape layouts and avoid claiming animation latency without measurement.
-
-## Pull request checklist
-
-- [ ] The change has a clear, narrow purpose.
-- [ ] Build/test results are reported accurately.
-- [ ] Relevant tests were added or updated.
-- [ ] Device-specific behavior includes device and Android version details.
-- [ ] Documentation is updated when behavior or setup changes.
-- [ ] No secrets, personal data or unredacted logs are included.
-- [ ] No unsupported compatibility or performance claims were added.
-
-## License
-
-The repository currently has no confirmed license file. Until the maintainer adds a license, contributors should not assume that code can be redistributed under an implied open-source license.
+仓库是否采用以及采用何种开源许可证，应以仓库根目录正式 LICENSE 文件为准。贡献者不应自行假定项目许可范围。

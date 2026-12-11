@@ -1,43 +1,42 @@
-# Wireless ADB and Shizuku setup notes
+# 05 / ADB 与 Shizuku 接入
 
-## Two separate mechanisms
+> **System Access** · 权限入口、无线 ADB 发现与连接
 
-One Step contains both a Shizuku-based hosting path and a local wireless ADB helper. They serve related setup/host tasks but are not interchangeable:
+## 为什么需要系统授权
 
-- **Shizuku** provides the authorized user-service environment used by the hosting layer.
-- **Wireless ADB discovery/connection** detects Android wireless-debugging endpoints and can perform pairing or TLS connection through the bundled ADB library.
+Virtual Display、跨应用承载和输入注入涉及 Android 系统能力。普通应用权限不足以覆盖所有场景，因此项目包含 Shizuku 与 ADB 相关接入代码。
 
 ## Shizuku
 
-The repository includes `ShizukuGate.kt`, `ShellPort.kt`, `ShizukuStatusMonitor.kt`, `ShizukuBootPrompt.kt` and the AIDL interface `IHostShell.aidl`.
+`ShizukuGate.kt` 提供 Shizuku 能力门控相关逻辑。具体功能是否可用，取决于设备上的 Shizuku 服务状态、授权状态和系统版本。
 
-Typical user setup should follow the current instructions in the official [Shizuku documentation](https://shizuku.rikka.app/). Exact steps vary by Android version and device manufacturer. The app needs the user to complete the system authorization flow; do not assume that installing Shizuku alone grants access.
+## 无线 ADB 组件
 
-## Wireless debugging discovery
+项目包含 `LocalAdbConnectionManager.kt`、`WirelessAdbDiscovery.kt` 与 `EmbeddedShellBridge.kt` 等组件。`WirelessAdbDiscovery` 使用 Android NSD / mDNS 发现 `_adb-tls-pairing._tcp` 和 `_adb-tls-connect._tcp` 服务。
 
-`WirelessAdbDiscovery.kt` uses Android `NsdManager` to discover two DNS-SD service types:
+服务发现与实际配对、TLS 连接是不同步骤。发现到服务并不意味着连接或授权已经成功。
 
-- `_adb-tls-pairing._tcp` — pairing endpoint.
-- `_adb-tls-connect._tcp` — connection endpoint.
+```mermaid
+flowchart LR
+ A["启用无线调试"] --> B["发现配对服务"]
+ B --> C["完成配对流程"]
+ C --> D["发现连接服务"]
+ D --> E["建立 TLS 连接"]
+ E --> F["Shell Bridge / 系统操作"]
+```
 
-The class maintains separate host/port values for pairing and connection. It acquires a Wi-Fi multicast lock while discovery is active and releases it when discovery stops or both listeners fail.
+## Manifest 权限概览
 
-Android version differences matter: the implementation uses service-info callbacks on newer Android versions and a queued resolve path on older supported versions.
+Manifest 声明了通知、悬浮窗、前台服务和媒体读取等权限。部分权限存在 Android 版本差异；声明权限不代表系统一定会授予，运行时授权、特殊应用访问权限和 ADB 授权仍需分别处理。
 
-## Pairing and connection
+## 排障建议
 
-`LocalAdbConnectionManager.kt` extends the bundled ADB connection manager. It loads or creates a local key identity, configures timeouts, and exposes separate pairing and connection operations. It also supports a TLS connection path and an ADB shell stream helper.
+1. 确认设备 Android 版本及开发者选项状态。
+2. 按系统设置完成无线调试配对。
+3. 确认配对与连接端口用途没有混淆。
+4. 检查 Shizuku 服务是否运行及 One Step 是否获授权。
+5. 反馈问题时记录系统版本、设备型号、连接方式和日志。
 
-Discovery only identifies an endpoint. It does not prove that pairing has succeeded, that the device trusts the key, or that a later connection will remain available.
+请只在自己拥有或获准管理的设备上启用调试与授权能力。
 
-## Troubleshooting
-
-1. Enable Wireless debugging in Android Developer options.
-2. Keep the device and app in the expected network/debugging state.
-3. Confirm that pairing and connect endpoints are discovered separately.
-4. If discovery returns no endpoint, restart discovery and check local network/multicast restrictions.
-5. If pairing fails, verify the pairing code and that the pairing endpoint is still current.
-6. If connection fails after pairing, refresh the connect endpoint; Android may rotate ports.
-7. Check app logs for transport errors and authorization failures.
-
-Do not publish private keys, pairing codes, device identifiers or diagnostic logs containing sensitive data in public issue reports.
+[← 文档导航](README.md) · [← 多任务与传递](MULTITASKING.md)

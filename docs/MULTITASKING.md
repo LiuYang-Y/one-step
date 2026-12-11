@@ -1,50 +1,39 @@
-# Workspace and multitasking model
+# 04 / 多任务与内容传递
 
-## Workspace presentation
+> **Workspace Flow** · Live Slot、拖放目标与剪贴板
 
-The application layer is built with Jetpack Compose. The workspace code is organized around pane/layout models, overlays and live-slot presentation:
+## 工作区呈现
 
-- `WorkspaceModels.kt` — workspace-related models and app indexing.
-- `WorkspacePanes.kt` — primary and auxiliary workspace panes.
-- `WorkspaceOverlays.kt` — settings and overlay surfaces.
-- `SlotTransitionEffects.kt` — unified live-slot layer and animated slot cards.
-- `GraceMotionEffects.kt` — motion and gesture presentation helpers.
+`SlotTransitionEffects.kt` 中的 `UnifiedLiveSlotsLayer(...)` 和 `AnimatedLiveSlotCard(...)` 负责统一 Live Slot 层及卡片转场。UI 卡片存在不意味着底层 Display 一定处于 Live 状态。
 
-The main workspace can present a primary app area alongside additional task slots. Layout decisions differ according to available bounds and orientation. Avoid describing a particular layout as universally available unless verified on the target form factor.
+## 传递内容识别
 
-## Logical slots versus live displays
+`OneStepTransferShelf.kt` 中的 `inferTransferKind(...)` 根据传递内容推断图片或文件类型。`TransferShareReceiverActivity` 接收 `ACTION_SEND` / `ACTION_SEND_MULTIPLE`。
 
-The most important scheduling distinction is between:
+## 拖放目标解析
 
-- **Logical slot** — a workspace record that identifies a task, target app and viewport information.
-- **Live display** — an allocated display resource currently associated with a hosted app/surface.
-- **Surface attachment** — the output surface currently connected to a live display.
+`resolveTransferDropTarget(...)` 根据拖放坐标解析目标区域，包括 quick app、main slot、side slot 和 top slot。
 
-The hosting service can preserve slot-level metadata while releasing a display resource under pressure. Therefore “unlimited windows” or “all slots run concurrently” would be inaccurate descriptions.
+```mermaid
+flowchart TD
+ A["接收分享 / 拖放"] --> B["解析内容类型"]
+ B --> C["读取落点坐标"]
+ C --> D["resolveTransferDropTarget"]
+ D --> E{"目标区域"}
+ E -->|Quick App| F["快捷应用"]
+ E -->|Main Slot| G["主 Slot"]
+ E -->|Side Slot| H["侧边 Slot"]
+ E -->|Top Slot| I["顶部 Slot"]
+ F --> J["执行对应传递流程"]
+ G --> J
+ H --> J
+ I --> J
+```
 
-## Scheduling and hibernation
+## 目标显示命令与剪贴板
 
-`VdHostService.enforceLiveSlotBudget(...)` enforces a configured maximum for live slots. When necessary, it selects a non-protected candidate using surface presence and last-active time, releases its display and changes its state to idle/hibernated.
+`buildShareToDisplayCommand(...)` 会构造通过 `am start --display ...` 指定显示目标的命令。能否启动目标 Activity 仍取决于系统版本、应用配置、启动限制和授权环境。
 
-The exact user-visible restoration experience depends on the rebuild and launch path and on the target app. Documentation should avoid promising that every app resumes at precisely the same internal state.
+剪贴板历史和 `OneStepTransferRepository.MAX_ITEMS` 当前均设置 20 项上限；这是项目实现配置，不代表系统剪贴板的全局历史能力。
 
-## Slot transitions
-
-`UnifiedLiveSlotsLayer(...)` receives placements, bounds, orientation and controller callbacks for main/side/top slot interactions. `AnimatedLiveSlotCard(...)` derives its presentation rectangle from the current layout bounds and zone key.
-
-This supports a unified visual layer for live task cards. The precise animation timing and perceived latency should be measured rather than described as “0 ms” or “seamless” without profiling.
-
-## Transfer shelf
-
-`OneStepTransferShelf.kt` contains several concrete transfer helpers:
-
-- `inferTransferKind(...)` identifies image/file transfer categories using MIME information and file extensions.
-- `buildShareToDisplayCommand(...)` constructs an Android `am start --display ...` command and can include user, MIME, URI, text and target package information.
-- `resolveTransferDropTarget(...)` maps a drop coordinate to a quick-app, main-slot, side-slot or top-slot destination.
-- Clipboard history is deduplicated and bounded; the repository defines a maximum item count.
-
-These are implementation helpers. Actual cross-app URI permissions, content-provider behavior and app compatibility must be tested with representative source and target apps.
-
-## Rotation and configuration
-
-`MainActivity` and the manifest declare handling for a set of configuration changes including orientation and screen-size-related changes. This is intended to let the activity adapt workspace layout without relying on a default activity recreation. It should not be marketed as a guarantee that every hosted app or virtual display remains uninterrupted during every rotation; validate that behavior on real devices.
+[← 文档导航](README.md) · [← 输入管线](INPUT_PIPELINE.md) · [下一篇：ADB / Shizuku →](ADB_SETUP.md)

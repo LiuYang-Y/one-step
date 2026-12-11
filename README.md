@@ -1,141 +1,128 @@
+<div align="center">
+
+<img src="docs/images/one-step-banner.svg" width="100%" alt="One Step brand banner">
+
 # One Step
+### 把 Android 多任务操作，变成一个连续的工作空间。
 
-**An Android multitasking workspace built around virtual displays, Shizuku and Jetpack Compose.**
+**One Step** 是一个面向 Android 的多窗口工作区项目，围绕 Virtual Display、跨窗口触控与内容传递，探索在移动设备上组织多个应用的另一种方式。
 
-One Step is an Android workspace project that brings multiple app surfaces into a single interactive workspace. The repository contains an application module (`:app`) and a hosting library module (`:hosting`). The app module owns the workspace experience and UI; the hosting module contains the Shizuku-backed host service, virtual-display lifecycle management, input forwarding and wireless ADB support.
+`ANDROID` · `KOTLIN` · `JETPACK COMPOSE` · `VIRTUAL DISPLAY`
 
-> 文档说明：本文档根据仓库当前源码和 Gradle 配置整理。它描述的是代码中可确认的实现，不代表所有设备上的行为都已通过实机验证。兼容性、性能和设备厂商差异仍需结合目标设备测试。
+[核心能力](#核心能力) · [系统架构](#系统架构) · [项目结构](#项目结构) · [技术文档](docs/README.md)
 
-## What it does
+![Platform](https://img.shields.io/badge/Platform-Android-42D6C5?style=flat-square)
+![Language](https://img.shields.io/badge/Language-Kotlin-8B6CFF?style=flat-square)
+![UI](https://img.shields.io/badge/UI-Jetpack%20Compose-8B6CFF?style=flat-square)
 
-- **Workspace UI** — Compose-based workspace with a main app area, additional task slots and adaptive layouts for portrait and landscape use.
-- **Virtual-display hosting** — creates and manages app display slots through the hosting layer, including surface attachment, display resizing and cleanup.
-- **Slot lifecycle management** — tracks slot state and activity, retries failed builds within a bounded policy, and can hibernate live displays when the configured live-display budget is reached.
-- **Input forwarding** — forwards multi-pointer touch data to the hosted display and sanitizes event sequences before injection.
-- **Wireless debugging support** — discovers Android wireless debugging services through NSD/mDNS and manages local ADB pairing and TLS connections.
-- **Cross-window transfer helpers** — recognizes image/file transfer types, resolves drop targets and maintains a bounded clipboard history.
+</div>
 
-## Project structure
+---
+
+## 项目概览
+
+Android 应用通常以独立任务和窗口为中心。One Step 尝试将多个应用组织进一个可持续管理的工作区：由宿主应用管理窗口槽位，通过 Hosting 模块承载目标应用显示，并在工作区内协调触控、焦点与内容流转。
+
+> **项目状态**：本文档根据仓库源码静态整理。未执行的构建、测试或设备验证不会被表述为已验证事实。
+
+## 核心能力
+
+| 能力 | 实现方向 |
+|---|---|
+| 多应用工作区 | 以 Slot 为管理单元，维护目标应用、显示参数与 Surface 状态 |
+| Virtual Display | Hosting 模块创建、更新和释放显示承载资源 |
+| 多点触控转发 | 输入校验、pointer 状态跟踪与事件注入 |
+| 内容传递 | 识别图片/文件内容，解析拖放目标并构造目标显示命令 |
+| ADB / Shizuku | 提供系统能力门控、无线 ADB 服务发现与连接路径 |
+| 资源管理 | Live Slot 预算控制，回收非保护槽位的显示资源 |
+
+## 系统架构
+
+<img src="docs/images/architecture.svg" width="100%" alt="One Step architecture overview">
+
+```mermaid
+flowchart TB
+  U["用户交互"] --> A[":app · 工作区 UI"]
+  A --> S["Slot / Transfer 状态"]
+  S --> C["VdHostController / ShellPort"]
+  C --> H[":hosting · HostShellService"]
+  H --> V["Virtual Display / Surface"]
+  H --> I["触控校验与事件注入"]
+  A --> P["Shizuku / Wireless ADB"]
+  P --> C
+```
+
+### 模块职责
+
+| 模块 | 职责 |
+|---|---|
+| `:app` | 应用入口、Compose 工作区 UI、Slot 展示与状态、拖放和内容传递 |
+| `:hosting` | 宿主服务、显示槽位生命周期、Surface 管理、触控注入及资源释放 |
+
+`:hosting` 当前是由 `:app` 引用的 Android library module，不应被理解为已稳定承诺兼容性的通用 SDK。
+
+## Slot 生命周期
+
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Starting: 请求显示
+  Starting --> Live: 显示资源就绪
+  Starting --> Failed: 重试耗尽
+  Live --> Idle: 预算回收
+  Live --> Releasing: 关闭
+  Idle --> Releasing: 关闭
+  Releasing --> [*]
+```
+
+## 项目结构
 
 ```text
 .
-├── app/       # Android application and Compose workspace
-├── hosting/   # Android library: Shizuku host, virtual displays and input pipeline
-├── docs/      # Architecture and implementation notes
-├── gradle/
-└── README.md
+├── app/                    # Android 主应用与工作区 UI
+├── hosting/                # 显示承载与宿主服务
+├── docs/
+│   ├── README.md
+│   ├── ARCHITECTURE.md
+│   ├── VIRTUAL_DISPLAY.md
+│   ├── INPUT_PIPELINE.md
+│   ├── MULTITASKING.md
+│   ├── ADB_SETUP.md
+│   └── images/
+├── CONTRIBUTING.md
+└── CHANGELOG.md
 ```
 
-### Main components
-
-| Component | Responsibility |
-|---|---|
-| `MainActivity.kt` | Application entry point, window configuration and incoming transfer state |
-| `WorkspaceModels.kt` | Workspace and app-index models |
-| `WorkspacePanes.kt` / `WorkspaceOverlays.kt` | Workspace panes and overlays |
-| `SlotTransitionEffects.kt` | Live-slot layer, slot card presentation and transition interactions |
-| `OneStepTransferShelf.kt` | Transfer-kind inference, drop-target resolution and clipboard history |
-| `VdHostController.kt` | UI-facing hosting controller and slot state coordination |
-| `VdHostService.kt` | Slot/display lifecycle, surface attachment, retry and live-display budget |
-| `HostShellService.kt` | Shell-side display operations and input injection |
-| `TouchStreamSanitizer.kt` | Per-display touch pointer state machine |
-| `WirelessAdbDiscovery.kt` | NSD/mDNS discovery for wireless debugging endpoints |
-| `LocalAdbConnectionManager.kt` | Local ADB pairing, connection and shell stream operations |
-
-## Architecture at a glance
-
-```text
-Compose workspace (:app)
-        |
-        v
-VdHostController
-        |
-        | Binder / AIDL boundary
-        v
-Shizuku UserService / shell-side host
-        |
-        +--> Virtual display lifecycle
-        +--> Surface attachment and resizing
-        +--> Input event sanitization and injection
-        +--> Display/task and IME policies
-```
-
-The `:hosting` module is an Android library module consumed by `:app` through `implementation(project(":hosting"))`. It is not currently documented as a standalone, published SDK: its APIs, permissions, hidden-API usage and lifecycle assumptions should be reviewed before external reuse.
-
-## Requirements
-
-The checked-in version catalog currently specifies:
-
-- `minSdk = 26` (Android 8.0)
-- `targetSdk = 36`
-- `compileSdk = 37`
-- Java compatibility = 17
-- Android Gradle Plugin and Kotlin versions are managed in `gradle/libs.versions.toml`.
-
-The hosting path depends on Shizuku and Android platform capabilities. Actual feature availability can vary by Android release and device manufacturer. A working Shizuku environment and the required authorization are needed for the privileged hosting path.
-
-## Build
-
-Use a JDK 17 environment and install the Android SDK components required by the configured compile SDK.
+## 构建与运行
 
 ```bash
-# Debug APK
+git clone https://github.com/LiuYang-Y/one-step.git
+cd one-step
 ./gradlew :app:assembleDebug
-
-# Release APK
-./gradlew :app:assembleRelease
-
-# Unit tests
-./gradlew test
 ```
 
-These are the repository's Gradle tasks; this documentation update does not claim that they were executed successfully. Release builds enable code minification and resource shrinking in the app module.
+构建结果取决于仓库当前 Gradle Wrapper、Android Gradle Plugin、SDK 和本机环境；此处命令不代表本次文档整理已执行构建验证。
 
-## Implementation notes
+## 技术文档
 
-- A workspace slot is a logical task record; it should not be confused with a display that is currently live.
-- `VdHostService` enforces a configured live-slot budget. When the budget is reached, it can release a non-protected live display and mark the corresponding slot idle/hibernated.
-- `TouchStreamSanitizer` keeps pointer state per display and repairs malformed or interrupted event streams, including dangling pointers before a new gesture.
-- Wireless ADB discovery and ADB connection are separate steps: discovery finds pairing/connect endpoints; the connection manager performs pairing or TLS connection.
-- Device-specific behavior such as focus, task placement, IME routing and trusted display flags requires real-device validation.
+- [总体架构](docs/ARCHITECTURE.md)
+- [Virtual Display 与资源生命周期](docs/VIRTUAL_DISPLAY.md)
+- [输入管线](docs/INPUT_PIPELINE.md)
+- [多任务与内容传递](docs/MULTITASKING.md)
+- [ADB / Shizuku](docs/ADB_SETUP.md)
+- [贡献指南](CONTRIBUTING.md)
+- [变更记录](CHANGELOG.md)
 
-## Documentation
+## 截图与演示
 
-- [Architecture](docs/ARCHITECTURE.md)
-- [Virtual display lifecycle](docs/VIRTUAL_DISPLAY.md)
-- [Input pipeline](docs/INPUT_PIPELINE.md)
-- [Workspace and slot scheduling](docs/MULTITASKING.md)
-- [Wireless ADB](docs/ADB_SETUP.md)
-- [Contributing](CONTRIBUTING.md)
-- [Changelog](CHANGELOG.md)
+请使用真实设备截图补充产品界面，不要将概念图或架构图当作真实运行截图。素材命名建议见 [截图素材说明](docs/images/SCREENSHOTS.md)。
 
-## Screenshots and demo
+## 当前边界与待验证事项
 
-Add real screenshots or a short screen recording here before publishing a public release. Suggested assets:
+- 不同 Android 版本和厂商 ROM 对 Virtual Display、后台启动及输入注入的限制需要逐设备验证。
+- Slot 重建与资源回收逻辑需要压力场景测试支撑。
+- 输入事件清理逻辑不能替代真实设备上的多指、快速切换和异常中断测试。
+- 无线 ADB 服务发现与连接流程需要在不同网络环境验证。
+- 不对所有设备兼容性、固定帧率或内存指标作未经验证的承诺。
 
-```text
-docs/
-└── images/
-    ├── workspace-landscape.png
-    ├── workspace-portrait.png
-    ├── multi-window-demo.gif
-    └── transfer-demo.gif
-```
-
-Do not use mock screenshots that imply unimplemented behavior. Include device model, Android version and relevant setup notes for demo recordings.
-
-## Current limitations and verification status
-
-- Android virtual-display and task-management behavior is platform- and OEM-dependent.
-- The live-display budget means the number of logical slots is not the same as the number of simultaneously live displays.
-- `:hosting` is currently an in-repository Android library dependency, not a versioned public SDK.
-- Source inspection alone cannot establish latency, frame rate, battery use, stability or compatibility across devices.
-- Build, unit-test and hardware-validation results should be added only after running them in the corresponding environment.
-
-## License
-
-No license file was found in the repository at the time this documentation was prepared. Until a license is selected and committed, do not describe the project as open-source under a particular license or assume others have permission to redistribute modified copies.
-
-## Acknowledgements
-
-This project uses or references upstream work including [Shizuku](https://github.com/RikkaApps/Shizuku), [AndroidHiddenApiBypass](https://github.com/LSPosed/AndroidHiddenApiBypass), [libadb-android](https://github.com/MuntashirAkon/libadb-android) and [Conscrypt](https://github.com/google/conscrypt). See their respective repositories for licenses and notices.
+<div align="center">**One Step — 多窗口，不止于切换。**</div>

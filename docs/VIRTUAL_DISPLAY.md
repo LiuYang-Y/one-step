@@ -1,49 +1,44 @@
-# Virtual display lifecycle
+# 02 / Virtual Display
 
-## Responsibilities
+> **Display Runtime** · Slot、Display、Surface 与资源预算
 
-`VdHostService.kt` owns slot-oriented display lifecycle policy. `HostShellService.kt` performs shell-side display operations and input injection. `VdHostController.kt` exposes the hosting functionality to the application layer.
+## Slot 是什么
 
-A slot is a logical unit representing a hosted app and its viewport configuration. A live display is an allocated Android display resource attached to a usable output surface. These are related, but not interchangeable concepts.
+Slot 是工作区中的显示承载单元，关联目标应用、显示参数和 Surface 状态。UI 层负责呈现卡片与布局，Hosting 层负责显示资源的创建、更新和释放。
 
-## Slot open/update
+## 核心实现位置
 
-`openOrUpdateSlot(...)` updates the slot record, including target package and aspect/viewport information. For an existing slot it refreshes activity metadata. If the target or viewport configuration changes, the service may clear viewport overrides and resize the associated display.
+`hosting/.../VdHostService.kt`
 
-The implementation supports more than one host path: shell-owned display operations are routed through the shell service, while a local VirtualDisplay path is also present. Documentation and diagnostics should identify which path was active rather than treating them as identical.
+- `openOrUpdateSlot(...)`：管理 Slot、目标 App、比例和 viewport。
+- `attachSlotSurface(...)`：处理 Surface、Surface token 与活跃时间，并区分 shell-owned display 和本地 VirtualDisplay 路径。
+- `startOrRebuildSlot(...)`：执行启动或重建，包含有限次数尝试、旧任务取消、延迟重试和失败状态处理。
+- `enforceLiveSlotBudget(...)`：根据 Live Slot 预算选择可回收对象。
 
-## Surface attachment
+## 资源预算策略
 
-`attachSlotSurface(...)` updates the slot's surface token/reference and last-active timestamp. If a live display already exists, the service checks whether its dimensions/configuration need adjustment. The shell-owned path ensures the shell service is available before applying resize/surface/IME operations; the local path uses the local VirtualDisplay mechanism.
+当 Live Display 数量超过 `MAX_LIVE_SLOTS` 时，服务从非保护 Slot 中选择候选项。选择会参考 Surface 是否存在及 `lastActiveAt` 等活跃信息；被回收的 Slot 可转入 idle / hibernated 状态。
 
-Surface lifecycle events matter: a display may need to be detached, rebound or released when its output surface changes or becomes invalid.
+```mermaid
+flowchart TD
+ A["请求启动 / 更新 Slot"] --> B["检查 Live Slot 预算"]
+ B --> C{"是否超出预算？"}
+ C -->|否| D["继续启动或更新"]
+ C -->|是| E["筛选非保护 Slot"]
+ E --> F["按 Surface / 活跃时间选择候选"]
+ F --> G["释放候选 Display"]
+ G --> H["候选 Slot 转为 idle / hibernated"]
+ H --> D
+```
 
-## Live-display budget and hibernation
+## 测试建议
 
-`enforceLiveSlotBudget(protectedSlotId)` checks the number of live slots against `MAX_LIVE_SLOTS`. When the budget is reached, it chooses an eligible non-protected slot using surface availability and last-active metadata, releases that display and marks the slot idle/hibernated.
+- 连续创建、关闭多个 Slot，观察资源是否回收。
+- 快速切换前后台，观察 Surface 重连与重建。
+- 屏幕旋转、分屏和尺寸变化后检查 viewport。
+- Live Slot 接近预算时持续切换活跃目标。
+- 模拟目标应用启动失败，确认有限重试后进入可识别失败状态。
 
-Consequences:
+> 不对固定 Slot 数量或性能作未经验证的承诺。
 
-- The workspace can retain logical slot records without keeping every display allocated.
-- The number of logical slots must not be advertised as the number of simultaneously live app displays.
-- Resuming a hibernated slot may require display reconstruction and app relaunch/re-attachment behavior; exact continuity depends on the implementation path and target app.
-- The configured budget is an implementation policy, not a hardware-independent concurrency guarantee.
-
-## Rebuild and failure handling
-
-`startOrRebuildSlot(...)` tracks attempts, cancels a previous build job and applies a configured retry delay. Once the attempt limit is exceeded, the slot is marked failed rather than retrying indefinitely.
-
-This is a bounded recovery strategy. It does not guarantee that every app can always be launched or restored.
-
-## Teardown
-
-The shell-side service has a resource-release path that clears touch-sanitizer state and helper components, stops polling/checking work and releases display/surface resources. Service destruction should be treated as a lifecycle event that invalidates resources held by the UI/controller.
-
-## Practical debugging checklist
-
-- Confirm Shizuku is running and the required authorization is granted.
-- Confirm whether the slot has a display ID and whether it is currently live.
-- Confirm that the expected surface is attached and valid.
-- Inspect slot state, rebuild attempt count and host logs.
-- Check whether the live-display budget caused a slot to hibernate.
-- Re-test focus, IME behavior and task placement on the target Android/OEM build.
+[← 文档导航](README.md) · [← 总体架构](ARCHITECTURE.md) · [下一篇：输入管线 →](INPUT_PIPELINE.md)
