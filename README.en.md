@@ -17,12 +17,9 @@ A multi-window workspace for Android built on Virtual Display: run apps side by 
 ![Version](https://img.shields.io/badge/version-1.0.2-555?style=flat-square)
 [![Stars](https://img.shields.io/github/stars/LiuYang-Y/one-step?style=flat-square&color=F5C542)](https://github.com/LiuYang-Y/one-step/stargazers)
 ![Last commit](https://img.shields.io/github/last-commit/LiuYang-Y/one-step?style=flat-square)
-<!-- Uncomment after adding a LICENSE file:
-![License](https://img.shields.io/github/license/LiuYang-Y/one-step?style=flat-square)
--->
-<!-- Uncomment after publishing the first Release:
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/LiuYang-Y/one-step?style=flat-square)](https://github.com/LiuYang-Y/one-step/releases)
--->
+
 
 [Features](#-features) ·
 [Architecture](#-architecture) ·
@@ -211,7 +208,7 @@ Debugging and authorization features change a device's system access boundary. *
 ## 🧭 Roadmap
 
 - [ ] Add real-device screenshots and a demo GIF
-- [ ] Publish the first installable Release (APK)
+- [x] Publish the first installable Release (APK)
 - [ ] Verify compatibility across Android versions and vendor ROMs
 - [ ] Stress-test Slot rebuild and resource reclamation
 - [ ] Test input handling with multi-finger, rapid switching and abnormal interruptions
@@ -223,11 +220,7 @@ Debugging and authorization features change a device's system access boundary. *
 
 If this project gave you some ideas, a ⭐ is the best way to say thanks.
 
-<!-- Uncomment this whole section after adding a LICENSE file, and put in the license you chose:
-## 📄 License
-
-Released under the [License Name](LICENSE).
--->
+Released under the [GPL-3.0 License](LICENSE).
 
 ## 🙏 Acknowledgements
 
