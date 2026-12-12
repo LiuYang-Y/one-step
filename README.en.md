@@ -112,7 +112,15 @@ stateDiagram-v2
 
 </details>
 
-## 🚀 Quick Start
+## 🚀 Quick Start### Download & Try (Recommended)
+
+No build required — install the APK directly:
+
+1. Download and install the latest APK from [Releases](https://github.com/LiuYang-Y/one-step/releases) (requires Android 8.0 / API 26 or higher).
+2. Start [Shizuku](https://shizuku.rikka.app/) (via Wireless Debugging or Root) and grant permission to **One Step**.
+3. Open the app, grant the overlay permission ("Display over other apps") and required interaction permissions, then swipe diagonally from the top corner to open the multi-window workspace.
+
+### Build from Source
 
 ### Requirements
 
@@ -237,20 +245,9 @@ Released under the [GPL-3.0 License](LICENSE).
 
 ---
 
-<details>
-<summary><b>Project status & known boundaries</b></summary>
-
-<br />
-
-This document was compiled statically from the repository source and configuration. Builds, tests or device verification that were not executed are not presented as verified facts.
-
-- Restrictions on Virtual Display, background launches and input injection differ across Android versions and vendor ROMs, and need per-device verification.
-- Slot rebuild and resource reclamation logic needs stress testing.
-- Input cleanup logic is no substitute for testing multi-finger, rapid-switch and interruption scenarios on real devices.
-- Wireless ADB discovery and connection need verification in different network environments.
-- No unverified claims are made about device compatibility, fixed frame rates or memory usage.
-
-</details>
+- **Verified environments**: Basic multi-window multitasking, cross-window touch forwarding, and drag-and-drop content transfer have been verified on `OnePlus Ace 5 Pro (ColorOS 17 / Android 17)` and `Xiaomi Pad 6 Pro`.
+- **OEM ROM compatibility**: Custom ROMs handle Virtual Displays, IME focus, and background keep-alive differently, so behavior may vary across devices.
+- **Feedback**: If you run into compatibility issues on another device or ROM, please open an [Issue](https://github.com/LiuYang-Y/one-step/issues) with your **device model, Android version, ROM version, and reproduction steps**.
 
 <div align="center">
 
