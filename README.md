@@ -14,7 +14,6 @@
 ![minSdk](https://img.shields.io/badge/minSdk-26-42D6C5?style=flat-square)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.4.20-8B6CFF?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-Jetpack%20Compose-8B6CFF?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.0.2-555?style=flat-square)
 [![Stars](https://img.shields.io/github/stars/LiuYang-Y/one-step?style=flat-square&color=F5C542)](https://github.com/LiuYang-Y/one-step/stargazers)
 ![Last commit](https://img.shields.io/github/last-commit/LiuYang-Y/one-step?style=flat-square)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -256,7 +255,7 @@ Debug APK 位于 `app/build/outputs/apk/debug/`。
 
 ### 兼容性与测试状态
 
-- **已验证环境**：已在 `一加ace5 pro coloros17 android17，xiaomi pad6 pro` 上完成基础多窗口并行、跨窗口触控与内容拖放验证。
+- **已验证环境**：已在 `一加 Ace 5 Pro（ColorOS 17 / Android 17）`、`小米平板 6 Pro` 上完成基础多窗口并行、跨窗口触控与内容拖放验证。
 - **厂商 ROM 适配**：不同定制 ROM 对 Virtual Display、输入法焦点及后台保活的策略存在差异，部分功能在特定系统上可能表现不一致。
 - **问题反馈**：如果你在其他机型或系统版本上遇到兼容问题，欢迎携带**机型、Android 版本、ROM 版本与复现步骤**提交 [Issue](https://github.com/LiuYang-Y/one-step/issues)。
 </details>
