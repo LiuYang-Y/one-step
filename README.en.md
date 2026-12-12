@@ -112,7 +112,9 @@ stateDiagram-v2
 
 </details>
 
-## 🚀 Quick Start### Download & Try (Recommended)
+## 🚀 Quick Start
+
+### Download & Try (Recommended)
 
 No build required — install the APK directly:
 
@@ -144,7 +146,7 @@ The debug APK is written to `app/build/outputs/apk/debug/`.
 
 > **About the Gradle download source**: `gradle/wrapper/gradle-wrapper.properties` currently downloads Gradle 9.6.0 from a Tencent Cloud mirror. If you can reach the official source, switch back to `services.gradle.org` as described in the comments of that file.
 >
-> Build results depend on the Gradle Wrapper, Android Gradle Plugin, SDK and your local environment. The commands above were not executed while preparing this document.
+> Build results depend on the Gradle Wrapper, Android Gradle Plugin, SDK and your local environment.
 
 ### Run tests
 
@@ -244,6 +246,8 @@ Released under the [GPL-3.0 License](LICENSE).
 </a>
 
 ---
+
+### Compatibility & Test Status
 
 - **Verified environments**: Basic multi-window multitasking, cross-window touch forwarding, and drag-and-drop content transfer have been verified on `OnePlus Ace 5 Pro (ColorOS 17 / Android 17)` and `Xiaomi Pad 6 Pro`.
 - **OEM ROM compatibility**: Custom ROMs handle Virtual Displays, IME focus, and background keep-alive differently, so behavior may vary across devices.
