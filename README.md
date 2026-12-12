@@ -1,44 +1,81 @@
 <div align="center">
 
-<img src="docs/images/one-step-banner.svg" width="100%" alt="One Step brand banner">
+<img src="docs/images/one-step-banner.svg" alt="One Step" width="100%" />
 
 # One Step
-### 把 Android 多任务操作，变成一个连续的工作空间。
 
-**One Step** 是一个面向 Android 的多窗口工作区项目，围绕 Virtual Display、跨窗口触控与内容传递，探索在移动设备上组织多个应用的另一种方式。
+### 把 Android 多任务操作，变成一个连续的工作空间
 
-`ANDROID` · `KOTLIN` · `JETPACK COMPOSE` · `VIRTUAL DISPLAY`
+基于 Virtual Display 的 Android 多窗口工作区：多应用并行 · 跨窗口触控 · 内容拖放传递
 
-[核心能力](#核心能力) · [系统架构](#系统架构) · [项目结构](#项目结构) · [技术文档](docs/README.md)
+**简体中文** · [English](README.en.md)
 
 ![Platform](https://img.shields.io/badge/Platform-Android-42D6C5?style=flat-square)
-![Language](https://img.shields.io/badge/Language-Kotlin-8B6CFF?style=flat-square)
+![minSdk](https://img.shields.io/badge/minSdk-26-42D6C5?style=flat-square)
+![Kotlin](https://img.shields.io/badge/Kotlin-2.4.20-8B6CFF?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-Jetpack%20Compose-8B6CFF?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.0.2-555?style=flat-square)
+[![Stars](https://img.shields.io/github/stars/LiuYang-Y/one-step?style=flat-square&color=F5C542)](https://github.com/LiuYang-Y/one-step/stargazers)
+![Last commit](https://img.shields.io/github/last-commit/LiuYang-Y/one-step?style=flat-square)
+<!-- 添加 LICENSE 文件后，取消下面这行注释：
+![License](https://img.shields.io/github/license/LiuYang-Y/one-step?style=flat-square)
+-->
+<!-- 发布第一个 Release 后，取消下面这行注释：
+[![Release](https://img.shields.io/github/v/release/LiuYang-Y/one-step?style=flat-square)](https://github.com/LiuYang-Y/one-step/releases)
+-->
+
+[核心能力](#-核心能力) ·
+[系统架构](#-系统架构) ·
+[快速开始](#-快速开始) ·
+[技术栈](#-技术栈) ·
+[技术文档](#-技术文档) ·
+[参与贡献](#-参与贡献)
 
 </div>
 
 ---
 
-## 项目概览
+<!-- ═══════════════ 截图 / 演示区（暂未启用） ═══════════════
+添加真机截图后：
+1. 把图片放进 docs/images/ ，文件名见 docs/images/SCREENSHOTS.md
+2. 删除本段最开头的 HTML 注释起始符，以及最末尾的结束符（取消注释即可）
 
-Android 应用通常以独立任务和窗口为中心。One Step 尝试将多个应用组织进一个可持续管理的工作区：由宿主应用管理窗口槽位，通过 Hosting 模块承载目标应用显示，并在工作区内协调触控、焦点与内容流转。
+## 📸 演示
 
-> **项目状态**：本文档根据仓库源码静态整理。未执行的构建、测试或设备验证不会被表述为已验证事实。
+<div align="center">
+  <img src="docs/images/workspace.png" width="30%" alt="工作区主界面" />
+  <img src="docs/images/multitasking.png" width="30%" alt="多应用并排" />
+  <img src="docs/images/transfer.gif" width="30%" alt="内容拖放" />
+</div>
+═══════════════════════════════════════════════════════════ -->
 
-## 核心能力
+## 💡 为什么做 One Step
 
-| 能力 | 实现方向 |
-|---|---|
-| 多应用工作区 | 以 Slot 为管理单元，维护目标应用、显示参数与 Surface 状态 |
-| Virtual Display | Hosting 模块创建、更新和释放显示承载资源 |
-| 多点触控转发 | 输入校验、pointer 状态跟踪与事件注入 |
-| 内容传递 | 识别图片/文件内容，解析拖放目标并构造目标显示命令 |
-| ADB / Shizuku | 提供系统能力门控、无线 ADB 服务发现与连接路径 |
-| 资源管理 | Live Slot 预算控制，回收非保护槽位的显示资源 |
+Android 应用通常以独立任务和窗口为中心。One Step 尝试把多个应用组织进一个**可持续管理的工作区**：
 
-## 系统架构
+- 由宿主应用管理**窗口槽位（Slot）**
+- 通过 **Hosting 模块**承载目标应用的显示
+- 在工作区内协调**触控、焦点与内容流转**
 
-<img src="docs/images/architecture.svg" width="100%" alt="One Step architecture overview">
+## ✨ 核心能力
+
+| | 能力 | 实现方向 |
+| :-: | --- | --- |
+| 🪟 | **多应用工作区** | 以 Slot 为管理单元，维护目标应用、显示参数与 Surface 状态 |
+| 🖥 | **Virtual Display** | Hosting 模块创建、更新和释放显示承载资源 |
+| 👆 | **多点触控转发** | 输入校验、pointer 状态跟踪与事件注入 |
+| 📦 | **内容传递** | 接收系统分享（图片 / 文本 / 文件），解析拖放目标（Quick App、主 / 侧边 / 顶部 Slot），构造目标显示命令 |
+| 🔌 | **ADB / Shizuku** | 系统能力门控、无线 ADB 服务发现与连接路径 |
+| ♻️ | **资源管理** | Live Slot 预算控制，回收非保护槽位的显示资源 |
+| ⚡ | **快捷触发** | 前台服务提供屏幕顶角斜滑热区，快速进入工作区 |
+
+## 🧩 系统架构
+
+<div align="center">
+  <img src="docs/images/architecture.svg" alt="One Step architecture overview" width="90%" />
+</div>
+
+<br />
 
 ```mermaid
 flowchart TB
@@ -52,16 +89,17 @@ flowchart TB
   P --> C
 ```
 
-### 模块职责
-
 | 模块 | 职责 |
-|---|---|
+| --- | --- |
 | `:app` | 应用入口、Compose 工作区 UI、Slot 展示与状态、拖放和内容传递 |
 | `:hosting` | 宿主服务、显示槽位生命周期、Surface 管理、触控注入及资源释放 |
 
-`:hosting` 当前是由 `:app` 引用的 Android library module，不应被理解为已稳定承诺兼容性的通用 SDK。
+> `:hosting` 目前是由 `:app` 引用的 Android library module，并非已承诺兼容性的通用 SDK。
 
-## Slot 生命周期
+<details>
+<summary><b>Slot 生命周期（点击展开）</b></summary>
+
+<br />
 
 ```mermaid
 stateDiagram-v2
@@ -75,25 +113,21 @@ stateDiagram-v2
   Releasing --> [*]
 ```
 
-## 项目结构
+</details>
 
-```text
-.
-├── app/                    # Android 主应用与工作区 UI
-├── hosting/                # 显示承载与宿主服务
-├── docs/
-│   ├── README.md
-│   ├── ARCHITECTURE.md
-│   ├── VIRTUAL_DISPLAY.md
-│   ├── INPUT_PIPELINE.md
-│   ├── MULTITASKING.md
-│   ├── ADB_SETUP.md
-│   └── images/
-├── CONTRIBUTING.md
-└── CHANGELOG.md
-```
+## 🚀 快速开始
 
-## 构建与运行
+### 环境要求
+
+| 项目 | 要求 |
+| --- | --- |
+| JDK | 17 |
+| Android Studio | 支持 AGP 9.5.x 的版本（以官方兼容表为准） |
+| Android SDK | Platform 37（`compileSdk`） |
+| 运行设备 | Android 8.0（API 26）及以上 |
+| 系统能力 | 通过 Shizuku 或无线 ADB 授权接入，见 [ADB / Shizuku](docs/ADB_SETUP.md) |
+
+### 构建
 
 ```bash
 git clone https://github.com/LiuYang-Y/one-step.git
@@ -101,28 +135,130 @@ cd one-step
 ./gradlew :app:assembleDebug
 ```
 
-构建结果取决于仓库当前 Gradle Wrapper、Android Gradle Plugin、SDK 和本机环境；此处命令不代表本次文档整理已执行构建验证。
+Debug APK 位于 `app/build/outputs/apk/debug/`。
 
-## 技术文档
+> **关于 Gradle 下载源**：`gradle/wrapper/gradle-wrapper.properties` 当前使用腾讯云镜像下载 Gradle 9.6.0。若你的网络可访问官方源，可按该文件内的注释切换回 `services.gradle.org`。
+>
+> 构建结果取决于 Gradle Wrapper、Android Gradle Plugin、SDK 与本机环境；以上命令未在本文档整理过程中执行。
 
-- [总体架构](docs/ARCHITECTURE.md)
-- [Virtual Display 与资源生命周期](docs/VIRTUAL_DISPLAY.md)
-- [输入管线](docs/INPUT_PIPELINE.md)
-- [多任务与内容传递](docs/MULTITASKING.md)
-- [ADB / Shizuku](docs/ADB_SETUP.md)
-- [贡献指南](CONTRIBUTING.md)
-- [变更记录](CHANGELOG.md)
+### 运行测试
 
-## 截图与演示
+```bash
+./gradlew testDebugUnitTest
+```
 
-请使用真实设备截图补充产品界面，不要将概念图或架构图当作真实运行截图。素材命名建议见 [截图素材说明](docs/images/SCREENSHOTS.md)。
+仓库包含 `:app`（4 个）与 `:hosting`（12 个）单元测试文件。测试通过不等于设备兼容性已验证。
 
-## 当前边界与待验证事项
+## 🛠 技术栈
 
-- 不同 Android 版本和厂商 ROM 对 Virtual Display、后台启动及输入注入的限制需要逐设备验证。
+| 类别 | 内容 |
+| --- | --- |
+| 语言 / 构建 | Kotlin 2.4.20 · Android Gradle Plugin 9.5.1 · Gradle 9.6.0 · Java 17 |
+| UI | Jetpack Compose（BOM 2026.09.00）· Material 3 · Activity Compose |
+| 系统接入 | Shizuku API 13.1.5 · libadb-android 3.1.1 · Conscrypt 2.5.3 · AndroidHiddenApiBypass 6.1 |
+| SDK 版本 | minSdk 26 · targetSdk 36 · compileSdk 37 |
+
+> 版本以 [`gradle/libs.versions.toml`](gradle/libs.versions.toml) 为准。
+
+## 📁 项目结构
+
+```text
+.
+├── app/                    # Android 主应用与工作区 UI
+├── hosting/                # 显示承载与宿主服务
+├── docs/                   # 技术文档与图片素材
+│   └── images/
+├── .github/                # Issue / PR 模板
+├── CONTRIBUTING.md
+└── CHANGELOG.md
+```
+
+## 📚 技术文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [总体架构](docs/ARCHITECTURE.md) | 模块划分、关键组件与调用边界 |
+| [Virtual Display](docs/VIRTUAL_DISPLAY.md) | Slot、Display、Surface 与资源预算 |
+| [输入管线](docs/INPUT_PIPELINE.md) | 多点触控、事件校验与注入 |
+| [多任务与内容传递](docs/MULTITASKING.md) | Live Slot、拖放目标与剪贴板 |
+| [ADB / Shizuku](docs/ADB_SETUP.md) | 权限入口、无线 ADB 发现与连接 |
+| [变更记录](CHANGELOG.md) | 文档与版本历史 |
+
+## 🔐 权限与安全
+
+<details>
+<summary><b>权限一览（点击展开）</b></summary>
+
+<br />
+
+根据 Manifest 静态整理。声明权限不代表系统一定授予，运行时授权、特殊应用访问权限与 ADB 授权仍需分别处理。
+
+| 权限 / 组件 | 说明 |
+| --- | --- |
+| 通知 `POST_NOTIFICATIONS` | 前台服务通知 |
+| 悬浮窗 `SYSTEM_ALERT_WINDOW` | 工作区悬浮层 |
+| 前台服务 `FOREGROUND_SERVICE_SPECIAL_USE` | 虚拟屏持有者与顶角快捷触发服务 |
+| 读取图片 `READ_MEDIA_IMAGES` 等 | 内容传递；API 32 及以下使用 `READ_EXTERNAL_STORAGE` |
+| 网络 / WLAN / 多播 | 无线 ADB 服务发现与连接相关 |
+| 无障碍服务 | `AdbPairingAccessibilityService`，与无线调试配对流程相关 |
+
+</details>
+
+调试与授权能力会改变设备的系统访问边界，**请只在自己拥有或获准管理的设备上启用**。反馈问题时请遮挡配对码、设备标识等个人信息。
+
+## 🧭 Roadmap
+
+- [ ] 补充真机截图与演示 GIF
+- [ ] 发布第一个可安装的 Release（APK）
+- [ ] 多 Android 版本 / 多厂商 ROM 兼容性验证
+- [ ] Slot 重建与资源回收的压力场景测试
+- [ ] 多指、快速切换、异常中断下的输入事件测试
+- [ ] 无线 ADB 在不同网络环境下的连接验证
+
+## 🤝 参与贡献
+
+欢迎提交 [Issue](https://github.com/LiuYang-Y/one-step/issues/new/choose) 与 Pull Request。开始之前请阅读 [贡献指南](CONTRIBUTING.md)。
+
+如果这个项目对你有启发，点一个 ⭐ 就是最大的支持。
+
+<!-- 添加 LICENSE 文件后，取消下面整段注释，并把名称改成你选择的协议：
+## 📄 开源协议
+
+本项目基于 [协议名称](LICENSE) 开源。
+-->
+
+## 🙏 致谢
+
+- [Shizuku](https://github.com/RikkaApps/Shizuku) / [Shizuku-API](https://github.com/RikkaApps/Shizuku-API)
+- [libadb-android](https://github.com/MuntashirAkon/libadb-android)
+- [AndroidHiddenApiBypass](https://github.com/LSPosed/AndroidHiddenApiBypass)
+- [Conscrypt](https://github.com/google/conscrypt)
+
+## ⭐ Star History
+
+<a href="https://star-history.com/#LiuYang-Y/one-step&Date">
+  <img src="https://api.star-history.com/svg?repos=LiuYang-Y/one-step&type=Date" alt="Star History Chart" width="600" />
+</a>
+
+---
+
+<details>
+<summary><b>项目状态与已知边界</b></summary>
+
+<br />
+
+本文档根据仓库源码与配置静态整理，未执行的构建、测试或设备验证不会被表述为已验证事实。
+
+- 不同 Android 版本和厂商 ROM 对 Virtual Display、后台启动及输入注入的限制，需要逐设备验证。
 - Slot 重建与资源回收逻辑需要压力场景测试支撑。
 - 输入事件清理逻辑不能替代真实设备上的多指、快速切换和异常中断测试。
 - 无线 ADB 服务发现与连接流程需要在不同网络环境验证。
 - 不对所有设备兼容性、固定帧率或内存指标作未经验证的承诺。
 
-<div align="center">**One Step — 多窗口，不止于切换。**</div>
+</details>
+
+<div align="center">
+
+**One Step — 多窗口，不止于切换。**
+
+</div>

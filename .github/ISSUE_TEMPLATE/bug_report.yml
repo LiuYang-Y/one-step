@@ -1,0 +1,69 @@
+name: 🐛 Bug 报告 / Bug report
+description: 报告运行异常、授权失败、显示或触控问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。One Step 涉及显示、输入和系统授权路径，设备与环境信息会直接影响能否复现。
+        **请在日志中遮挡配对码、设备标识等个人信息。**
+  - type: input
+    id: device
+    attributes:
+      label: 设备型号
+      placeholder: 例如：Xiaomi Pad 6 / Pixel 8
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android 版本与 ROM
+      placeholder: 例如：Android 14 / HyperOS 1.0
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: One Step 版本或 commit
+      placeholder: 例如：1.0.2 或 505e428
+    validations:
+      required: true
+  - type: dropdown
+    id: auth
+    attributes:
+      label: 授权方式
+      options:
+        - Shizuku
+        - 无线 ADB
+        - 其他 / 未授权
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图
+      description: 粘贴相关日志或拖入截图。请先遮挡个人信息。
+      render: shell

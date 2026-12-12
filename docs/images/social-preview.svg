@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+<defs>
+<linearGradient id="bg" x2="1" y2="1"><stop stop-color="#111318"/><stop offset=".6" stop-color="#19172a"/><stop offset="1" stop-color="#102522"/></linearGradient>
+<linearGradient id="p"><stop stop-color="#B6A4FF"/><stop offset="1" stop-color="#7655F5"/></linearGradient>
+<linearGradient id="t"><stop stop-color="#7AF0D9"/><stop offset="1" stop-color="#2CAFA1"/></linearGradient>
+<filter id="glow"><feGaussianBlur stdDeviation="42"/></filter>
+</defs>
+<rect width="1280" height="640" fill="url(#bg)"/>
+<circle cx="1010" cy="150" r="190" fill="#7655F5" opacity=".28" filter="url(#glow)"/>
+<circle cx="1150" cy="520" r="160" fill="#2CAFA1" opacity=".22" filter="url(#glow)"/>
+<g opacity=".10" stroke="#aaa">
+<path d="M0 80H1280M0 160H1280M0 240H1280M0 320H1280M0 400H1280M0 480H1280M0 560H1280"/>
+<path d="M80 0V640M160 0V640M240 0V640M320 0V640M400 0V640M480 0V640M560 0V640M640 0V640M720 0V640M800 0V640M880 0V640M960 0V640M1040 0V640M1120 0V640M1200 0V640"/>
+</g>
+<g transform="translate(700 150) scale(1.02)">
+<rect x="120" y="35" width="360" height="260" rx="22" fill="#242638" stroke="#6655A8" stroke-width="2" transform="rotate(8 300 165)"/>
+<rect x="50" y="75" width="390" height="290" rx="22" fill="#1D2630" stroke="#3D8E84" stroke-width="2" transform="rotate(-7 245 220)"/>
+<rect width="420" height="310" rx="22" fill="#202330" stroke="#6554A4" stroke-width="2"/>
+<rect width="420" height="48" rx="22" fill="#292B3B"/>
+<circle cx="28" cy="24" r="6" fill="#8B6CFF"/><circle cx="50" cy="24" r="6" fill="#42D6C5"/><circle cx="72" cy="24" r="6" fill="#6E7284"/>
+<rect x="28" y="78" width="165" height="198" rx="14" fill="#302B4A"/>
+<rect x="213" y="78" width="178" height="84" rx="14" fill="#203E3B"/>
+<rect x="213" y="178" width="178" height="98" rx="14" fill="#2B2E3D"/>
+<rect x="48" y="100" width="124" height="9" rx="4" fill="url(#p)"/>
+<rect x="232" y="100" width="112" height="8" rx="4" fill="url(#t)"/>
+</g>
+<g transform="translate(80 150)">
+<text font-family="DejaVu Sans,Arial,sans-serif" fill="#A99AFF" font-size="18" font-weight="700" letter-spacing="5">ANDROID MULTITASKING WORKSPACE</text>
+<text y="118" font-family="DejaVu Sans,Arial,sans-serif" fill="#F4F5F7" font-size="104" font-weight="800">ONE STEP</text>
+<rect y="146" width="92" height="7" rx="3.5" fill="url(#t)"/>
+<text y="215" font-family="Noto Sans CJK SC,sans-serif" fill="#E4E4EE" font-size="33" font-weight="500">把 Android 多任务操作，</text>
+<text y="263" font-family="Noto Sans CJK SC,sans-serif" fill="#E4E4EE" font-size="33" font-weight="500">变成一个连续的工作空间</text>
+<text y="320" font-family="DejaVu Sans,Arial,sans-serif" fill="#85899B" font-size="18" letter-spacing="2">VIRTUAL DISPLAY / INPUT ROUTING / CONTENT FLOW</text>
+</g>
+<g transform="translate(80 575)">
+<rect width="10" height="10" y="-10" rx="2" fill="url(#t)"/>
+<text x="22" font-family="DejaVu Sans,Arial,sans-serif" fill="#9A9FB2" font-size="20" letter-spacing="1">github.com/LiuYang-Y/one-step</text>
+</g>
+</svg>
