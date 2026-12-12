@@ -253,6 +253,7 @@ Debug APK 位于 `app/build/outputs/apk/debug/`。
 <summary><b>项目状态与已知边界</b></summary>
 
 <br />
+
 ### 兼容性与测试状态
 
 - **已验证环境**：已在 `一加ace5 pro coloros17 android17，xiaomi pad6 pro` 上完成基础多窗口并行、跨窗口触控与内容拖放验证。
