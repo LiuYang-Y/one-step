@@ -114,6 +114,16 @@ stateDiagram-v2
 
 ## 🚀 快速开始
 
+### 下载体验（推荐）
+
+无需编译，直接安装即可体验：
+
+1. 前往 [Releases](https://github.com/LiuYang-Y/one-step/releases) 下载最新版本 APK 并安装（支持 Android 8.0 / API 26 及以上）。
+2. 启动 [Shizuku](https://shizuku.rikka.app/)（无线调试或 Root 模式均可），在 Shizuku 中为 **One Step** 授权。
+3. 打开应用并授予悬浮窗（显示在其他应用上层）及所需交互权限，即可通过边缘手势呼出多窗口工作区。
+
+### 从源码构建
+
 ### 环境要求
 
 | 项目 | 要求 |
@@ -136,7 +146,7 @@ Debug APK 位于 `app/build/outputs/apk/debug/`。
 
 > **关于 Gradle 下载源**：`gradle/wrapper/gradle-wrapper.properties` 当前使用腾讯云镜像下载 Gradle 9.6.0。若你的网络可访问官方源，可按该文件内的注释切换回 `services.gradle.org`。
 >
-> 构建结果取决于 Gradle Wrapper、Android Gradle Plugin、SDK 与本机环境；以上命令未在本文档整理过程中执行。
+> 构建结果取决于 Gradle Wrapper、Android Gradle Plugin、SDK 与本机环境。
 
 ### 运行测试
 
@@ -243,15 +253,11 @@ Debug APK 位于 `app/build/outputs/apk/debug/`。
 <summary><b>项目状态与已知边界</b></summary>
 
 <br />
+### 兼容性与测试状态
 
-本文档根据仓库源码与配置静态整理，未执行的构建、测试或设备验证不会被表述为已验证事实。
-
-- 不同 Android 版本和厂商 ROM 对 Virtual Display、后台启动及输入注入的限制，需要逐设备验证。
-- Slot 重建与资源回收逻辑需要压力场景测试支撑。
-- 输入事件清理逻辑不能替代真实设备上的多指、快速切换和异常中断测试。
-- 无线 ADB 服务发现与连接流程需要在不同网络环境验证。
-- 不对所有设备兼容性、固定帧率或内存指标作未经验证的承诺。
-
+- **已验证环境**：已在 `[填写你的实测机型，如：Android 15 / ColorOS 15]` 上完成基础多窗口并行、跨窗口触控与内容拖放验证。
+- **厂商 ROM 适配**：不同定制 ROM 对 Virtual Display、输入法焦点及后台保活的策略存在差异，部分功能在特定系统上可能表现不一致。
+- **问题反馈**：如果你在其他机型或系统版本上遇到兼容问题，欢迎携带**机型、Android 版本、ROM 版本与复现步骤**提交 [Issue](https://github.com/LiuYang-Y/one-step/issues)。
 </details>
 
 <div align="center">
