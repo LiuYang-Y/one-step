@@ -17,10 +17,7 @@
 ![Version](https://img.shields.io/badge/version-1.0.2-555?style=flat-square)
 [![Stars](https://img.shields.io/github/stars/LiuYang-Y/one-step?style=flat-square&color=F5C542)](https://github.com/LiuYang-Y/one-step/stargazers)
 ![Last commit](https://img.shields.io/github/last-commit/LiuYang-Y/one-step?style=flat-square)
-添加 LICENSE 文件后，取消下面这行注释：
 ![License](https://img.shields.io/github/license/LiuYang-Y/one-step?style=flat-square)
-
-发布第一个 Release 后，取消下面这行注释：
 [![Release](https://img.shields.io/github/v/release/LiuYang-Y/one-step?style=flat-square)](https://github.com/LiuYang-Y/one-step/releases)
 
 
