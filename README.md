@@ -17,7 +17,7 @@
 ![Version](https://img.shields.io/badge/version-1.0.2-555?style=flat-square)
 [![Stars](https://img.shields.io/github/stars/LiuYang-Y/one-step?style=flat-square&color=F5C542)](https://github.com/LiuYang-Y/one-step/stargazers)
 ![Last commit](https://img.shields.io/github/last-commit/LiuYang-Y/one-step?style=flat-square)
-![License](https://img.shields.io/github/license/LiuYang-Y/one-step?style=flat-square)
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/LiuYang-Y/one-step?style=flat-square)](https://github.com/LiuYang-Y/one-step/releases)
 
 
@@ -206,7 +206,7 @@ Debug APK 位于 `app/build/outputs/apk/debug/`。
 ## 🧭 Roadmap
 
 - [ ] 补充真机截图与演示 GIF
-- [ ] 发布第一个可安装的 Release（APK）
+- [x] 发布第一个可安装的 Release（APK）
 - [ ] 多 Android 版本 / 多厂商 ROM 兼容性验证
 - [ ] Slot 重建与资源回收的压力场景测试
 - [ ] 多指、快速切换、异常中断下的输入事件测试
