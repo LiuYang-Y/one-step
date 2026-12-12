@@ -14,7 +14,6 @@ A multi-window workspace for Android built on Virtual Display: run apps side by 
 ![minSdk](https://img.shields.io/badge/minSdk-26-42D6C5?style=flat-square)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.4.20-8B6CFF?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-Jetpack%20Compose-8B6CFF?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.0.2-555?style=flat-square)
 [![Stars](https://img.shields.io/github/stars/LiuYang-Y/one-step?style=flat-square&color=F5C542)](https://github.com/LiuYang-Y/one-step/stargazers)
 ![Last commit](https://img.shields.io/github/last-commit/LiuYang-Y/one-step?style=flat-square)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
