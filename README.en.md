@@ -31,19 +31,16 @@ A multi-window workspace for Android built on Virtual Display: run apps side by 
 
 ---
 
-<!-- ═══════════════ Screenshots / demo (not enabled yet) ═══════════════
-After you add real device screenshots:
-1. Put the images in docs/images/ (file names are listed in docs/images/SCREENSHOTS.md)
-2. Remove the HTML comment opener at the very top of this block and the closer at the very end
-
 ## 📸 Demo
 
 <div align="center">
-  <img src="docs/images/workspace.png" width="30%" alt="Workspace" />
-  <img src="docs/images/multitasking.png" width="30%" alt="Apps side by side" />
-  <img src="docs/images/transfer.gif" width="30%" alt="Drag and drop" />
+  <img src="docs/images/workspace.png" width="23%" alt="Workspace" />
+  <img src="docs/images/multitasking.png" width="23%" alt="Apps side by side" />
+  <img src="docs/images/transfer.gif" width="23%" alt="Drag and drop" />
+  <img src="docs/images/theater_auto_top.gif" width="23%" alt="Auto-top landscape theater" />
 </div>
-═══════════════════════════════════════════════════════════════════════ -->
+
+> Full HD real-device demo videos: [Drag-and-drop & multi-window](docs/videos/demo.mp4) · [Auto-top landscape theater mode](docs/videos/theater_auto_top.mp4)
 
 ## 💡 Why One Step
 
@@ -216,7 +213,7 @@ Debugging and authorization features change a device's system access boundary. *
 
 ## 🧭 Roadmap
 
-- [ ] Add real-device screenshots and a demo GIF
+- [x] Add real-device screenshots and a demo GIF
 - [x] Publish the first installable Release (APK)
 - [ ] Verify compatibility across Android versions and vendor ROMs
 - [ ] Stress-test Slot rebuild and resource reclamation

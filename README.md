@@ -31,19 +31,16 @@
 
 ---
 
-<!-- ═══════════════ 截图 / 演示区（暂未启用） ═══════════════
-添加真机截图后：
-1. 把图片放进 docs/images/ ，文件名见 docs/images/SCREENSHOTS.md
-2. 删除本段最开头的 HTML 注释起始符，以及最末尾的结束符（取消注释即可）
-
 ## 📸 演示
 
 <div align="center">
-  <img src="docs/images/workspace.png" width="30%" alt="工作区主界面" />
-  <img src="docs/images/multitasking.png" width="30%" alt="多应用并排" />
-  <img src="docs/images/transfer.gif" width="30%" alt="内容拖放" />
+  <img src="docs/images/workspace.png" width="23%" alt="工作区主界面" />
+  <img src="docs/images/multitasking.png" width="23%" alt="多应用并排" />
+  <img src="docs/images/transfer.gif" width="23%" alt="内容拖放" />
+  <img src="docs/images/theater_auto_top.gif" width="23%" alt="横屏播放自动置顶" />
 </div>
-═══════════════════════════════════════════════════════════ -->
+
+> 完整高清实机演示视频：[内容拖放与多窗切换](docs/videos/demo.mp4) · [横屏播放自动置顶（竖屏影院模式）](docs/videos/theater_auto_top.mp4)
 
 ## 💡 为什么做 One Step
 
@@ -214,7 +211,7 @@ Debug APK 位于 `app/build/outputs/apk/debug/`。
 
 ## 🧭 Roadmap
 
-- [ ] 补充真机截图与演示 GIF
+- [x] 补充真机截图与演示 GIF
 - [x] 发布第一个可安装的 Release（APK）
 - [ ] 多 Android 版本 / 多厂商 ROM 兼容性验证
 - [ ] Slot 重建与资源回收的压力场景测试
