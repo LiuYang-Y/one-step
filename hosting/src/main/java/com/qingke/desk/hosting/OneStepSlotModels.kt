@@ -2,11 +2,14 @@ package com.qingke.desk.hosting
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 虚拟屏逻辑视口尺寸与像素密度规格。
@@ -140,7 +143,17 @@ fun computeFullscreenMatchedViewportSpec(
     )
 }
 
-private val gamePackageCache = ConcurrentHashMap<String, Boolean>()
+private data class GamePackageCacheEntry(
+    val lastUpdateTime: Long,
+    val isGame: Boolean,
+)
+
+private const val GAME_PACKAGE_CACHE_LIMIT = 256
+private val gamePackageCacheLock = Any()
+private val gamePackageCache = object : LinkedHashMap<String, GamePackageCacheEntry>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, GamePackageCacheEntry>?): Boolean =
+        size > GAME_PACKAGE_CACHE_LIMIT
+}
 
 private val EXACT_GAME_ENGINE_LIBS = setOf(
     "libunity.so",
@@ -151,21 +164,39 @@ private val EXACT_GAME_ENGINE_LIBS = setOf(
 
 fun hasGameEngineNativeLib(libNames: Collection<String>): Boolean {
     return libNames.any { rawName ->
-        val name = rawName.lowercase()
+        val name = rawName.lowercase(Locale.ROOT)
         name in EXACT_GAME_ENGINE_LIBS ||
             name.startsWith("libcocos") ||
             name.startsWith("libgodot")
     }
 }
 
+suspend fun isGamePackageAsync(context: Context, packageName: String): Boolean =
+    withContext(Dispatchers.IO) { isGamePackage(context, packageName) }
+
+@Suppress("DEPRECATION")
 fun isGamePackage(context: Context, packageName: String): Boolean {
     if (packageName.isBlank()) return false
-    gamePackageCache[packageName]?.let { return it }
+    val pm = context.packageManager
+    val pkgInfo = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            pm.getPackageInfo(packageName, 0)
+        }
+    }.getOrNull() ?: return false
+
+    val lastUpdated = pkgInfo.lastUpdateTime
+    synchronized(gamePackageCacheLock) {
+        val cached = gamePackageCache[packageName]
+        if (cached != null && cached.lastUpdateTime == lastUpdated) {
+            return cached.isGame
+        }
+    }
+
+    val info = pkgInfo.applicationInfo ?: return false
     val detected = runCatching {
-        val info = context.packageManager.getApplicationInfo(packageName, 0)
-        val byCategory = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            info.category == ApplicationInfo.CATEGORY_GAME
-        @Suppress("DEPRECATION")
+        val byCategory = info.category == ApplicationInfo.CATEGORY_GAME
         val byLegacyFlag = (info.flags and ApplicationInfo.FLAG_IS_GAME) != 0
         if (byCategory || byLegacyFlag) {
             true
@@ -175,7 +206,9 @@ fun isGamePackage(context: Context, packageName: String): Boolean {
             hasGameEngineNativeLib(libs)
         }
     }.getOrDefault(false)
-    gamePackageCache[packageName] = detected
+    synchronized(gamePackageCacheLock) {
+        gamePackageCache[packageName] = GamePackageCacheEntry(lastUpdated, detected)
+    }
     return detected
 }
 
@@ -203,8 +236,7 @@ fun shouldRebindSurfaceOnResize(
     newHeight: Int,
 ): Boolean {
     if (oldWidth <= 0 || oldHeight <= 0 || newWidth <= 0 || newHeight <= 0) return false
-    val orientationFlipped = (oldWidth < oldHeight) != (newWidth < newHeight)
-    val largeDelta = abs(newWidth - oldWidth).toFloat() / oldWidth > 0.15f ||
-        abs(newHeight - oldHeight).toFloat() / oldHeight > 0.15f
-    return orientationFlipped || largeDelta
+    // 仅在横竖屏方向真正翻转时才解绑重绑 Surface；同方向尺寸变化（如顶部播放区展开/收起导致高度变化）
+    // 直接调用 VirtualDisplay.resize，避免 Android 15 / ColorOS 15 下 surface=null 瞬断 OFF->ON 竞态把虚拟屏根图层卡在 hidden 黑屏。
+    return (oldWidth < oldHeight) != (newWidth < newHeight)
 }

@@ -70,5 +70,14 @@ class LocalAdbPairingHelpersTest {
         assertFalse(cmd.contains("setsid CLASSPATH"))
         assertFalse(cmd.contains("nohup CLASSPATH"))
         assertTrue(cmd.contains("'com.qingke.onestep' 'com.qingke.onestep.embedded_shell' 'tok-1' '0'"))
+        assertTrue(cmd.contains("[ ! -L '/data/local/tmp/onestep_shell.pid' ]"))
+    }
+
+    @Test
+    fun buildLocalCandidateHostsRejectsNonNumericOrInjectedHosts() {
+        assertEquals(listOf("127.0.0.1"), buildLocalCandidateHosts("evil.example.com"))
+        assertEquals(listOf("127.0.0.1"), buildLocalCandidateHosts("192.168.1.5;id"))
+        assertEquals(listOf("127.0.0.1"), buildLocalCandidateHosts("localhost"))
+        assertEquals(listOf("127.0.0.1", "10.0.0.8"), buildLocalCandidateHosts("10.0.0.8"))
     }
 }

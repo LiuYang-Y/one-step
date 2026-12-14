@@ -1,6 +1,7 @@
 package com.qingke.desk.hosting
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -48,5 +49,33 @@ class DiagnosticCollectorTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun diagnosticRedactorStripsTokensUuidsPairingCodesAndIntentQueries() {
+        val raw = """
+            Display: mDisplayId=42 pkg=com.tencent.mm
+            token=secretTok_9981 bearer:eyJhbGciOiJIUzI1NiJ9
+            id=550e8400-e29b-41d4-a716-446655440000
+            配对码：482910 pairing_code=123-456
+            Intent { act=VIEW dat=https://example.com/pay?code=9999&user=alice }
+            android.intent.extra.TEXT=private chat content
+            clipboard=bank card 6222021234
+        """.trimIndent()
+
+        val sanitized = DiagnosticRedactor.redact(raw)
+        assertTrue(sanitized.contains("mDisplayId=42"))
+        assertTrue(sanitized.contains("com.tencent.mm"))
+        assertFalse(sanitized.contains("secretTok_9981"))
+        assertFalse(sanitized.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertFalse(sanitized.contains("550e8400-e29b-41d4-a716-446655440000"))
+        assertFalse(sanitized.contains("482910"))
+        assertFalse(sanitized.contains("123-456"))
+        assertFalse(sanitized.contains("code=9999"))
+        assertFalse(sanitized.contains("private chat content"))
+        assertFalse(sanitized.contains("6222021234"))
+        assertTrue(sanitized.contains("dat=https://example.com/pay?[REDACTED]"))
+        assertTrue(sanitized.contains("[REDACTED_UUID]"))
+        assertTrue(sanitized.contains("[REDACTED_CODE]"))
     }
 }

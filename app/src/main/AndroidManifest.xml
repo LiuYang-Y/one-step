@@ -69,7 +69,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="在屏幕顶角提供一步同款斜滑快捷触发热区，随时快速进入多窗工作区" />
+                android:value="在屏幕侧边提供一步浮条快捷呼出热区，向内滑动随时快速进入多窗工作区" />
         </service>
 
         <provider

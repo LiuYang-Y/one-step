@@ -42,7 +42,12 @@ object EmbeddedShellMain {
         @Suppress("DEPRECATION")
         Looper.prepareMainLooper()
 
-        val systemContext = prepareSystemContext()
+        val systemContext = runCatching {
+            resolveActivityThreadSystemContext()
+        }.onFailure { t ->
+            System.err.println("prepareSystemContext failed: ${t.javaClass.simpleName}: ${t.message}")
+            System.err.flush()
+        }.getOrNull()
         val service = if (systemContext != null) {
             HostShellService(systemContext)
         } else {
@@ -62,32 +67,6 @@ object EmbeddedShellMain {
         Looper.loop()
     }
 
-    private fun prepareSystemContext(): Context? {
-        return runCatching {
-            val atClass = Class.forName("android.app.ActivityThread")
-            var activityThread = atClass.getMethod("currentActivityThread").invoke(null)
-            if (activityThread == null) {
-                activityThread = runCatching {
-                    val ctor = atClass.getDeclaredConstructor().apply { isAccessible = true }
-                    val instance = ctor.newInstance()
-                    atClass.getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }.set(null, instance)
-                    runCatching {
-                        atClass.getDeclaredField("mSystemThread").apply { isAccessible = true }.setBoolean(instance, true)
-                    }
-                    instance
-                }.getOrNull() ?: runCatching {
-                    atClass.getMethod("systemMain").invoke(null)
-                }.getOrNull()
-            }
-            activityThread?.let {
-                atClass.getMethod("getSystemContext").invoke(it) as? Context
-            }
-        }.onFailure { t ->
-            System.err.println("prepareSystemContext failed: ${t.javaClass.simpleName}: ${t.message}")
-            System.err.flush()
-        }.getOrNull()
-    }
-
     private fun deliverBinderToHost(
         hostPackage: String,
         authority: String,
@@ -95,18 +74,22 @@ object EmbeddedShellMain {
         userId: Int,
         serviceBinder: IBinder,
     ): Boolean {
+        var amRef: Any? = null
+        var holderAcquired = false
+        val binderToken = Binder()
         return try {
             val am = getActivityManager() ?: run {
                 System.err.println("EmbeddedShellMain: ActivityManager unavailable")
                 return false
             }
-            val binderToken = Binder()
+            amRef = am
             val holder = getContentProviderExternal(am, authority, binderToken, userId)
                 ?: (if (userId != 0) getContentProviderExternal(am, authority, binderToken, 0) else null)
                 ?: run {
-                System.err.println("EmbeddedShellMain: getContentProviderExternal($authority) returned null")
-                return false
-            }
+                    System.err.println("EmbeddedShellMain: getContentProviderExternal($authority) returned null")
+                    return false
+                }
+            holderAcquired = true
             val providerField = holder.javaClass.fields.firstOrNull { it.name == "provider" }
                 ?: holder.javaClass.declaredFields.firstOrNull { it.name == "provider" }?.apply { isAccessible = true }
             val provider = providerField?.get(holder) ?: run {
@@ -127,6 +110,22 @@ object EmbeddedShellMain {
             t.printStackTrace(System.err)
             System.err.flush()
             false
+        } finally {
+            if (holderAcquired && amRef != null) {
+                removeContentProviderExternalQuietly(amRef, authority, binderToken)
+            }
+        }
+    }
+
+    private fun removeContentProviderExternalQuietly(am: Any, authority: String, token: IBinder) {
+        runCatching {
+            val method = am.javaClass.methods.firstOrNull { m ->
+                m.name == "removeContentProviderExternal" &&
+                    m.parameterTypes.size == 2 &&
+                    m.parameterTypes[0] == String::class.java &&
+                    IBinder::class.java.isAssignableFrom(m.parameterTypes[1])
+            }
+            method?.invoke(am, authority, token)
         }
     }
 

@@ -3,6 +3,7 @@ package com.qingke.desk.hosting
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Process
 import android.provider.Settings
 import java.io.File
@@ -41,9 +42,16 @@ object ShizukuGate {
     /** 任意自定义值即可，只用于区分多个请求。 */
     const val PERMISSION_REQUEST_CODE: Int = 8801
 
-    @Suppress("DEPRECATION")
     fun isInstalled(context: Context): Boolean = runCatching {
-        context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(
+                SHIZUKU_PACKAGE,
+                PackageManager.PackageInfoFlags.of(0L),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
+        }
         true
     }.getOrDefault(false)
 

@@ -1,6 +1,7 @@
 package com.qingke.desk.hosting
 
 import android.content.Context
+import androidx.core.content.edit
 import com.qingke.desk.hosting.BuildConfig
 
 /**
@@ -30,10 +31,12 @@ object ShizukuDebugOverride {
     fun write(context: Context, status: ShizukuStatus?) {
         if (!BuildConfig.DEBUG) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (status == null) {
-            prefs.edit().remove(KEY_FORCED).apply()
-        } else {
-            prefs.edit().putString(KEY_FORCED, status.name).apply()
+        prefs.edit {
+            if (status == null) {
+                remove(KEY_FORCED)
+            } else {
+                putString(KEY_FORCED, status.name)
+            }
         }
         HostLog.i("debug shizuku override -> ${status?.name ?: "off"}")
     }

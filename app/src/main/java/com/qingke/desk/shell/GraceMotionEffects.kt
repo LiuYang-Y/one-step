@@ -5,6 +5,7 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateOffsetAsState
 import androidx.compose.animation.core.snap
@@ -32,6 +33,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -68,11 +71,20 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.qingke.desk.core.ui.rememberReduceMotionEnabled
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -221,22 +233,26 @@ internal fun Modifier.graceRadialReveal(
     transition: GraceOrbTransition?,
     reveal: Boolean,
 ): Modifier {
+    val positionHolder = remember { OrbPositionHolder() }
     if (transition == null) return this
-    var position by remember(transition) { mutableStateOf(Offset.Zero) }
-    return onGloballyPositioned { position = it.positionInRoot() }
+    return onGloballyPositioned { positionHolder.position = it.positionInRoot() }
         .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
         .drawWithContent {
             drawContent()
             val edge = transition.revealEdge(52.dp.toPx())
             drawRect(
                 brush = graceRevealBrush(
-                    center = transition.revealCenter() - position,
+                    center = transition.revealCenter() - positionHolder.position,
                     radius = transition.revealRadius(edge),
                     edge = edge,
                 ),
                 blendMode = if (reveal) BlendMode.DstIn else BlendMode.DstOut,
             )
         }
+}
+
+private class OrbPositionHolder {
+    var position: Offset = Offset.Zero
 }
 
 /**
@@ -304,9 +320,14 @@ internal fun GraceOrbTransitionOverlay(transition: GraceOrbTransition) {
     }
 }
 
+@Stable
 private class OrbTrackingHolder {
     var bounds: Rect = Rect.Zero
     var releaseVelocity: Offset = Offset.Zero
+    var reboundJob: Job? = null
+    var visualMovement by mutableStateOf(Offset.Zero)
+    var visualScaleX by mutableFloatStateOf(1f)
+    var visualScaleY by mutableFloatStateOf(1f)
 }
 
 /**
@@ -323,21 +344,22 @@ internal fun GraceFloatingOrb(
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val reduceMotion = rememberReduceMotionEnabled()
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnSwipeUp by rememberUpdatedState(onSwipeUp)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
     val resistanceDistance = with(density) { 72.dp.toPx() }
     val swipeThreshold = with(density) { 20.dp.toPx() }
     val orbSize = 48.dp
 
     val holder = remember { OrbTrackingHolder() }
-    val movementAnim = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
-    val scaleXAnim = remember { Animatable(1f) }
-    val scaleYAnim = remember { Animatable(1f) }
     val tracker = remember { VelocityTracker() }
 
     fun currentOrigin(): GraceOrbOrigin {
         val b = holder.bounds
-        val movement = movementAnim.value
+        val movement = holder.visualMovement
         val visualCenter = b.center + movement
-        val halfSize = Offset(b.width * scaleXAnim.value / 2f, b.height * scaleYAnim.value / 2f)
+        val halfSize = Offset(b.width * holder.visualScaleX / 2f, b.height * holder.visualScaleY / 2f)
         return GraceOrbOrigin(
             bounds = Rect(visualCenter - halfSize, visualCenter + halfSize),
             velocity = holder.releaseVelocity,
@@ -347,10 +369,26 @@ internal fun GraceFloatingOrb(
     Box(
         modifier = modifier
             .size(orbSize)
+            .semantics {
+                role = Role.Button
+                contentDescription = "搜索应用"
+                customActions = listOf(
+                    CustomAccessibilityAction("展开全部应用") {
+                        currentOnSwipeUp(currentOrigin())
+                        true
+                    },
+                    CustomAccessibilityAction("打开工作区设置") {
+                        currentOnLongPress()
+                        true
+                    },
+                )
+            }
             .onGloballyPositioned { holder.bounds = it.boundsInRoot() }
-            .pointerInput(Unit) {
+            .pointerInput(reduceMotion) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    holder.reboundJob?.cancel()
+                    holder.reboundJob = null
                     holder.releaseVelocity = Offset.Zero
                     tracker.resetTracking()
                     tracker.addPosition(down.uptimeMillis, down.position)
@@ -373,38 +411,51 @@ internal fun GraceFloatingOrb(
                                 }
                             }
                             val held = change?.pressed == true && event.changes.count { it.pressed } == 1
-                            if (held) {
+                            if (held && !reduceMotion) {
                                 val displacement = change.position - down.position
                                 val distance = displacement.getDistance()
                                 val stretch = (distance / resistanceDistance).coerceIn(0f, 1f) * 0.08f
-                                val targetMove = displacement * (0.42f / (1f + distance / resistanceDistance))
-                                val targetScaleX = 0.92f + if (abs(displacement.x) > abs(displacement.y)) stretch else 0f
-                                val targetScaleY = 0.92f + if (abs(displacement.y) >= abs(displacement.x)) stretch else 0f
-                                scope.launch {
-                                    movementAnim.snapTo(targetMove)
-                                    scaleXAnim.snapTo(targetScaleX)
-                                    scaleYAnim.snapTo(targetScaleY)
-                                }
+                                holder.visualMovement = displacement * (0.42f / (1f + distance / resistanceDistance))
+                                holder.visualScaleX = 0.92f + if (abs(displacement.x) > abs(displacement.y)) stretch else 0f
+                                holder.visualScaleY = 0.92f + if (abs(displacement.y) >= abs(displacement.x)) stretch else 0f
                             }
                         } while (held)
                     } finally {
-                        scope.launch {
-                            movementAnim.animateTo(
-                                targetValue = Offset.Zero,
-                                animationSpec = spring(dampingRatio = 0.58f, stiffness = 420f),
-                            )
-                        }
-                        scope.launch {
-                            scaleXAnim.animateTo(
-                                targetValue = 1f,
-                                animationSpec = spring(dampingRatio = 0.6f, stiffness = 650f),
-                            )
-                        }
-                        scope.launch {
-                            scaleYAnim.animateTo(
-                                targetValue = 1f,
-                                animationSpec = spring(dampingRatio = 0.6f, stiffness = 650f),
-                            )
+                        holder.reboundJob?.cancel()
+                        holder.reboundJob = scope.launch {
+                            if (reduceMotion) {
+                                holder.visualMovement = Offset.Zero
+                                holder.visualScaleX = 1f
+                                holder.visualScaleY = 1f
+                            } else {
+                                val startMove = holder.visualMovement
+                                val startScaleX = holder.visualScaleX
+                                val startScaleY = holder.visualScaleY
+                                coroutineScope {
+                                    launch {
+                                        animate(
+                                            typeConverter = Offset.VectorConverter,
+                                            initialValue = startMove,
+                                            targetValue = Offset.Zero,
+                                            animationSpec = spring(dampingRatio = 0.58f, stiffness = 420f),
+                                        ) { value, _ -> holder.visualMovement = value }
+                                    }
+                                    launch {
+                                        animate(
+                                            initialValue = startScaleX,
+                                            targetValue = 1f,
+                                            animationSpec = spring(dampingRatio = 0.6f, stiffness = 650f),
+                                        ) { value, _ -> holder.visualScaleX = value }
+                                    }
+                                    launch {
+                                        animate(
+                                            initialValue = startScaleY,
+                                            targetValue = 1f,
+                                            animationSpec = spring(dampingRatio = 0.6f, stiffness = 650f),
+                                        ) { value, _ -> holder.visualScaleY = value }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -417,7 +468,7 @@ internal fun GraceFloatingOrb(
                     onDragEnd = {
                         if (travel.getDistance() >= swipeThreshold && abs(travel.y) >= abs(travel.x) && travel.y < 0f) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSwipeUp(currentOrigin())
+                            currentOnSwipeUp(currentOrigin())
                         }
                         travel = Offset.Zero
                     },
@@ -429,8 +480,8 @@ internal fun GraceFloatingOrb(
             .combinedClickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = { onTap(currentOrigin()) },
-                onLongClick = onLongPress,
+                onClick = { currentOnTap(currentOrigin()) },
+                onLongClick = { currentOnLongPress() },
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -439,11 +490,11 @@ internal fun GraceFloatingOrb(
                 .fillMaxSize()
                 .graphicsLayer {
                     alpha = if (hidden) 0f else 1f
-                    val m = movementAnim.value
+                    val m = holder.visualMovement
                     translationX = m.x
                     translationY = m.y
-                    scaleX = scaleXAnim.value
-                    scaleY = scaleYAnim.value
+                    scaleX = holder.visualScaleX
+                    scaleY = holder.visualScaleY
                 }
                 .shadow(10.dp, CircleShape)
                 .clip(CircleShape)
@@ -484,6 +535,7 @@ internal fun GraceWaveAlphabetRail(
     val haptic by rememberUpdatedState(LocalHapticFeedback.current)
     val currentOnSelect by rememberUpdatedState(onSelectLetter)
     val density = LocalDensity.current
+    val reduceMotion = rememberReduceMotionEnabled()
 
     var railHeightPx by remember { mutableFloatStateOf(1f) }
     var railWidthPx by remember { mutableFloatStateOf(with(density) { 36.dp.toPx() }) }
@@ -497,7 +549,7 @@ internal fun GraceWaveAlphabetRail(
 
     val waveState = animateFloatAsState(
         targetValue = if (state.active) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = 700f),
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 700f),
         label = "graceAlphabetWave",
     )
 
@@ -543,44 +595,24 @@ internal fun GraceWaveAlphabetRail(
     ) {
         val cellHeightPx = railHeightPx / letters.size.coerceAtLeast(1)
         val cellHeightDp = with(density) { cellHeightPx.toDp() }
+        val sparseDisplay = cellHeightDp < 13.dp && letters.size > 14
 
         letters.forEachIndexed { index, ch ->
-            val isSelected = if (state.active) state.selectedIndex == index else ch == selectedLetter
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .width(34.dp)
-                    .height(cellHeightDp)
-                    .offset { IntOffset(0, (index * cellHeightPx).roundToInt()) }
-                    .graphicsLayer {
-                        translationX = computeAlphabetWaveDisplacementPx(
-                            itemCenterY = (index + 0.5f) * cellHeightPx,
-                            fingerY = state.fingerY,
-                            waveRadiusPx = waveRadius,
-                            basePullPx = basePull,
-                            inwardDistancePx = state.inwardDistance,
-                            waveProgress = waveState.value,
-                            directionSign = -1f,
-                        )
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = ch.toString(),
-                    color = when {
-                        state.active && state.selectedIndex == index -> Color(0xFF93C5FD)
-                        isSelected -> Color(0xFF60A5FA)
-                        else -> Color.White.copy(alpha = 0.72f)
-                    },
-                    style = TextStyle(
-                        fontSize = 10.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        shadow = AlphabetGlyphShadow,
-                    ),
-                    modifier = Modifier.wrapContentSize(unbounded = true),
-                    maxLines = 1,
-                )
-            }
+            GraceWaveAlphabetLetterItem(
+                ch = ch,
+                index = index,
+                lastIndex = letters.lastIndex,
+                selectedLetter = selectedLetter,
+                sparseDisplay = sparseDisplay,
+                cellHeightPx = cellHeightPx,
+                cellHeightDp = cellHeightDp,
+                state = state,
+                waveState = waveState,
+                waveRadius = waveRadius,
+                basePull = basePull,
+                reduceMotion = reduceMotion,
+                modifier = Modifier.align(Alignment.TopEnd),
+            )
         }
 
         // 左侧跟随手指的大字母气泡
@@ -591,12 +623,12 @@ internal fun GraceWaveAlphabetRail(
                 .graphicsLayer {
                     val w = waveState.value
                     val extraPull = (state.inwardDistance * 0.35f).coerceIn(0f, basePull)
-                    translationX = -(indicatorSize + glyphHalfWidth + indicatorGap - railWidthPx / 2f +
-                        (basePull + extraPull) * w)
+                    val pull = if (reduceMotion) 0f else (basePull + extraPull) * w
+                    translationX = -(indicatorSize + glyphHalfWidth + indicatorGap - railWidthPx / 2f + pull)
                     translationY = (state.fingerY - indicatorSize / 2f)
                         .coerceIn(0f, (railHeightPx - indicatorSize).coerceAtLeast(0f))
                     alpha = w
-                    val s = 0.85f + w * 0.15f
+                    val s = if (reduceMotion) 1f else 0.85f + w * 0.15f
                     scaleX = s
                     scaleY = s
                 }
@@ -606,14 +638,86 @@ internal fun GraceWaveAlphabetRail(
                 .border(1.dp, Color(0xFF93C5FD).copy(alpha = 0.55f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            val ch = letters.getOrNull(state.selectedIndex) ?: '★'
-            Text(
-                text = ch.toString(),
-                color = Color.White,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            GraceWaveIndicatorGlyph(letters = letters, state = state)
         }
+    }
+}
+
+@Composable
+private fun GraceWaveIndicatorGlyph(
+    letters: List<Char>,
+    state: GraceScrubState,
+) {
+    val ch = letters.getOrNull(state.selectedIndex) ?: '★'
+    Text(
+        text = ch.toString(),
+        color = Color.White,
+        fontSize = 20.sp,
+        fontWeight = FontWeight.Bold,
+    )
+}
+
+@Composable
+private fun GraceWaveAlphabetLetterItem(
+    ch: Char,
+    index: Int,
+    lastIndex: Int,
+    selectedLetter: Char,
+    sparseDisplay: Boolean,
+    cellHeightPx: Float,
+    cellHeightDp: Dp,
+    state: GraceScrubState,
+    waveState: State<Float>,
+    waveRadius: Float,
+    basePull: Float,
+    reduceMotion: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val isActiveMatch by remember(state, index) {
+        derivedStateOf { state.active && state.selectedIndex == index }
+    }
+    val isSelected by remember(state, index, ch, selectedLetter) {
+        derivedStateOf { if (state.active) state.selectedIndex == index else ch == selectedLetter }
+    }
+    val showChar = !sparseDisplay || isSelected || index == 0 || index == lastIndex || index % 2 == 0
+
+    Box(
+        modifier = modifier
+            .width(34.dp)
+            .height(cellHeightDp)
+            .offset { IntOffset(0, (index * cellHeightPx).roundToInt()) }
+            .graphicsLayer {
+                translationX = if (reduceMotion) {
+                    0f
+                } else {
+                    computeAlphabetWaveDisplacementPx(
+                        itemCenterY = (index + 0.5f) * cellHeightPx,
+                        fingerY = state.fingerY,
+                        waveRadiusPx = waveRadius,
+                        basePullPx = basePull,
+                        inwardDistancePx = state.inwardDistance,
+                        waveProgress = waveState.value,
+                        directionSign = -1f,
+                    )
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (showChar) ch.toString() else "·",
+            color = when {
+                isActiveMatch -> Color(0xFF93C5FD)
+                isSelected -> Color(0xFF60A5FA)
+                else -> Color.White.copy(alpha = if (showChar) 0.72f else 0.42f)
+            },
+            style = TextStyle(
+                fontSize = 10.sp,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                shadow = AlphabetGlyphShadow,
+            ),
+            modifier = Modifier.wrapContentSize(unbounded = true),
+            maxLines = 1,
+        )
     }
 }
 

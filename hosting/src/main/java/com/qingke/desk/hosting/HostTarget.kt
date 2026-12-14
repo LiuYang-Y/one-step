@@ -1,6 +1,9 @@
 package com.qingke.desk.hosting
 
 import android.content.Context
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
 
 /**
  * 一个被托管到虚拟屏上的第三方应用。
@@ -45,8 +48,12 @@ object HostTargets {
  * 那种情况要在 `am start` 的返回里才能看出来，交给启动流程报错。
  */
 @Suppress("DEPRECATION")
-private fun HostTarget.info(context: Context) =
-    context.packageManager.getPackageInfo(packageName, 0)
+private fun HostTarget.info(context: Context): PackageInfo =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        context.packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
+    } else {
+        context.packageManager.getPackageInfo(packageName, 0)
+    }
 
 fun HostTarget.isInstalled(context: Context): Boolean {
     if (userId != 0) return true

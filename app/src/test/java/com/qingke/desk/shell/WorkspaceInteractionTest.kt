@@ -90,20 +90,6 @@ class WorkspaceInteractionTest {
     }
 
     @Test
-    fun resolveActiveInputTargetTracksMainAndSideSlots() {
-        val mainApp = InstalledLauncherApp(packageName = "com.tencent.mm", activityName = ".ui.LauncherUI", label = "微信", categoryScore = 1)
-        val sideApp = InstalledLauncherApp(packageName = "com.tencent.mobileqq", activityName = ".activity.SplashActivity", label = "QQ", categoryScore = 1)
-        val mainSlot = WorkspaceSlotItem("slot-main", mainApp)
-        val sideSlot = WorkspaceSlotItem("slot-side", sideApp)
-
-        assertEquals(mainSlot, resolveActiveInputTarget(mainSlot, mainSlot, showingLauncherInMain = false, sideSlot = sideSlot))
-        assertNull(resolveActiveInputTarget(mainSlot, mainSlot, showingLauncherInMain = true, sideSlot = sideSlot))
-        assertEquals(sideSlot, resolveActiveInputTarget(sideSlot, mainSlot, showingLauncherInMain = true, sideSlot = sideSlot))
-        assertNull(resolveActiveInputTarget(sideSlot, mainSlot, showingLauncherInMain = false, sideSlot = null))
-        assertNull(resolveActiveInputTarget(null, mainSlot, showingLauncherInMain = false, sideSlot = sideSlot))
-    }
-
-    @Test
     fun computePortraitCinemaMetricsKeepsExact16To9And25To75Split() {
         val expanded = computePortraitCinemaMetrics(
             effectiveWidthDp = 400f,
@@ -353,5 +339,23 @@ class WorkspaceInteractionTest {
             listOf(b, c, d, e),
             compactSubSlots(listOf(null, b, c, d, e), minSize = 4, infiniteWindows = true),
         )
+    }
+
+    @Test
+    fun computePortraitCinemaMetricsHandlesNonZeroGapAndMediaBarHeight() {
+        val metrics = computePortraitCinemaMetrics(
+            effectiveWidthDp = 408f,
+            bodyHeightDp = 900f,
+            gapDp = 8f,
+            mediaCollapsed = false,
+            mediaBarHeightDp = 24f,
+            collapsedBarHeightDp = 40f,
+        )
+        val expectedVideoH = 408f * 9f / 16f
+        assertEquals(expectedVideoH, metrics.topMediaVideoHeightDp, 0.1f)
+        assertEquals(expectedVideoH + 24f, metrics.topMediaTotalHeightDp, 0.1f)
+        assertEquals(900f - (expectedVideoH + 24f) - 8f, metrics.bottomHeightDp, 0.1f)
+        assertEquals(102f, metrics.sideRailWidthDp, 0.1f)
+        assertEquals(298f, metrics.mainStageWidthDp, 0.1f)
     }
 }

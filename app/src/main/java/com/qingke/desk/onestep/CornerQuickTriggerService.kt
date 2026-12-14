@@ -2,6 +2,7 @@ package com.qingke.desk.onestep
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -14,21 +15,35 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.qingke.desk.core.data.CornerTriggerPosition
 import com.qingke.desk.core.data.ShellSettings
-import com.qingke.desk.hosting.EmbeddedShellBridge
 import com.qingke.desk.hosting.HostLog
+import com.qingke.desk.hosting.IHostShell
+import com.qingke.desk.hosting.R as HostingR
+import com.qingke.desk.hosting.ShellCommandSecurity
+import com.qingke.desk.hosting.ShellPort
+import com.qingke.desk.hosting.ShizukuGate
+import com.qingke.desk.hosting.ShizukuStatus
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import java.lang.ref.WeakReference
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -58,17 +73,79 @@ internal fun isEdgeSideSwipeTriggered(
     return abs(dy) <= inwardX * 1.45f
 }
 
+private val NEXT_NON_ZERO_DISPLAY_REGEX = Regex("""(?m)^\s*Display #(?!0\b)\d+""")
+private val FOREGROUND_ACTIVITY_REGEX =
+    Regex("""(?:topResumedActivity|mResumedActivity|ResumedActivity|mFocusedApp)\s*[:=].*?([a-zA-Z0-9._]+)/([a-zA-Z0-9._$]+)""")
+
 internal fun parseForegroundComponentFromDumpsys(dumpsysOut: String): Pair<String, String>? {
     if (dumpsysOut.isBlank()) return null
-    val display0Section = dumpsysOut.substringAfter("Display #0", dumpsysOut)
-        .substringBefore("Display #1")
-    val regex = Regex("""(?:topResumedActivity|mResumedActivity)\s*[:=].*?([a-zA-Z0-9._]+)/([a-zA-Z0-9._$]+)""")
-    val match = regex.findAll(display0Section).firstOrNull() ?: return null
+    val afterDisplay0 = dumpsysOut.substringAfter("Display #0", dumpsysOut)
+    val nextDisplayMatch = NEXT_NON_ZERO_DISPLAY_REGEX.find(afterDisplay0)
+    val display0Section = if (nextDisplayMatch != null) {
+        afterDisplay0.substring(0, nextDisplayMatch.range.first)
+    } else {
+        afterDisplay0
+    }
+    val match = FOREGROUND_ACTIVITY_REGEX.findAll(display0Section).firstOrNull() ?: return null
     val pkg = match.groupValues[1].trim()
     val rawAct = match.groupValues[2].trim()
     if (pkg.isEmpty() || rawAct.isEmpty()) return null
     val fullAct = if (rawAct.startsWith(".")) "$pkg$rawAct" else rawAct
     return pkg to fullAct
+}
+
+/**
+ * 进程内安全通道：由 [CornerQuickTriggerService] 颁发一次性高熵 nonce，
+ * [MainActivity] 凭 nonce 换取待捕获的前台应用信息，杜绝外部导出 Intent 伪造注入。
+ */
+internal object PendingCaptureBridge {
+    private val TOKEN_TTL_NS = TimeUnit.SECONDS.toNanos(15L)
+    private val lock = Any()
+    private val secureRandom = SecureRandom()
+
+    private data class Entry(
+        val nonce: String,
+        val packageName: String,
+        val activityName: String,
+        val expiresAtNs: Long,
+    )
+
+    private var pending: Entry? = null
+
+    fun issue(packageName: String, activityName: String): String? {
+        if (!ShellCommandSecurity.isValidPackageName(packageName) ||
+            !ShellCommandSecurity.isValidActivityName(activityName)
+        ) {
+            return null
+        }
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        val nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        synchronized(lock) {
+            pending = Entry(
+                nonce = nonce,
+                packageName = packageName,
+                activityName = activityName,
+                expiresAtNs = System.nanoTime() + TOKEN_TTL_NS,
+            )
+        }
+        return nonce
+    }
+
+    fun consume(nonce: String?): Pair<String, String>? {
+        if (nonce.isNullOrBlank()) return null
+        synchronized(lock) {
+            val cur = pending ?: return null
+            pending = null
+            if (System.nanoTime() > cur.expiresAtNs) return null
+            if (cur.nonce != nonce) return null
+            return cur.packageName to cur.activityName
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) { pending = null }
+    }
 }
 
 class CornerQuickTriggerService : Service() {
@@ -78,26 +155,40 @@ class CornerQuickTriggerService : Service() {
     private var rightHotspotParams: WindowManager.LayoutParams? = null
     private var leftHotspotView: CornerHotspotView? = null
     private var leftHotspotParams: WindowManager.LayoutParams? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val bgExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "onestep-corner-trigger").apply { isDaemon = true }
     }
+    private val shellPortLock = Any()
+
+    @Volatile
+    private var persistentShellPort: ShellPort? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        activeInstance = this
-        promoteToForeground()
-        rebuildHotspots()
+        activeInstance = WeakReference(this)
+        if (!promoteToForeground()) {
+            stopSelf()
+            return
+        }
+        warmUpShellAsync()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_TRIGGER) {
+            ShellSettings.setOneStepCornerTriggerEnabled(this, false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (!ShellSettings.oneStepCornerTriggerEnabled(this) || !Settings.canDrawOverlays(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
         rebuildHotspots()
         updateHotspotVisibility()
+        warmUpShellAsync()
         return START_STICKY
     }
 
@@ -108,15 +199,20 @@ class CornerQuickTriggerService : Service() {
     }
 
     override fun onDestroy() {
-        if (activeInstance === this) {
+        if (activeInstance?.get() === this) {
             activeInstance = null
         }
+        mainHandler.removeCallbacksAndMessages(null)
         removeHotspots()
         bgExecutor.shutdownNow()
+        synchronized(shellPortLock) {
+            persistentShellPort?.close()
+            persistentShellPort = null
+        }
         super.onDestroy()
     }
 
-    private fun promoteToForeground() {
+    private fun promoteToForeground(): Boolean {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(
@@ -124,14 +220,43 @@ class CornerQuickTriggerService : Service() {
                     CHANNEL_ID,
                     "一步侧边快捷呼出",
                     NotificationManager.IMPORTANCE_MIN,
-                ).apply { description = "在屏幕侧边提供浮条向内滑动快速进入 One Step" },
+                ).apply {
+                    description = "在屏幕侧边提供浮条向内滑动快速进入 One Step"
+                    setShowBadge(false)
+                },
             )
         }
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+            )
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            this,
+            REQ_OPEN_WORKSPACE,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = Intent(this, CornerQuickTriggerService::class.java).apply {
+            action = ACTION_STOP_TRIGGER
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            REQ_STOP_TRIGGER,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("One Step 侧边呼出已开启")
             .setContentText("从屏幕边缘浮条向内滑动呼出，长按浮条可上下调位置")
-            .setSmallIcon(android.R.drawable.ic_menu_more)
+            .setSmallIcon(HostingR.drawable.ic_stat_onestep)
+            .setContentIntent(contentPendingIntent)
+            .addAction(0, "关闭侧边呼出", stopPendingIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -139,11 +264,12 @@ class CornerQuickTriggerService : Service() {
         } else {
             0
         }
-        runCatching {
+        return runCatching {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            true
         }.onFailure {
-            HostLog.w("CornerQuickTriggerService startForeground failed: ${it.message}")
-        }
+            HostLog.w("CornerQuickTriggerService startForeground failed: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrDefault(false)
     }
 
     private fun rebuildHotspots() {
@@ -159,53 +285,74 @@ class CornerQuickTriggerService : Service() {
         updateHotspotVisibility()
     }
 
+    private fun currentScreenHeightPx(minHeightPx: Int): Int {
+        val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            wm.currentWindowMetrics.bounds.height()
+        } else {
+            resources.displayMetrics.heightPixels
+        }
+        return raw.coerceAtLeast(minHeightPx)
+    }
+
     private fun statusBarHeightPx(): Int {
         val density = resources.displayMetrics.density
-        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
-        val h = if (resId > 0) resources.getDimensionPixelSize(resId) else 0
-        return h.coerceAtLeast((32f * density).toInt())
+        val minFallback = (32f * density).toInt()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val topInset = wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
+            ).top
+            return topInset.coerceAtLeast(minFallback)
+        }
+        return minFallback
     }
 
     private fun navBarHeightPx(): Int {
         val density = resources.displayMetrics.density
-        val resId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
-        val h = if (resId > 0) resources.getDimensionPixelSize(resId) else 0
-        return h.coerceAtLeast((24f * density).toInt())
+        val minFallback = (24f * density).toInt()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bottomInset = wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.navigationBars(),
+            ).bottom
+            return bottomInset.coerceAtLeast(minFallback)
+        }
+        return (48f * density).toInt().coerceAtLeast(minFallback)
     }
 
-    private fun computeHotspotYRange(heightPx: Int): Pair<Int, Int> {
+    private fun computeHotspotYRange(heightPx: Int): IntRange {
         val density = resources.displayMetrics.density
-        val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(heightPx + 200)
+        val screenH = currentScreenHeightPx(heightPx + 200)
         val minY = statusBarHeightPx() + (24f * density).toInt()
         val maxY = (screenH - navBarHeightPx() - heightPx - (24f * density).toInt()).coerceAtLeast(minY)
-        return minY to maxY
+        return minY..maxY
     }
 
     private fun resolveInitialHotspotY(heightPx: Int): Int {
-        val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(heightPx + 200)
-        val (minY, maxY) = computeHotspotYRange(heightPx)
+        val screenH = currentScreenHeightPx(heightPx + 200)
+        val yRange = computeHotspotYRange(heightPx)
         val ratio = ShellSettings.oneStepCornerTriggerYRatio(this)
-        return (screenH * ratio - heightPx / 2f).toInt().coerceIn(minY, maxY)
+        return (screenH * ratio - heightPx / 2f).toInt().coerceIn(yRange.first, yRange.last)
     }
 
     private fun updateHotspotY(isRightCorner: Boolean, rawY: Int, persist: Boolean) {
         val targetView = if (isRightCorner) rightHotspotView else leftHotspotView
         val targetParams = if (isRightCorner) rightHotspotParams else leftHotspotParams
         val heightPx = targetParams?.height ?: return
-        val (minY, maxY) = computeHotspotYRange(heightPx)
-        val clampedY = rawY.coerceIn(minY, maxY)
+        val yRange = computeHotspotYRange(heightPx)
+        val clampedY = rawY.coerceIn(yRange.first, yRange.last)
         if (targetView != null && targetParams.y != clampedY) {
             targetParams.y = clampedY
             runCatching { wm.updateViewLayout(targetView, targetParams) }
+                .onFailure { HostLog.w("CornerQuickTriggerService updateViewLayout(target) failed: ${it.javaClass.simpleName}") }
         }
         val otherView = if (isRightCorner) leftHotspotView else rightHotspotView
         val otherParams = if (isRightCorner) leftHotspotParams else rightHotspotParams
         if (otherView != null && otherParams != null && otherParams.y != clampedY) {
             otherParams.y = clampedY
             runCatching { wm.updateViewLayout(otherView, otherParams) }
+                .onFailure { HostLog.w("CornerQuickTriggerService updateViewLayout(other) failed: ${it.javaClass.simpleName}") }
         }
         if (persist) {
-            val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(heightPx + 200)
+            val screenH = currentScreenHeightPx(heightPx + 200)
             val ratio = (clampedY + heightPx / 2f) / screenH.toFloat()
             ShellSettings.setOneStepCornerTriggerYRatio(this, ratio)
         }
@@ -239,14 +386,22 @@ class CornerQuickTriggerService : Service() {
             wm.addView(view, params)
             if (isRightCorner) rightHotspotParams = params else leftHotspotParams = params
             view
+        }.onFailure {
+            HostLog.w("CornerQuickTriggerService addView failed: ${it.javaClass.simpleName}: ${it.message}")
         }.getOrNull()
     }
 
     private fun removeHotspots() {
-        rightHotspotView?.let { runCatching { wm.removeViewImmediate(it) } }
+        rightHotspotView?.let {
+            runCatching { wm.removeViewImmediate(it) }
+                .onFailure { err -> HostLog.w("CornerQuickTriggerService removeView(right) failed: ${err.javaClass.simpleName}") }
+        }
         rightHotspotView = null
         rightHotspotParams = null
-        leftHotspotView?.let { runCatching { wm.removeViewImmediate(it) } }
+        leftHotspotView?.let {
+            runCatching { wm.removeViewImmediate(it) }
+                .onFailure { err -> HostLog.w("CornerQuickTriggerService removeView(left) failed: ${err.javaClass.simpleName}") }
+        }
         leftHotspotView = null
         leftHotspotParams = null
     }
@@ -260,28 +415,75 @@ class CornerQuickTriggerService : Service() {
         leftHotspotView?.visibility = vis
     }
 
+    private fun getOrCreatePersistentPort(): ShellPort = synchronized(shellPortLock) {
+        persistentShellPort ?: ShellPort(applicationContext).also { persistentShellPort = it }
+    }
+
+    private fun warmUpShellAsync() {
+        if (ShellPort.getActiveShell() != null) return
+        runCatching {
+            bgExecutor.execute {
+                if (ShellPort.getActiveShell() != null) return@execute
+                if (ShizukuGate.status(applicationContext) != ShizukuStatus.READY) return@execute
+                val port = getOrCreatePersistentPort()
+                runCatching {
+                    runBlocking {
+                        withTimeoutOrNull(3500L) {
+                            port.execBounded("echo ok", 256).isSuccess
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resolveShellForCornerTrigger(): IHostShell? {
+        ShellPort.getActiveShell()?.let { return it }
+        if (ShizukuGate.status(applicationContext) != ShizukuStatus.READY) {
+            return null
+        }
+        val port = getOrCreatePersistentPort()
+        val probeOk = runCatching {
+            runBlocking {
+                withTimeoutOrNull(3500L) {
+                    port.execBounded("echo ok", 1024).isSuccess
+                }
+            }
+        }.getOrNull() == true
+        return if (probeOk) ShellPort.getActiveShell() else ShellPort.getActiveShell()
+    }
+
     private fun launchOneStepFromCorner() {
         val captureEnabled = ShellSettings.oneStepCornerTriggerCaptureApp(this)
         bgExecutor.execute {
+            val shell = resolveShellForCornerTrigger()
             var capturePkg: String? = null
             var captureAct: String? = null
-            if (captureEnabled) {
-                val shell = EmbeddedShellBridge.getShell()
-                if (shell != null) {
-                    val res = runCatching {
-                        shell.exec("dumpsys activity activities | grep -E 'Display #|topResumedActivity|mResumedActivity'")
-                    }.getOrNull()
-                    val stdout = res?.getOrNull(1).orEmpty()
-                    val parsed = parseForegroundComponentFromDumpsys(stdout)
-                    if (parsed != null &&
-                        parsed.first != packageName &&
-                        parsed.first != "com.android.systemui" &&
-                        !parsed.first.contains("launcher", ignoreCase = true)
-                    ) {
-                        capturePkg = parsed.first
-                        captureAct = parsed.second
-                    }
+            if (captureEnabled && shell != null) {
+                val res = runCatching {
+                    shell.execBounded(
+                        "dumpsys activity activities | grep -E 'Display #|topResumedActivity|mResumedActivity|ResumedActivity:|mFocusedApp'",
+                        120_000,
+                    )
+                }.getOrNull()
+                val stdout = res?.getOrNull(1).orEmpty()
+                val parsed = parseForegroundComponentFromDumpsys(stdout)
+                if (parsed != null &&
+                    parsed.first != packageName &&
+                    parsed.first != "com.android.systemui" &&
+                    !parsed.first.contains("launcher", ignoreCase = true)
+                ) {
+                    capturePkg = parsed.first
+                    captureAct = parsed.second
+                } else if (HostLog.isFileLoggingEnabled) {
+                    HostLog.d("CornerQuickTriggerService foreground parse empty/filtered: parsed=$parsed")
                 }
+            }
+
+            val captureNonce = if (!capturePkg.isNullOrBlank() && !captureAct.isNullOrBlank()) {
+                PendingCaptureBridge.issue(capturePkg, captureAct)
+            } else {
+                null
             }
 
             val intent = Intent(this, MainActivity::class.java).apply {
@@ -290,26 +492,27 @@ class CornerQuickTriggerService : Service() {
                         Intent.FLAG_ACTIVITY_SINGLE_TOP or
                         Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
                 )
-                if (!capturePkg.isNullOrBlank() && !captureAct.isNullOrBlank()) {
-                    putExtra(EXTRA_CAPTURE_PACKAGE, capturePkg)
-                    putExtra(EXTRA_CAPTURE_ACTIVITY, captureAct)
+                if (!captureNonce.isNullOrBlank()) {
+                    putExtra(EXTRA_CAPTURE_NONCE, captureNonce)
                 }
             }
-            val shell = EmbeddedShellBridge.getShell()
             var launchedViaShell = false
             if (shell != null) {
-                val extraArgs = if (!capturePkg.isNullOrBlank() && !captureAct.isNullOrBlank()) {
-                    " --es $EXTRA_CAPTURE_PACKAGE '$capturePkg' --es $EXTRA_CAPTURE_ACTIVITY '$captureAct'"
+                val extraArgs = if (!captureNonce.isNullOrBlank()) {
+                    " --es $EXTRA_CAPTURE_NONCE ${ShellCommandSecurity.shellSingleQuote(captureNonce)}"
                 } else {
                     ""
                 }
+                val componentArg = ShellCommandSecurity.shellSingleQuote("$packageName/${MainActivity::class.java.name}")
+                // 0x30020000 = FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_SINGLE_TOP | FLAG_ACTIVITY_REORDER_TO_FRONT
                 val res = runCatching {
-                    shell.exec("/system/bin/am start -f 0x10020000$extraArgs -n $packageName/${MainActivity::class.java.name}")
+                    shell.exec("/system/bin/am start -f 0x30020000$extraArgs -n $componentArg")
                 }.getOrNull()
                 launchedViaShell = res?.firstOrNull()?.toIntOrNull() == 0
             }
             if (!launchedViaShell) {
                 runCatching { startActivity(intent) }
+                    .onFailure { HostLog.w("CornerQuickTriggerService startActivity failed: ${it.message}") }
             }
         }
     }
@@ -334,6 +537,8 @@ class CornerQuickTriggerService : Service() {
         private val cancelDistancePx = 18f * density
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         private val capsuleRect = RectF()
+        private val exclusionRect = Rect()
+        private val exclusionRectList = listOf(exclusionRect)
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
@@ -343,12 +548,29 @@ class CornerQuickTriggerService : Service() {
             color = Color.argb(95, 15, 23, 42)
         }
 
+        init {
+            contentDescription = if (isRightCorner) "右侧一步快捷呼出条" else "左侧一步快捷呼出条"
+        }
+
         private val longPressRunnable = Runnable {
             if (mode == DragMode.PENDING) {
                 mode = DragMode.REPOSITIONING
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 invalidate()
             }
+        }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(longPressRunnable)
+            mode = DragMode.IDLE
+            activeProgress = 0f
+            readyToTrigger = false
+            super.onDetachedFromWindow()
+        }
+
+        override fun performClick(): Boolean {
+            super.performClick()
+            return true
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -363,7 +585,8 @@ class CornerQuickTriggerService : Service() {
 
         private fun updateGestureExclusion(w: Int, h: Int) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && w > 0 && h > 0) {
-                systemGestureExclusionRects = listOf(Rect(0, 0, w, h))
+                exclusionRect.set(0, 0, w, h)
+                systemGestureExclusionRects = exclusionRectList
             }
         }
 
@@ -413,7 +636,10 @@ class CornerQuickTriggerService : Service() {
                     removeCallbacks(longPressRunnable)
                     when (mode) {
                         DragMode.REPOSITIONING -> onCommitY((downWindowY + (event.rawY - downRawY)).toInt())
-                        DragMode.SWIPING -> if (readyToTrigger) onTriggered()
+                        DragMode.SWIPING -> if (readyToTrigger) {
+                            performClick()
+                            onTriggered()
+                        }
                         else -> Unit
                     }
                     mode = DragMode.IDLE
@@ -486,21 +712,23 @@ class CornerQuickTriggerService : Service() {
     }
 
     companion object {
-        const val EXTRA_CAPTURE_PACKAGE = "onestep_capture_pkg"
-        const val EXTRA_CAPTURE_ACTIVITY = "onestep_capture_act"
+        const val EXTRA_CAPTURE_NONCE = "onestep_capture_nonce"
+        private const val ACTION_STOP_TRIGGER = "com.qingke.desk.onestep.ACTION_STOP_CORNER_TRIGGER"
         private const val CHANNEL_ID = "onestep_corner_trigger"
         private const val NOTIFICATION_ID = 9201
+        private const val REQ_OPEN_WORKSPACE = 9201
+        private const val REQ_STOP_TRIGGER = 9202
 
         @Volatile
         private var isHostForeground: Boolean = false
 
         @Volatile
-        private var activeInstance: CornerQuickTriggerService? = null
+        private var activeInstance: WeakReference<CornerQuickTriggerService>? = null
 
         fun setHostForeground(foreground: Boolean) {
             isHostForeground = foreground
-            activeInstance?.let { svc ->
-                svc.mainHandlerPost { svc.updateHotspotVisibility() }
+            activeInstance?.get()?.let { svc ->
+                svc.mainHandler.post { svc.updateHotspotVisibility() }
             }
         }
 
@@ -511,13 +739,11 @@ class CornerQuickTriggerService : Service() {
             val intent = Intent(appCtx, CornerQuickTriggerService::class.java)
             if (enabled && hasOverlay) {
                 runCatching { ContextCompat.startForegroundService(appCtx, intent) }
+                    .onFailure { HostLog.w("CornerQuickTriggerService.sync start failed: ${it.javaClass.simpleName}: ${it.message}") }
             } else {
                 runCatching { appCtx.stopService(intent) }
+                    .onFailure { HostLog.w("CornerQuickTriggerService.sync stop failed: ${it.javaClass.simpleName}") }
             }
-        }
-
-        private fun CornerQuickTriggerService.mainHandlerPost(block: () -> Unit) {
-            android.os.Handler(mainLooper).post(block)
         }
     }
 }

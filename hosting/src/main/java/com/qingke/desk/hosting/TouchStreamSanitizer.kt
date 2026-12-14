@@ -15,7 +15,28 @@ internal data class SanitizedTouchEvent(
     val ys: FloatArray,
     val downTimeMs: Long,
     val eventTimeMs: Long,
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SanitizedTouchEvent) return false
+        return action == other.action &&
+            pointerIds.contentEquals(other.pointerIds) &&
+            xs.contentEquals(other.xs) &&
+            ys.contentEquals(other.ys) &&
+            downTimeMs == other.downTimeMs &&
+            eventTimeMs == other.eventTimeMs
+    }
+
+    override fun hashCode(): Int {
+        var result = action
+        result = 31 * result + pointerIds.contentHashCode()
+        result = 31 * result + xs.contentHashCode()
+        result = 31 * result + ys.contentHashCode()
+        result = 31 * result + downTimeMs.hashCode()
+        result = 31 * result + eventTimeMs.hashCode()
+        return result
+    }
+}
 
 internal data class SanitizeTrace(
     val events: List<SanitizedTouchEvent>,

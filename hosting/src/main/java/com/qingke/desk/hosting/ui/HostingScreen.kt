@@ -1,7 +1,10 @@
 package com.qingke.desk.hosting.ui
 
+import android.content.Context
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.ViewConfiguration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -9,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -24,7 +28,10 @@ import com.qingke.desk.hosting.HostLog
 import com.qingke.desk.hosting.HostState
 import com.qingke.desk.hosting.ShizukuGate
 import com.qingke.desk.hosting.VdHostController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import kotlin.math.hypot
 
 /**
  * 托管面板：**只是被托管应用的那块画面**。
@@ -156,16 +163,26 @@ fun HostingOverlay(
     }
 }
 
+private class HostSurfaceView(context: Context) : SurfaceView(context) {
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+}
+
 @Composable
 private fun HostSurface(
     controller: VdHostController,
     modifier: Modifier = Modifier,
 ) {
-    val tracker = remember(controller) { HostGestureTracker(controller) }
     val callbackRef = remember(controller) { arrayOfNulls<SurfaceHolder.Callback>(1) }
     AndroidView(
         factory = { context ->
-            SurfaceView(context).apply {
+            val tracker = HostGestureTracker(
+                controller = controller,
+                touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat(),
+            )
+            HostSurfaceView(context).apply {
                 // 手势**直接在这个 View 上收**，不用 Compose 的 pointerInput。
                 //
                 // 原因是实测出来的：把 pointerInput 挂在承载它的 Compose 节点上时，
@@ -227,13 +244,16 @@ private fun HostSurface(
  * 没有做双指缩放：`input` 命令本身不支持 pinch，要做得多指注入得换成
  * 直接构造 MotionEvent（另一条路，本轮不做）。
  */
-private class HostGestureTracker(private val controller: VdHostController) {
+private class HostGestureTracker(
+    private val controller: VdHostController,
+    private val touchSlop: Float,
+) {
 
     private var startX = 0f
     private var startY = 0f
     private var lastX = 0f
     private var lastY = 0f
-    private var startMs = 0L
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var moved = false
     private var active = false
 
@@ -245,55 +265,77 @@ private class HostGestureTracker(private val controller: VdHostController) {
      * 日志里抓到过一条这种凭空出现的注入记录。
      * 每个 View 一份状态之后，这种串扰在结构上就不可能发生。
      */
-    fun onTouch(view: android.view.View, event: android.view.MotionEvent): Boolean {
-        // 只跟第一根手指：多指在这里没有意义（`input` 本来也不支持双指）。
-        val pointerIndex = event.actionIndex.coerceIn(0, (event.pointerCount - 1).coerceAtLeast(0))
+    fun onTouch(view: android.view.View, event: MotionEvent): Boolean {
         when (event.actionMasked) {
-            android.view.MotionEvent.ACTION_DOWN -> {
+            MotionEvent.ACTION_DOWN -> {
+                val pointerIndex = event.actionIndex.coerceIn(0, (event.pointerCount - 1).coerceAtLeast(0))
+                activePointerId = event.getPointerId(pointerIndex)
                 startX = event.getX(pointerIndex)
                 startY = event.getY(pointerIndex)
                 lastX = startX
                 lastY = startY
-                startMs = System.currentTimeMillis()
                 moved = false
                 active = true
             }
 
-            android.view.MotionEvent.ACTION_MOVE -> {
+            MotionEvent.ACTION_MOVE -> {
                 if (!active) return true
-                lastX = event.getX(pointerIndex)
-                lastY = event.getY(pointerIndex)
-                if (distance() > view.touchSlop()) moved = true
+                val idx = event.findPointerIndex(activePointerId)
+                if (idx < 0) return true
+                lastX = event.getX(idx)
+                lastY = event.getY(idx)
+                if (distance() > touchSlop) moved = true
             }
 
-            android.view.MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (!active) return true
+                val upIndex = event.actionIndex
+                if (event.getPointerId(upIndex) == activePointerId) {
+                    val newIndex = if (upIndex == 0) 1 else 0
+                    if (newIndex < event.pointerCount) {
+                        activePointerId = event.getPointerId(newIndex)
+                        lastX = event.getX(newIndex)
+                        lastY = event.getY(newIndex)
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP -> {
                 // 没有配对的 DOWN 就不认这次 UP，避免注入一个来路不明的点。
                 if (!active) return true
+                val idx = event.findPointerIndex(activePointerId)
+                if (idx >= 0) {
+                    lastX = event.getX(idx)
+                    lastY = event.getY(idx)
+                }
                 active = false
-                if (moved || distance() > view.touchSlop()) {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                if (moved || distance() > touchSlop) {
+                    val durationMs = (event.eventTime - event.downTime).coerceIn(1L, 5_000L).toInt()
                     controller.injectSwipe(
                         startX.toInt(),
                         startY.toInt(),
                         lastX.toInt(),
                         lastY.toInt(),
-                        (System.currentTimeMillis() - startMs).toInt(),
+                        durationMs,
                     )
                 } else {
+                    view.performClick()
                     controller.injectTap(startX.toInt(), startY.toInt())
                 }
             }
 
-            android.view.MotionEvent.ACTION_CANCEL -> active = false
+            MotionEvent.ACTION_CANCEL -> {
+                active = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+            }
         }
         return true
     }
 
     private fun distance(): Double =
-        Math.hypot((lastX - startX).toDouble(), (lastY - startY).toDouble())
+        hypot((lastX - startX).toDouble(), (lastY - startY).toDouble())
 }
-
-private fun android.view.View.touchSlop(): Float =
-    android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
 /**
  * 四种"被挡住"的提示页。
@@ -305,10 +347,10 @@ private fun android.view.View.touchSlop(): Float =
 @Composable
 fun BlockedNotice(
     reason: BlockReason,
+    modifier: Modifier = Modifier,
     onRefresh: () -> Unit = {},
     onRequestPermission: () -> Unit = {},
     onExit: () -> Unit = {},
-    modifier: Modifier = Modifier,
 ) {
     when (reason) {
         BlockReason.ShizukuNotInstalled -> HostingNotice(
@@ -339,20 +381,25 @@ fun BlockedNotice(
             modifier = modifier,
         )
 
-        BlockReason.ShizukuNotAuthorized -> HostingNotice(
-            title = "Shizuku 已运行，但本应用还没被授权",
-            steps = listOf(
-                "点「请求授权」后会弹出 Shizuku 的授权窗口。",
-                "请在弹窗里自己点「允许」—— 这一步只能由你确认，本应用不会、也无法代替你点击。",
-                "授权后本页会自动继续。",
-            ),
-            note = "当前 Shizuku 身份：${ShizukuGate.describeIdentity()}。重启手机后需重新点一次「启动」（已授予的授权通常会保留）。",
-            primaryAction = "请求授权",
-            onPrimaryAction = onRequestPermission,
-            secondaryAction = "返回首页",
-            onSecondaryAction = onExit,
-            modifier = modifier,
-        )
+        BlockReason.ShizukuNotAuthorized -> {
+            val identity by produceState(initialValue = "检测中…") {
+                value = withContext(Dispatchers.IO) { ShizukuGate.describeIdentity() }
+            }
+            HostingNotice(
+                title = "Shizuku 已运行，但本应用还没被授权",
+                steps = listOf(
+                    "点「请求授权」后会弹出 Shizuku 的授权窗口。",
+                    "请在弹窗里自己点「允许」—— 这一步只能由你确认，本应用不会、也无法代替你点击。",
+                    "授权后本页会自动继续。",
+                ),
+                note = "当前 Shizuku 身份：$identity。重启手机后需重新点一次「启动」（已授予的授权通常会保留）。",
+                primaryAction = "请求授权",
+                onPrimaryAction = onRequestPermission,
+                secondaryAction = "返回首页",
+                onSecondaryAction = onExit,
+                modifier = modifier,
+            )
+        }
 
         is BlockReason.TargetMissing -> HostingNotice(
             title = "未安装${reason.label}",

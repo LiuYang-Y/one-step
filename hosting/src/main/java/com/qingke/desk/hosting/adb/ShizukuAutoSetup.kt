@@ -9,14 +9,20 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import com.qingke.desk.hosting.EmbeddedShellBridge
 import com.qingke.desk.hosting.EmbeddedShellMain
 import com.qingke.desk.hosting.HostLog
+import com.qingke.desk.hosting.R
+import com.qingke.desk.hosting.ShellCommandSecurity
 import com.qingke.desk.hosting.ShizukuGate
 import com.qingke.desk.hosting.ShizukuStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,7 +32,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface AutoSetupState {
     data object Idle : AutoSetupState
@@ -64,8 +73,13 @@ internal data class ParsedPairingInput(
 class ShizukuAutoSetup(context: Context) {
 
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+            HostLog.e("ShizukuAutoSetup uncaught coroutine exception", throwable)
+        },
+    )
     private val discovery = WirelessAdbDiscovery(appContext)
+    private val jobLock = Any()
     private val rootPrefs by lazy {
         appContext.getSharedPreferences("onestep_root_prefs", Context.MODE_PRIVATE)
     }
@@ -73,7 +87,14 @@ class ShizukuAutoSetup(context: Context) {
     fun isRootAutoStartEnabled(): Boolean = rootPrefs.getBoolean("root_auto_start", false)
 
     fun setRootAutoStartEnabled(enabled: Boolean) {
-        rootPrefs.edit().putBoolean("root_auto_start", enabled).apply()
+        rootPrefs.edit { putBoolean("root_auto_start", enabled) }
+    }
+
+    private fun launchExclusive(block: suspend CoroutineScope.() -> Unit): Job {
+        return synchronized(jobLock) {
+            activeJob?.cancel()
+            scope.launch(block = block).also { activeJob = it }
+        }
     }
 
     fun startRootSetup(silentIfFailed: Boolean = false) {
@@ -81,72 +102,108 @@ class ShizukuAutoSetup(context: Context) {
             _state.value = AutoSetupState.Success(ShizukuGate.describeIdentity())
             return
         }
-        activeJob?.cancel()
-        activeJob = scope.launch {
+        launchExclusive {
             if (!silentIfFailed) {
                 _state.value = AutoSetupState.StartingService
             }
             val token = EmbeddedShellBridge.prepareLaunchToken()
-            val pkg = appContext.packageName
-            val authority = "$pkg.embedded_shell"
-            val appInfo = appContext.applicationInfo
-            val apkPaths = buildList {
-                appInfo.sourceDir?.let(::add)
-                appInfo.splitSourceDirs?.forEach(::add)
-            }
-            val mainClass = EmbeddedShellMain::class.java.name
-            val userId = Process.myUserHandle().hashCode()
-            val logPath = "/data/local/tmp/onestep_root_shell.log"
-            val launchCmd = buildLaunchEmbeddedShellCommand(
-                apkPaths = apkPaths,
-                nativeLibDir = appInfo.nativeLibraryDir,
-                mainClass = mainClass,
-                pkg = pkg,
-                authority = authority,
-                token = token,
-                userId = userId,
-                logPath = logPath,
-            )
-            val script = buildRootSuInputScript(launchCmd)
-            val suResult = runCatching {
-                val proc = ProcessBuilder("su")
-                    .redirectErrorStream(true)
-                    .start()
-                proc.outputStream.use { out ->
-                    out.write(script.toByteArray(Charsets.UTF_8))
-                    out.flush()
+            try {
+                val pkg = appContext.packageName
+                val authority = "$pkg.embedded_shell"
+                val appInfo = appContext.applicationInfo
+                val apkPaths = buildList {
+                    appInfo.sourceDir?.let(::add)
+                    appInfo.splitSourceDirs?.forEach(::add)
                 }
-                val finished = proc.waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
-                if (!finished) {
-                    proc.destroyForcibly()
-                }
-                val output = runCatching {
-                    proc.inputStream.bufferedReader().readText().trim()
-                }.getOrDefault("")
-                val code = if (finished) runCatching { proc.exitValue() }.getOrDefault(-1) else -1
-                code to output
-            }.getOrElse { t ->
-                -1 to (t.message ?: t.javaClass.simpleName)
-            }
+                val mainClass = EmbeddedShellMain::class.java.name
+                val userId = Process.myUid() / 100_000
+                val rootLogDir = java.io.File(appContext.noBackupFilesDir, "embedded_shell").apply { mkdirs() }
+                val logPath = java.io.File(rootLogDir, "onestep_root_shell.log").absolutePath
+                val launchCmd = buildLaunchEmbeddedShellCommand(
+                    apkPaths = apkPaths,
+                    nativeLibDir = appInfo.nativeLibraryDir,
+                    mainClass = mainClass,
+                    pkg = pkg,
+                    authority = authority,
+                    token = token,
+                    userId = userId,
+                    logPath = logPath,
+                )
+                val script = buildRootSuInputScript(launchCmd)
+                val suResult = runSuScriptSafely(script)
 
-            val deadline = System.currentTimeMillis() + 8_000L
-            while (System.currentTimeMillis() < deadline) {
-                if (EmbeddedShellBridge.isAlive()) {
-                    setRootAutoStartEnabled(true)
-                    discovery.stop()
-                    cancelPairingNotification()
-                    _state.value = AutoSetupState.Success("内置 Root 授权（UID 0）")
-                    if (!silentIfFailed) {
-                        bringAppToForeground()
+                val deadline = SystemClock.elapsedRealtime() + 8_000L
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    if (EmbeddedShellBridge.isAlive()) {
+                        setRootAutoStartEnabled(true)
+                        discovery.stop()
+                        cancelPairingNotification()
+                        _state.value = AutoSetupState.Success("内置 Root 授权（UID 0）")
+                        if (!silentIfFailed) {
+                            bringAppToForeground()
+                        }
+                        return@launchExclusive
                     }
-                    return@launch
+                    delay(180L)
                 }
-                delay(180L)
+                setRootAutoStartEnabled(false)
+                if (!silentIfFailed) {
+                    HostLog.w("Root setup failed: exit=${suResult.first}, output=${suResult.second.take(200)}")
+                    _state.value = AutoSetupState.Failed("未获取到 Root 权限，请在 Magisk / KernelSU / APatch 中允许 One Step 授权后重试")
+                }
+            } finally {
+                EmbeddedShellBridge.invalidatePendingToken(token)
             }
-            setRootAutoStartEnabled(false)
-            if (!silentIfFailed) {
-                val detail = suResult.second.takeIf { it.isNotBlank() }?.take(120) ?: "exit=${suResult.first}"
-                _state.value = AutoSetupState.Failed("未获取到 Root 权限，请在 Magisk / KernelSU / APatch 中允许 One Step 授权（$detail）")
+        }
+    }
+
+    private fun runSuScriptSafely(script: String): Pair<Int, String> {
+        var proc: java.lang.Process? = null
+        return try {
+            proc = ProcessBuilder("su")
+                .redirectErrorStream(true)
+                .start()
+            val outBuffer = StringBuilder()
+            val readerThread = Thread(
+                {
+                    runCatching {
+                        proc.inputStream.bufferedReader().use { reader ->
+                            val buf = CharArray(1024)
+                            var total = 0
+                            while (total < 8192) {
+                                val n = reader.read(buf)
+                                if (n <= 0) break
+                                val keep = minOf(n, 8192 - total)
+                                outBuffer.append(buf, 0, keep)
+                                total += keep
+                            }
+                        }
+                    }
+                },
+                "onestep-su-reader",
+            ).apply {
+                isDaemon = true
+                start()
+            }
+            proc.outputStream.use { out ->
+                out.write(script.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+            val finished = proc.waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+            }
+            readerThread.join(500L)
+            val code = if (finished) runCatching { proc.exitValue() }.getOrDefault(-1) else -1
+            code to outBuffer.toString().trim()
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            -1 to (t.message ?: t.javaClass.simpleName)
+        } finally {
+            proc?.let { p ->
+                runCatching { p.inputStream.close() }
+                runCatching { p.outputStream.close() }
+                if (p.isAlive) runCatching { p.destroyForcibly() }
             }
         }
     }
@@ -161,8 +218,8 @@ class ShizukuAutoSetup(context: Context) {
 
     private var activeJob: Job? = null
 
-    private val replyCallback: (String) -> Unit = { rawInput ->
-        submitPairingCode(rawInput, manualPort = null, manualHost = null, fromNotification = true)
+    private val replySubmitHandler: (String) -> Job? = { rawInput ->
+        submitPairingCodeWithJob(rawInput, manualPort = null, manualHost = null, fromNotification = true)
     }
 
     private val a11yPairingCallback: (String, Int?, String?) -> Unit = { code, port, host ->
@@ -170,47 +227,57 @@ class ShizukuAutoSetup(context: Context) {
     }
 
     init {
-        AdbPairingReplyReceiver.activeCallback = replyCallback
+        AdbPairingReplyReceiver.activeSubmitHandler = replySubmitHandler
         AdbPairingAccessibilityService.onPairingDetected = a11yPairingCallback
         scope.launch {
             refreshA11yStatus()
             discovery.ports.collect { latest ->
-                when (val cur = _state.value) {
-                    is AutoSetupState.NeedWirelessDebug -> {
-                        if (latest.pairingPort != null || latest.connectPort != null) {
-                            showPairingNotification()
-                            AdbPairingAccessibilityService.resetDebounce()
-                            AdbPairingAccessibilityService.isCaptureArmed = true
-                            _state.value = AutoSetupState.NeedPairing(
-                                pairingPort = latest.pairingPort,
-                                connectPort = latest.connectPort,
-                                hint = DEFAULT_PAIRING_HINT,
-                                connectHost = latest.connectHost,
-                                pairingHost = latest.pairingHost,
-                            )
+                var enteredPairing = false
+                _state.update { cur ->
+                    when (cur) {
+                        is AutoSetupState.NeedWirelessDebug -> {
+                            if (latest.pairingPort != null || latest.connectPort != null) {
+                                enteredPairing = true
+                                AutoSetupState.NeedPairing(
+                                    pairingPort = latest.pairingPort,
+                                    connectPort = latest.connectPort,
+                                    hint = DEFAULT_PAIRING_HINT,
+                                    connectHost = latest.connectHost,
+                                    pairingHost = latest.pairingHost,
+                                )
+                            } else {
+                                cur
+                            }
                         }
-                    }
 
-                    is AutoSetupState.NeedPairing -> {
-                        val updatedPort = latest.pairingPort ?: cur.pairingPort
-                        val updatedConnectPort = latest.connectPort ?: cur.connectPort
-                        val updatedPairingHost = latest.pairingHost ?: cur.pairingHost
-                        val updatedConnectHost = latest.connectHost ?: cur.connectHost
-                        if (updatedPort != cur.pairingPort ||
-                            updatedConnectPort != cur.connectPort ||
-                            updatedPairingHost != cur.pairingHost ||
-                            updatedConnectHost != cur.connectHost
-                        ) {
-                            _state.value = cur.copy(
-                                pairingPort = updatedPort,
-                                connectPort = updatedConnectPort,
-                                pairingHost = updatedPairingHost,
-                                connectHost = updatedConnectHost,
-                            )
+                        is AutoSetupState.NeedPairing -> {
+                            val updatedPort = latest.pairingPort ?: cur.pairingPort
+                            val updatedConnectPort = latest.connectPort ?: cur.connectPort
+                            val updatedPairingHost = latest.pairingHost ?: cur.pairingHost
+                            val updatedConnectHost = latest.connectHost ?: cur.connectHost
+                            if (updatedPort != cur.pairingPort ||
+                                updatedConnectPort != cur.connectPort ||
+                                updatedPairingHost != cur.pairingHost ||
+                                updatedConnectHost != cur.connectHost
+                            ) {
+                                cur.copy(
+                                    pairingPort = updatedPort,
+                                    connectPort = updatedConnectPort,
+                                    pairingHost = updatedPairingHost,
+                                    connectHost = updatedConnectHost,
+                                )
+                            } else {
+                                cur
+                            }
                         }
-                    }
 
-                    else -> Unit
+                        else -> cur
+                    }
+                }
+                if (enteredPairing) {
+                    showPairingNotification()
+                    AdbPairingAccessibilityService.resetDebounce()
+                    AdbPairingAccessibilityService.isCaptureArmed = true
                 }
             }
         }
@@ -269,26 +336,25 @@ class ShizukuAutoSetup(context: Context) {
 
     fun startAutoSetup() {
         AdbPairingAccessibilityService.isCaptureArmed = false
-        activeJob?.cancel()
-        activeJob = scope.launch {
+        launchExclusive {
             _state.value = AutoSetupState.Checking
 
             val currentStatus = ShizukuGate.status(appContext)
             if (currentStatus == ShizukuStatus.READY) {
                 _state.value = AutoSetupState.Success(ShizukuGate.describeIdentity())
-                return@launch
+                return@launchExclusive
             }
             if (currentStatus == ShizukuStatus.NOT_AUTHORIZED) {
                 ShizukuGate.requestPermission()
                 _state.value = AutoSetupState.WaitingExternalAuth
-                return@launch
+                return@launchExclusive
             }
 
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                 _state.value = AutoSetupState.Failed(
                     "内置免装配置需要 Android 11 及以上系统，请切换下方「手动 Shizuku 引导」。",
                 )
-                return@launch
+                return@launchExclusive
             }
 
             discovery.start()
@@ -297,13 +363,12 @@ class ShizukuAutoSetup(context: Context) {
             val manager = runCatching { LocalAdbConnectionManager.getInstance(appContext) }
                 .getOrElse { t ->
                     HostLog.e("LocalAdbConnectionManager init failed", t)
-                    _state.value = AutoSetupState.Failed("初始化本机 ADB 组件失败：${t.message ?: t.javaClass.simpleName}")
-                    return@launch
+                    _state.value = AutoSetupState.Failed("初始化本机无线调试组件失败，请重启应用后重试")
+                    return@launchExclusive
                 }
 
-            val connectDeadline = System.currentTimeMillis() + DISCOVER_CONNECT_WAIT_MS
-            while (discovery.ports.value.connectPort == null && System.currentTimeMillis() < connectDeadline) {
-                delay(150L)
+            withTimeoutOrNull(DISCOVER_CONNECT_WAIT_MS) {
+                discovery.ports.first { it.connectPort != null }
             }
 
             val initialPorts = discovery.ports.value
@@ -315,16 +380,12 @@ class ShizukuAutoSetup(context: Context) {
 
             if (connectResult.success) {
                 launchEmbeddedShellService(manager)
-                return@launch
+                return@launchExclusive
             }
 
             // 等待 mDNS 发现无线调试端口，区分「未开无线调试」与「尚未配对」
-            val portWaitDeadline = System.currentTimeMillis() + 1_200L
-            while (discovery.ports.value.connectPort == null &&
-                discovery.ports.value.pairingPort == null &&
-                System.currentTimeMillis() < portWaitDeadline
-            ) {
-                delay(150L)
+            withTimeoutOrNull(1_200L) {
+                discovery.ports.first { it.connectPort != null || it.pairingPort != null }
             }
 
             val discovered = discovery.ports.value
@@ -353,6 +414,15 @@ class ShizukuAutoSetup(context: Context) {
         manualHost: String? = null,
         fromNotification: Boolean = false,
     ) {
+        submitPairingCodeWithJob(code, manualPort, manualHost, fromNotification)
+    }
+
+    internal fun submitPairingCodeWithJob(
+        code: String,
+        manualPort: Int? = null,
+        manualHost: String? = null,
+        fromNotification: Boolean = false,
+    ): Job? {
         val discoveredSnapshot = discovery.ports.value
         val parsed = parsePairingInput(
             raw = code,
@@ -372,28 +442,25 @@ class ShizukuAutoSetup(context: Context) {
                 connectHost = discoveredSnapshot.connectHost,
                 pairingHost = discoveredSnapshot.pairingHost,
             )
-            return
+            return null
         }
 
         AdbPairingAccessibilityService.isCaptureArmed = false
-        activeJob?.cancel()
-        activeJob = scope.launch {
+        return launchExclusive {
             discovery.start()
             _state.value = AutoSetupState.Pairing
             if (fromNotification) {
                 showPairingNotification(
                     statusTitle = "正在配对无线调试…",
-                    statusBody = "正在与本机验证配对码 ${parsed.code}",
+                    statusBody = "正在与本机验证无线调试配对…",
                     withReplyAction = false,
                 )
             }
 
             var port = parsed.port ?: discovery.ports.value.pairingPort
             if (port == null || port <= 0) {
-                val waitDeadline = System.currentTimeMillis() + PAIRING_PORT_WAIT_MS
-                while ((port == null || port <= 0) && System.currentTimeMillis() < waitDeadline) {
-                    delay(150L)
-                    port = discovery.ports.value.pairingPort
+                port = withTimeoutOrNull(PAIRING_PORT_WAIT_MS) {
+                    discovery.ports.first { (it.pairingPort ?: 0) > 0 }.pairingPort
                 }
             }
 
@@ -413,25 +480,26 @@ class ShizukuAutoSetup(context: Context) {
                     connectHost = curPorts.connectHost,
                     pairingHost = curPorts.pairingHost,
                 )
-                return@launch
+                return@launchExclusive
             }
 
             val manager = runCatching { LocalAdbConnectionManager.getInstance(appContext) }
                 .getOrElse { t ->
-                    val msg = "初始化 ADB 失败：${t.message ?: t.javaClass.simpleName}"
+                    HostLog.e("LocalAdbConnectionManager init failed during pairing", t)
+                    val msg = "初始化本机无线调试组件失败，请重试"
                     if (fromNotification) {
                         showPairingNotification(statusTitle = "配对失败", statusBody = msg, withReplyAction = true)
                     }
                     _state.value = AutoSetupState.Failed(msg)
-                    return@launch
+                    return@launchExclusive
                 }
 
             val host = parsed.host ?: discovery.ports.value.pairingHost ?: "127.0.0.1"
             val pairResult = manager.pairLocalDetailed(host, port, parsed.code)
 
             if (!pairResult.success) {
-                val detail = pairResult.error?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                val msg = "无线调试配对失败$detail，请确认配对码未过期且端口正确后重试。"
+                HostLog.w("Wireless ADB pair failed: ${pairResult.error}")
+                val msg = "无线调试配对未通过，请确认 6 位配对码未过期且端口正确后重试。"
                 if (fromNotification) {
                     showPairingNotification(statusTitle = "配对失败，请重试", statusBody = msg, withReplyAction = true)
                 }
@@ -446,7 +514,7 @@ class ShizukuAutoSetup(context: Context) {
                     connectHost = curPorts.connectHost,
                     pairingHost = curPorts.pairingHost,
                 )
-                return@launch
+                return@launchExclusive
             }
 
             if (fromNotification) {
@@ -460,13 +528,13 @@ class ShizukuAutoSetup(context: Context) {
 
             val connectResult = connectAfterPairing(manager)
             if (!connectResult.success) {
-                val detail = connectResult.error?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                val msg = "配对已成功，但连接本机 ADB 失败$detail。请确认无线调试保持开启后点击重试。"
+                HostLog.w("Wireless ADB connect after pair failed: ${connectResult.error}")
+                val msg = "配对已成功，但连接本机无线调试失败。请确认无线调试保持开启后点击重试。"
                 if (fromNotification) {
                     showPairingNotification(statusTitle = "连接失败", statusBody = msg, withReplyAction = false)
                 }
                 _state.value = AutoSetupState.Failed(msg)
-                return@launch
+                return@launchExclusive
             }
 
             cancelPairingNotification()
@@ -480,9 +548,8 @@ class ShizukuAutoSetup(context: Context) {
         for (attempt in 0 until POST_PAIR_CONNECT_ATTEMPTS) {
             if (attempt > 0) {
                 discovery.restart()
-                val deadline = System.currentTimeMillis() + 1_500L
-                while (discovery.ports.value.connectPort == null && System.currentTimeMillis() < deadline) {
-                    delay(150L)
+                withTimeoutOrNull(1_500L) {
+                    discovery.ports.first { it.connectPort != null }
                 }
             }
             val portsNow = discovery.ports.value
@@ -500,55 +567,62 @@ class ShizukuAutoSetup(context: Context) {
     private suspend fun launchEmbeddedShellService(manager: LocalAdbConnectionManager) {
         _state.value = AutoSetupState.StartingService
         val token = EmbeddedShellBridge.prepareLaunchToken()
-        val pkg = appContext.packageName
-        val authority = "$pkg.embedded_shell"
-        val appInfo = appContext.applicationInfo
-        val apkPaths = buildList {
-            appInfo.sourceDir?.let(::add)
-            appInfo.splitSourceDirs?.forEach(::add)
-        }
-        val mainClass = EmbeddedShellMain::class.java.name
-        val userId = Process.myUserHandle().hashCode()
-        val logPath = "/data/local/tmp/onestep_shell.log"
-
-        val cmd = buildLaunchEmbeddedShellCommand(
-            apkPaths = apkPaths,
-            nativeLibDir = appInfo.nativeLibraryDir,
-            mainClass = mainClass,
-            pkg = pkg,
-            authority = authority,
-            token = token,
-            userId = userId,
-            logPath = logPath,
-        )
-        runCatching {
-            manager.execShellCommand(cmd)
-        }.onFailure { t ->
-            HostLog.w("execShellCommand(launch) threw: ${t.message}")
-        }
-
-        val deadline = System.currentTimeMillis() + SHELL_READY_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadline) {
-            if (EmbeddedShellBridge.isAlive()) {
-                manager.disconnectQuietly()
-                discovery.stop()
-                cancelPairingNotification()
-                _state.value = AutoSetupState.Success("内置无线调试（免 Shizuku）")
-                bringAppToForeground()
-                return
+        try {
+            val pkg = appContext.packageName
+            val authority = "$pkg.embedded_shell"
+            val appInfo = appContext.applicationInfo
+            val apkPaths = buildList {
+                appInfo.sourceDir?.let(::add)
+                appInfo.splitSourceDirs?.forEach(::add)
             }
-            delay(200L)
-        }
+            val mainClass = EmbeddedShellMain::class.java.name
+            val userId = Process.myUid() / 100_000
+            val logPath = "/data/local/tmp/onestep_shell.log"
 
-        val logTail = runCatching {
-            manager.execShellCommand("tail -n 12 $logPath 2>/dev/null").trim()
-        }.getOrDefault("")
-        manager.disconnectQuietly()
-        if (logTail.isNotBlank()) {
-            HostLog.w("onestep_shell.log tail: $logTail")
+            val cmd = buildLaunchEmbeddedShellCommand(
+                apkPaths = apkPaths,
+                nativeLibDir = appInfo.nativeLibraryDir,
+                mainClass = mainClass,
+                pkg = pkg,
+                authority = authority,
+                token = token,
+                userId = userId,
+                logPath = logPath,
+            )
+            try {
+                manager.execShellCommand(cmd)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                HostLog.w("execShellCommand(launch) threw: ${t.message}")
+            }
+
+            val deadline = SystemClock.elapsedRealtime() + SHELL_READY_TIMEOUT_MS
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (EmbeddedShellBridge.isAlive()) {
+                    manager.disconnectQuietly()
+                    discovery.stop()
+                    cancelPairingNotification()
+                    _state.value = AutoSetupState.Success("内置无线调试（免 Shizuku）")
+                    bringAppToForeground()
+                    return
+                }
+                delay(200L)
+            }
+
+            val logTail = try {
+                manager.execShellCommand("tail -n 12 ${ShellCommandSecurity.shellSingleQuote(logPath)} 2>/dev/null").trim()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                ""
+            }
+            manager.disconnectQuietly()
+            if (logTail.isNotBlank()) {
+                HostLog.w("onestep_shell.log tail: $logTail")
+            }
+            _state.value = AutoSetupState.Failed("启动内置托管服务超时，请确认无线调试保持开启后重试（详情已记入诊断日志）")
+        } finally {
+            EmbeddedShellBridge.invalidatePendingToken(token)
         }
-        val detail = if (logTail.isNotBlank()) "：$logTail" else ""
-        _state.value = AutoSetupState.Failed("启动内置托管服务超时$detail")
     }
 
     private fun bringAppToForeground() {
@@ -586,12 +660,14 @@ class ShizukuAutoSetup(context: Context) {
         nm.createNotificationChannel(channel)
 
         val builder = NotificationCompat.Builder(appContext, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_stat_onestep)
             .setContentTitle(statusTitle)
             .setContentText(statusBody)
             .setStyle(NotificationCompat.BigTextStyle().bigText(statusBody))
             .setAutoCancel(!withReplyAction)
             .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setLocalOnly(true)
 
         if (withReplyAction) {
             val remoteInput = RemoteInput.Builder(AdbPairingReplyReceiver.KEY_PAIRING_CODE)
@@ -600,6 +676,7 @@ class ShizukuAutoSetup(context: Context) {
 
             val replyIntent = Intent(appContext, AdbPairingReplyReceiver::class.java).apply {
                 action = AdbPairingReplyReceiver.ACTION_PAIRING_REPLY
+                `package` = appContext.packageName
             }
             val replyPendingIntent = PendingIntent.getBroadcast(
                 appContext,
@@ -625,22 +702,28 @@ class ShizukuAutoSetup(context: Context) {
     }
 
     fun reset() {
-        activeJob?.cancel()
+        synchronized(jobLock) {
+            activeJob?.cancel()
+            activeJob = null
+        }
         AdbPairingAccessibilityService.disarmAll()
         cancelPairingNotification()
         _state.value = AutoSetupState.Idle
     }
 
     fun close() {
-        activeJob?.cancel()
+        synchronized(jobLock) {
+            activeJob?.cancel()
+            activeJob = null
+        }
         AdbPairingAccessibilityService.disarmAll()
         if (AdbPairingAccessibilityService.onPairingDetected === a11yPairingCallback) {
             AdbPairingAccessibilityService.onPairingDetected = null
         }
-        discovery.stop()
+        discovery.close()
         cancelPairingNotification()
-        if (AdbPairingReplyReceiver.activeCallback === replyCallback) {
-            AdbPairingReplyReceiver.activeCallback = null
+        if (AdbPairingReplyReceiver.activeSubmitHandler === replySubmitHandler) {
+            AdbPairingReplyReceiver.activeSubmitHandler = null
         }
         scope.cancel()
     }
@@ -694,15 +777,35 @@ internal fun buildLaunchEmbeddedShellCommand(
     userId: Int,
     logPath: String,
 ): String {
+    require(ShellCommandSecurity.isSafeIdentifier(mainClass)) { "Invalid mainClass" }
+    require(ShellCommandSecurity.isValidPackageName(pkg)) { "Invalid packageName" }
+    require(ShellCommandSecurity.isSafeIdentifier(authority)) { "Invalid authority" }
+    require(ShellCommandSecurity.isSafeIdentifier(token)) { "Invalid token" }
+    val safeUserId = userId.coerceAtLeast(0)
+
     val classpath = apkPaths.filter { it.isNotBlank() }.distinct().joinToString(":")
-    val libProp = nativeLibDir?.takeIf { it.isNotBlank() }?.let { "-Djava.library.path='$it' " }.orEmpty()
+    val qClasspath = ShellCommandSecurity.shellSingleQuote(classpath)
+    val libProp = nativeLibDir?.takeIf { it.isNotBlank() }
+        ?.let { "-Djava.library.path=${ShellCommandSecurity.shellSingleQuote(it)} " }
+        .orEmpty()
     val pidPath = if (logPath.endsWith(".log")) "${logPath.removeSuffix(".log")}.pid" else "$logPath.pid"
-    val appProc = "app_process ${libProp}/system/bin $mainClass '$pkg' '$authority' '$token' '$userId' >'$logPath' 2>&1 </dev/null"
-    return "if [ -f '$pidPath' ]; then kill \$(cat '$pidPath') >/dev/null 2>&1 || true; rm -f '$pidPath'; fi; " +
-        "rm -f '$logPath'; " +
-        "export CLASSPATH='$classpath'; " +
-        "if command -v setsid >/dev/null 2>&1; then (setsid $appProc & echo \$! >'$pidPath'); " +
-        "else (nohup $appProc & echo \$! >'$pidPath'); fi; " +
+    val qPidPath = ShellCommandSecurity.shellSingleQuote(pidPath)
+    val qLogPath = ShellCommandSecurity.shellSingleQuote(logPath)
+    val qPkg = ShellCommandSecurity.shellSingleQuote(pkg)
+    val qAuthority = ShellCommandSecurity.shellSingleQuote(authority)
+    val qToken = ShellCommandSecurity.shellSingleQuote(token)
+    val qUserId = ShellCommandSecurity.shellSingleQuote(safeUserId.toString())
+
+    val appProc = "app_process ${libProp}/system/bin $mainClass $qPkg $qAuthority $qToken $qUserId >$qLogPath 2>&1 </dev/null"
+    return "if [ -f $qPidPath ] && [ ! -L $qPidPath ]; then " +
+        "old_pid=\$(tr -cd '0-9' < $qPidPath); " +
+        "if [ -n \"\$old_pid\" ] && grep -q 'EmbeddedShellMain' \"/proc/\$old_pid/cmdline\" 2>/dev/null; then kill \"\$old_pid\" >/dev/null 2>&1 || true; fi; " +
+        "rm -f $qPidPath; fi; " +
+        "if [ -L $qLogPath ] || [ -f $qLogPath ]; then rm -f $qLogPath; fi; " +
+        "if [ -L $qPidPath ]; then rm -f $qPidPath; fi; " +
+        "export CLASSPATH=$qClasspath; " +
+        "if command -v setsid >/dev/null 2>&1; then (setsid $appProc & echo \$! >$qPidPath); " +
+        "else (nohup $appProc & echo \$! >$qPidPath); fi; " +
         "sleep 1"
 }
 

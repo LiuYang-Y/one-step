@@ -1,9 +1,16 @@
 package com.qingke.desk.hosting
 
 import android.content.Context
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 
 /**
@@ -20,6 +27,9 @@ import rikka.shizuku.Shizuku
 class ShizukuStatusMonitor(context: Context) {
 
     private val appContext = context.applicationContext
+    private val started = AtomicBoolean(false)
+    private val scopeLock = Any()
+    private var monitorScope: CoroutineScope? = null
 
     private val _state = MutableStateFlow(
         if (EmbeddedShellBridge.isAlive()) ShizukuStatus.READY else ShizukuStatus.NOT_RUNNING,
@@ -49,24 +59,41 @@ class ShizukuStatusMonitor(context: Context) {
         refresh()
     }
 
+    private fun activeScope(): CoroutineScope = synchronized(scopeLock) {
+        monitorScope ?: CoroutineScope(
+            SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, t ->
+                HostLog.w("ShizukuStatusMonitor refresh error: ${t.javaClass.simpleName}")
+            },
+        ).also { monitorScope = it }
+    }
+
     fun start() {
+        if (!started.compareAndSet(false, true)) return
+        activeScope()
         Shizuku.addRequestPermissionResultListener(listener)
         Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
         Shizuku.addBinderDeadListener(binderDeadListener)
         EmbeddedShellBridge.addListener(embeddedListener)
-        Thread({ refresh() }, "shizuku-status-init").start()
+        refresh()
     }
 
     fun stop() {
+        if (!started.compareAndSet(true, false)) return
         Shizuku.removeRequestPermissionResultListener(listener)
         Shizuku.removeBinderReceivedListener(binderReceivedListener)
         Shizuku.removeBinderDeadListener(binderDeadListener)
         EmbeddedShellBridge.removeListener(embeddedListener)
+        synchronized(scopeLock) {
+            monitorScope?.cancel()
+            monitorScope = null
+        }
     }
 
-    /** 重新现查一次。回到前台、点「重新检测」、授权结果回来都要调它。 */
+    /** 重新现查一次（异步切 IO 避免主线程 Binder IPC 卡顿）。回到前台、点「重新检测」、授权结果回来都要调它。 */
     fun refresh() {
-        _state.value = ShizukuGate.status(appContext)
+        activeScope().launch {
+            _state.value = ShizukuGate.status(appContext)
+        }
     }
 
     /**

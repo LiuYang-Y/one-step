@@ -43,4 +43,105 @@ class DisplayTopActivityParserTest {
         assertEquals(0, state.taskSize)
         assertFalse(state.hasVisibleTask)
     }
+
+    @Test
+    fun supportsSecondaryUsersAndMultiDigitDisplayIds() {
+        val dumpsys = """
+            Display #10 (activities from top to bottom):
+              * Task{t10 #10 type=standard sz=1 visible=true}
+                topResumedActivity=ActivityRecord{aaa u10 com.work.app/.HomeActivity t10}
+            Display #102 (activities from top to bottom):
+              * Task{t102 #102 type=standard sz=3 visible=true}
+                mResumedActivity: ActivityRecord{bbb u999 com.tencent.mm/.ui.LauncherUI t102}
+        """.trimIndent()
+
+        val state10 = parseDisplayTopActivityState(dumpsys, 10)
+        assertEquals("com.work.app/.HomeActivity", state10.topActivity)
+        assertEquals(1, state10.taskSize)
+        assertTrue(state10.hasVisibleTask)
+
+        val state102 = parseDisplayTopActivityState(dumpsys, 102)
+        assertEquals("com.tencent.mm/.ui.LauncherUI", state102.topActivity)
+        assertEquals(3, state102.taskSize)
+        assertTrue(state102.hasVisibleTask)
+    }
+
+    @Test
+    fun parsesColorOsResumedActivityAndFocusedAppFormats() {
+        val dumpsys = """
+            Display #21 (activities from top to bottom):
+              * Task{d21 #210 type=standard sz=1 visible=true}
+                ResumedActivity: ActivityRecord{ccc u0 com.ss.android.ugc.aweme/.splash.SplashActivity t210}
+            Display #22 (activities from top to bottom):
+              * Task{d22 #220 type=standard sz=1 visible=true}
+              mFocusedApp=ActivityRecord{ddd u0 com.phoenix.read/.MainActivity t220}
+        """.trimIndent()
+
+        val state21 = parseDisplayTopActivityState(dumpsys, 21)
+        assertEquals("com.ss.android.ugc.aweme/.splash.SplashActivity", state21.topActivity)
+        assertEquals(1, state21.taskSize)
+        assertTrue(state21.hasVisibleTask)
+
+        val state22 = parseDisplayTopActivityState(dumpsys, 22)
+        assertEquals("com.phoenix.read/.MainActivity", state22.topActivity)
+        assertEquals(1, state22.taskSize)
+        assertTrue(state22.hasVisibleTask)
+    }
+
+    @Test
+    fun evaluateConsecutiveRootBackDecisionExitsOnSecondBackWithinWindow() {
+        val root = "com.ss.android.ugc.aweme/.splash.SplashActivity"
+        // 首次在首页按返回：不退出，计数置 1
+        assertEquals(
+            false to 1,
+            evaluateConsecutiveRootBackDecision(
+                taskSize = 1,
+                lastBackTopActivity = null,
+                currentTopActivity = root,
+                elapsedSinceLastBackMs = 0L,
+                previousRootBackCount = 0,
+            ),
+        )
+        // 3.5 秒内第二次仍在首页按返回：立即触发退出
+        assertEquals(
+            true to 0,
+            evaluateConsecutiveRootBackDecision(
+                taskSize = 1,
+                lastBackTopActivity = root,
+                currentTopActivity = root,
+                elapsedSinceLastBackMs = 900L,
+                previousRootBackCount = 1,
+            ),
+        )
+        // 超过 3.5 秒窗口：重新计数，不误退
+        assertEquals(
+            false to 1,
+            evaluateConsecutiveRootBackDecision(
+                taskSize = 1,
+                lastBackTopActivity = root,
+                currentTopActivity = root,
+                elapsedSinceLastBackMs = 4000L,
+                previousRootBackCount = 1,
+            ),
+        )
+        // 从二级页面退回首页：页面变化，不误退，计数置 1
+        assertEquals(
+            false to 1,
+            evaluateConsecutiveRootBackDecision(
+                taskSize = 1,
+                lastBackTopActivity = "com.ss.android.ugc.aweme/.detail.DetailActivity",
+                currentTopActivity = root,
+                elapsedSinceLastBackMs = 500L,
+                previousRootBackCount = 1,
+            ),
+        )
+    }
+
+    @Test
+    fun extraWindowingModeFlagForPackageAppliesMultiWindowToWeChatOnAndroid11Plus() {
+        assertEquals(" --windowingMode 6", extraWindowingModeFlagForPackage("com.tencent.mm", 35))
+        assertEquals(" --windowingMode 6", extraWindowingModeFlagForPackage("com.tencent.mm", 30))
+        assertEquals("", extraWindowingModeFlagForPackage("com.tencent.mm", 29))
+        assertEquals("", extraWindowingModeFlagForPackage("com.ss.android.ugc.aweme", 35))
+    }
 }

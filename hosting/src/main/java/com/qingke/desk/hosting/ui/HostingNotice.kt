@@ -7,15 +7,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -23,11 +25,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -38,18 +46,19 @@ import androidx.compose.ui.unit.sp
  * 黑屏不给解释是这个模块最容易犯的错 —— 虚拟屏这条链路上有太多环节可能被系统拒绝，
  * 而拒绝是静默的（不抛异常，只是画面不出现）。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HostingNotice(
     title: String,
     /** 每一步都写成"用户能照着做的动作"，不写原理。 */
     steps: List<String>,
+    modifier: Modifier = Modifier,
     /** 需要提醒但不属于操作步骤的话（例如重启后要重新激活）。 */
     note: String? = null,
     primaryAction: String? = null,
     onPrimaryAction: (() -> Unit)? = null,
     secondaryAction: String? = null,
     onSecondaryAction: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
 ) {
     val hasActions = primaryAction != null || secondaryAction != null
 
@@ -61,7 +70,8 @@ fun HostingNotice(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.background)
+            .safeDrawingPadding(),
         contentAlignment = Alignment.Center,
     ) {
         val maxCardHeight = maxHeight * 0.94f
@@ -90,6 +100,7 @@ fun HostingNotice(
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Spacer(modifier = Modifier.height(12.dp))
 
@@ -132,9 +143,10 @@ fun HostingNotice(
 
                 if (hasActions) {
                     Spacer(modifier = Modifier.height(14.dp))
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (secondaryAction != null && onSecondaryAction != null) {
                             OutlinedButton(onClick = onSecondaryAction) {
@@ -195,13 +207,39 @@ fun HostingControls(
 private fun HostingChip(text: String, onClick: () -> Unit) {
     Surface(
         modifier = Modifier
-            .size(width = 64.dp, height = 40.dp),
+            .widthIn(min = 64.dp)
+            .heightIn(min = 44.dp)
+            .semantics { role = Role.Button },
         shape = RoundedCornerShape(12.dp),
-        color = Color.Black.copy(alpha = 0.45f),
+        color = Color.Black.copy(alpha = 0.55f),
         onClick = onClick,
     ) {
-        Box(contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
             Text(text = text, fontSize = 14.sp, color = Color.White)
         }
+    }
+}
+
+@Preview(name = "Phone Portrait", widthDp = 390, heightDp = 844, showBackground = true)
+@Preview(name = "Compact Landscape Large Font", widthDp = 640, heightDp = 360, fontScale = 1.4f, showBackground = true)
+@Composable
+private fun HostingNoticePreview() {
+    MaterialTheme(colorScheme = darkColorScheme()) {
+        HostingNotice(
+            title = "Shizuku 未运行",
+            steps = listOf(
+                "到 设置 → 开发者选项 → 无线调试，把开关打开。",
+                "打开 Shizuku 应用点「启动」。",
+                "回到本应用点「重新检测」。",
+            ),
+            note = "重启手机后无线调试会关闭，需要重新激活。",
+            primaryAction = "打开 Shizuku",
+            onPrimaryAction = {},
+            secondaryAction = "重新检测",
+            onSecondaryAction = {},
+        )
     }
 }

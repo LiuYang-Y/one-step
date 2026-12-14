@@ -56,8 +56,17 @@ class ShellPort(
         .daemon(false)
         // 进程名后缀，方便 `ps` 里一眼认出来是哪个服务
         .processNameSuffix("host-shell")
-        // 扩展组合键注入后递增版本
-        .version(12)
+        // 升级：修复同方向 resizeVirtualDisplay 误触发 surface=null 瞬断导致 Android 15 副屏根图层卡 hidden 黑屏
+        .version(23)
+
+    @Volatile
+    var onDisplayRootExited: ((displayId: Int, reason: String) -> Unit)? = null
+
+    private val eventCallback = object : IHostShellEventCallback.Stub() {
+        override fun onDisplayRootExited(displayId: Int, reason: String?) {
+            onDisplayRootExited?.invoke(displayId, reason.orEmpty())
+        }
+    }
 
     @Volatile
     private var shell: IHostShell? = null
@@ -65,6 +74,10 @@ class ShellPort(
     @Volatile
     private var connection: ServiceConnection? = null
     private val bindMutex = Mutex()
+    private val touchDispatchQueue = TouchDispatchQueue(
+        threadName = "onestep-touch-dispatch",
+        onDispatch = ::dispatchQueuedTouch,
+    )
 
     val isBound: Boolean
         get() = shell?.asBinder()?.isBinderAlive == true
@@ -83,9 +96,42 @@ class ShellPort(
         }
     }
 
+    private inline fun <T> runCatchingNonCancellation(block: () -> T): Result<T> {
+        return try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private fun redactCommandForLog(command: String): String {
+        val tokens = command.trim().split(WHITESPACE_REGEX)
+        if (tokens.isEmpty()) return "<empty>"
+        return tokens.take(2).joinToString(" ").take(64)
+    }
+
+    private fun configureRemoteShell(target: IHostShell) {
+        runCatching { target.setHostAppPackage(hostPackageName) }
+        runCatching { target.bindClientToken(clientAliveToken) }
+        runCatching { target.setEventCallback(eventCallback) }
+        runCatching { target.setDiagnosticLoggingEnabled(HostLog.isFileLoggingEnabled) }
+    }
+
+    private fun configureRemoteShellAsync(target: IHostShell) {
+        Thread(
+            { configureRemoteShell(target) },
+            "host-shell-init-sync",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     suspend fun dumpDiagnosticLog(): String? = withContext(Dispatchers.IO) {
         val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return@withContext null
-        runCatching { target.dumpDiagnosticLog() }.getOrNull()
+        runCatchingNonCancellation { target.dumpDiagnosticLog() }.getOrNull()
     }
 
     suspend fun execBounded(command: String, maxOutputBytes: Int = 150_000): ShellResult = withContext(Dispatchers.IO) {
@@ -103,7 +149,7 @@ class ShellPort(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            HostLog.e("execBounded failed: $command", t)
+            HostLog.e("execBounded failed: ${redactCommandForLog(command)}", t)
             return@withContext ShellResult(-1, "", "execBounded failed: ${t.javaClass.simpleName}: ${t.message}")
         }
 
@@ -134,7 +180,7 @@ class ShellPort(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            HostLog.e("exec failed: $command", t)
+            HostLog.e("exec failed: ${redactCommandForLog(command)}", t)
             return@withContext ShellResult(-1, "", "exec failed: ${t.javaClass.simpleName}: ${t.message}")
         }
 
@@ -159,8 +205,8 @@ class ShellPort(
         densityDpi: Int,
         surface: Surface,
     ): Int = withContext(Dispatchers.IO) {
-        val target = runCatching { ensureBound() }.getOrNull() ?: return@withContext Display.INVALID_DISPLAY
-        runCatching {
+        val target = runCatchingNonCancellation { ensureBound() }.getOrNull() ?: return@withContext Display.INVALID_DISPLAY
+        runCatchingNonCancellation {
             target.createVirtualDisplay(name, width, height, densityDpi, surface)
         }.onFailure { t ->
             HostLog.w("shell createVirtualDisplay($name) failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -174,9 +220,9 @@ class ShellPort(
         densityDpi: Int,
     ): Boolean = withContext(Dispatchers.IO) {
         val target = shell?.takeIf { it.asBinder().isBinderAlive }
-            ?: runCatching { ensureBound() }.getOrNull()
+            ?: runCatchingNonCancellation { ensureBound() }.getOrNull()
             ?: return@withContext false
-        runCatching {
+        runCatchingNonCancellation {
             target.resizeVirtualDisplay(displayId, width, height, densityDpi)
         }.onFailure { t ->
             HostLog.w("shell resizeVirtualDisplay($displayId) failed: ${t.javaClass.simpleName}")
@@ -185,18 +231,65 @@ class ShellPort(
 
     suspend fun setVirtualDisplaySurface(displayId: Int, surface: Surface?): Boolean = withContext(Dispatchers.IO) {
         val target = shell?.takeIf { it.asBinder().isBinderAlive }
-            ?: runCatching { ensureBound() }.getOrNull()
+            ?: runCatchingNonCancellation { ensureBound() }.getOrNull()
             ?: return@withContext false
-        runCatching {
+        runCatchingNonCancellation {
             target.setVirtualDisplaySurface(displayId, surface)
         }.onFailure { t ->
             HostLog.w("shell setVirtualDisplaySurface($displayId) failed: ${t.javaClass.simpleName}")
         }.getOrDefault(false)
     }
 
+    suspend fun refreshVirtualDisplaySurface(displayId: Int): Boolean = withContext(Dispatchers.IO) {
+        if (displayId <= Display.DEFAULT_DISPLAY) return@withContext false
+        val target = shell?.takeIf { it.asBinder().isBinderAlive }
+            ?: runCatchingNonCancellation { ensureBound() }.getOrNull()
+            ?: return@withContext false
+        runCatchingNonCancellation {
+            target.refreshVirtualDisplaySurface(displayId)
+        }.onFailure { t ->
+            HostLog.w("shell refreshVirtualDisplaySurface($displayId) failed: ${t.javaClass.simpleName}")
+        }.getOrDefault(false)
+    }
+
+    suspend fun reclaimPackageToDisplay(
+        packageName: String,
+        userId: Int,
+        targetDisplayId: Int,
+    ): Int = withContext(Dispatchers.IO) {
+        if (packageName.isBlank() || targetDisplayId <= Display.DEFAULT_DISPLAY) {
+            return@withContext RECLAIM_NOT_FOUND
+        }
+        val target = shell?.takeIf { it.asBinder().isBinderAlive }
+            ?: runCatchingNonCancellation { ensureBound() }.getOrNull()
+            ?: return@withContext RECLAIM_NOT_FOUND
+        runCatchingNonCancellation {
+            target.reclaimPackageToDisplay(packageName, userId, targetDisplayId)
+        }.onFailure { t ->
+            HostLog.w("shell reclaimPackageToDisplay($packageName@u$userId -> $targetDisplayId) failed: ${t.javaClass.simpleName}")
+        }.getOrDefault(RECLAIM_NOT_FOUND)
+    }
+
+    suspend fun ejectDisplayTasksToDefault(
+        sourceDisplayId: Int,
+        packageName: String,
+        userId: Int,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (sourceDisplayId <= Display.DEFAULT_DISPLAY) return@withContext false
+        val target = shell?.takeIf { it.asBinder().isBinderAlive }
+            ?: runCatchingNonCancellation { ensureBound() }.getOrNull()
+            ?: return@withContext false
+        runCatchingNonCancellation {
+            target.ejectDisplayTasksToDefault(sourceDisplayId, packageName, userId)
+        }.onFailure { t ->
+            HostLog.w("shell ejectDisplayTasksToDefault(d=$sourceDisplayId, $packageName@u$userId) failed: ${t.javaClass.simpleName}")
+        }.getOrDefault(false)
+    }
+
     suspend fun releaseVirtualDisplay(displayId: Int) = withContext(Dispatchers.IO) {
+        touchDispatchQueue.clearDisplay(displayId)
         val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return@withContext
-        runCatching {
+        runCatchingNonCancellation {
             target.releaseVirtualDisplay(displayId)
         }.onFailure { t ->
             HostLog.w("shell releaseVirtualDisplay($displayId) failed: ${t.javaClass.simpleName}")
@@ -206,18 +299,45 @@ class ShellPort(
     suspend fun setHostedPackageDisplay(packageName: String, displayId: Int) = withContext(Dispatchers.IO) {
         if (packageName.isBlank()) return@withContext
         val target = shell?.takeIf { it.asBinder().isBinderAlive }
-            ?: runCatching { ensureBound() }.getOrNull()
+            ?: runCatchingNonCancellation { ensureBound() }.getOrNull()
             ?: return@withContext
-        runCatching {
+        runCatchingNonCancellation {
             target.setHostedPackageDisplay(packageName, displayId)
         }.onFailure { t ->
             HostLog.w("shell setHostedPackageDisplay($packageName -> $displayId) failed: ${t.javaClass.simpleName}")
         }
     }
 
+    private fun dispatchQueuedTouch(event: QueuedTouchEvent) {
+        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return
+        runCatching {
+            if (event.isSinglePointerFastPath) {
+                target.injectTouchEvent(
+                    event.displayId,
+                    event.action,
+                    event.xs[0],
+                    event.ys[0],
+                    event.downTimeMs,
+                    event.eventTimeMs,
+                )
+            } else {
+                target.injectMultiTouchEvent(
+                    event.displayId,
+                    event.action,
+                    event.pointerCount,
+                    event.pointerIds,
+                    event.xs,
+                    event.ys,
+                    event.downTimeMs,
+                    event.eventTimeMs,
+                )
+            }
+        }
+    }
+
     /**
-     * 零协程调度开销的 oneway Binder 触摸注入 fast-path（主线程直发，无阻塞）。
-     * 若 Shizuku 用户服务尚未连接成功，返回 false 由调用方兜底。
+     * 非阻塞单线程合并队列 + oneway Binder 触摸注入 fast-path：
+     * UI 线程微秒级入队，高刷屏繁忙时自动合并旧 `ACTION_MOVE` 只发最新坐标，关键事件严格保序。
      */
     fun injectTouchFast(
         displayId: Int,
@@ -228,15 +348,12 @@ class ShellPort(
         eventTimeMs: Long,
     ): Boolean {
         if (displayId <= Display.DEFAULT_DISPLAY) return false
-        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return false
-        return runCatching {
-            target.injectTouchEvent(displayId, action, x, y, downTimeMs, eventTimeMs)
-            true
-        }.getOrDefault(false)
+        if (shell?.asBinder()?.isBinderAlive != true) return false
+        return touchDispatchQueue.enqueueSingle(displayId, action, x, y, downTimeMs, eventTimeMs)
     }
 
     /**
-     * 零协程调度开销的 oneway Binder 多指触控注入 fast-path（支持双指缩放与多点触控）。
+     * 非阻塞单线程合并队列 + oneway Binder 多指触控注入 fast-path（支持双指缩放与多点触控）。
      */
     fun injectMultiTouchFast(
         displayId: Int,
@@ -249,28 +366,25 @@ class ShellPort(
         eventTimeMs: Long,
     ): Boolean {
         if (displayId <= Display.DEFAULT_DISPLAY || pointerCount <= 0) return false
-        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return false
-        return runCatching {
-            target.injectMultiTouchEvent(
-                displayId,
-                action,
-                pointerCount,
-                pointerIds,
-                xs,
-                ys,
-                downTimeMs,
-                eventTimeMs,
-            )
-            true
-        }.getOrDefault(false)
+        if (shell?.asBinder()?.isBinderAlive != true) return false
+        return touchDispatchQueue.enqueueMulti(
+            displayId = displayId,
+            action = action,
+            pointerCount = pointerCount,
+            pointerIds = pointerIds,
+            xs = xs,
+            ys = ys,
+            downTimeMs = downTimeMs,
+            eventTimeMs = eventTimeMs,
+        )
     }
 
     suspend fun setDisplayImePolicy(displayId: Int, imePolicy: Int): Boolean = withContext(Dispatchers.IO) {
         if (displayId <= Display.DEFAULT_DISPLAY) return@withContext false
         val target = shell?.takeIf { it.asBinder().isBinderAlive }
-            ?: runCatching { ensureBound() }.getOrNull()
+            ?: runCatchingNonCancellation { ensureBound() }.getOrNull()
             ?: return@withContext false
-        runCatching {
+        runCatchingNonCancellation {
             target.setDisplayImePolicy(displayId, imePolicy)
         }.onFailure { t ->
             HostLog.w("shell setDisplayImePolicy($displayId, $imePolicy) failed: ${t.javaClass.simpleName}")
@@ -282,6 +396,23 @@ class ShellPort(
         val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return false
         return runCatching {
             target.injectKeyEvent(displayId, keyCode)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun focusVirtualDisplayFast(displayId: Int): Boolean {
+        if (displayId <= Display.DEFAULT_DISPLAY) return false
+        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return false
+        return runCatching {
+            target.focusVirtualDisplay(displayId)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun checkHostedHomeHijackFast(): Boolean {
+        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return false
+        return runCatching {
+            target.checkHostedHomeHijack()
             true
         }.getOrDefault(false)
     }
@@ -303,9 +434,9 @@ class ShellPort(
         targetPackage: String? = null,
     ): String = withContext(Dispatchers.IO) {
         val target = shell?.takeIf { it.asBinder().isBinderAlive }
-            ?: runCatching { ensureBound() }.getOrNull()
+            ?: runCatchingNonCancellation { ensureBound() }.getOrNull()
             ?: return@withContext "ERR:host-shell not bound"
-        runCatching {
+        runCatchingNonCancellation {
             target.startAudioCapture(writePipe, sampleRate, channelCount, targetUid, targetPackage) ?: "ERR:null"
         }.onFailure { t ->
             HostLog.w("shell startAudioCapture failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -314,7 +445,7 @@ class ShellPort(
 
     suspend fun stopAudioCapture() = withContext(Dispatchers.IO) {
         val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return@withContext
-        runCatching {
+        runCatchingNonCancellation {
             target.stopAudioCapture()
         }.onFailure { t ->
             HostLog.w("shell stopAudioCapture failed: ${t.javaClass.simpleName}")
@@ -329,9 +460,8 @@ class ShellPort(
         // 优先复用内置无线调试启动的 UID 2000 HostShellService
         EmbeddedShellBridge.getShell()?.let { embedded ->
             shell = embedded
-            runCatching { embedded.setHostAppPackage(hostPackageName) }
-            runCatching { embedded.bindClientToken(clientAliveToken) }
-            runCatching { embedded.setDiagnosticLoggingEnabled(HostLog.isFileLoggingEnabled) }
+            latestBoundShell = embedded
+            configureRemoteShell(embedded)
             HostLog.i("host shell bound via embedded wireless adb bridge")
             return@withLock embedded
         }
@@ -345,8 +475,12 @@ class ShellPort(
                     val bound = runCatching { IHostShell.Stub.asInterface(service) }.getOrNull()
                     if (bound != null) {
                         shell = bound
-                        HostLog.i("host shell connected")
-                        deferred.complete(bound)
+                        latestBoundShell = bound
+                        val isReconnect = !deferred.complete(bound)
+                        HostLog.i(if (isReconnect) "host shell reconnected" else "host shell connected")
+                        if (isReconnect) {
+                            configureRemoteShellAsync(bound)
+                        }
                     } else {
                         HostLog.e("host shell binder unusable")
                         deferred.completeExceptionally(IllegalStateException("binder unusable"))
@@ -355,6 +489,9 @@ class ShellPort(
 
                 override fun onServiceDisconnected(name: ComponentName?) {
                     HostLog.w("host shell disconnected")
+                    if (latestBoundShell === shell) {
+                        latestBoundShell = null
+                    }
                     shell = null
                 }
             }
@@ -373,9 +510,7 @@ class ShellPort(
                 throw t
             }
         }
-        runCatching { boundService.setHostAppPackage(hostPackageName) }
-        runCatching { boundService.bindClientToken(clientAliveToken) }
-        runCatching { boundService.setDiagnosticLoggingEnabled(HostLog.isFileLoggingEnabled) }
+        configureRemoteShell(boundService)
         boundService
     }
 
@@ -384,9 +519,14 @@ class ShellPort(
         displayIds: Collection<Int>,
         hostedPackages: Collection<String>,
     ) {
+        onDisplayRootExited = null
+        touchDispatchQueue.shutdown()
         val conn = connection
         val target = shell
         connection = null
+        if (latestBoundShell === target) {
+            latestBoundShell = null
+        }
         shell = null
         if (conn == null && target == null) return
 
@@ -396,6 +536,7 @@ class ShellPort(
         Thread(
             {
                 if (target != null && runCatching { target.asBinder().isBinderAlive }.getOrDefault(false)) {
+                    runCatching { target.setEventCallback(null) }
                     for (pkg in pkgsSnapshot) {
                         runCatching { target.setHostedPackageDisplay(pkg, Display.INVALID_DISPLAY) }
                     }
@@ -420,7 +561,19 @@ class ShellPort(
         releaseDisplaysAndClose(emptyList(), emptyList())
     }
 
-    private companion object {
-        const val BIND_TIMEOUT_MS = 15_000L
+    companion object {
+        private const val BIND_TIMEOUT_MS = 15_000L
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        @Volatile
+        private var latestBoundShell: IHostShell? = null
+
+        /** 获取进程内任意存活的 [IHostShell]（兼容内置无线调试、Root 与标准 Shizuku UserService）。 */
+        fun getActiveShell(): IHostShell? {
+            EmbeddedShellBridge.getShell()?.let { return it }
+            return latestBoundShell?.takeIf {
+                runCatching { it.asBinder().isBinderAlive && it.asBinder().pingBinder() }.getOrDefault(false)
+            }
+        }
     }
 }

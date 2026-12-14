@@ -1,6 +1,7 @@
 package com.qingke.desk.hosting
 
 import com.qingke.desk.hosting.ui.computeSlotTextureProjection
+import com.qingke.desk.hosting.ui.mapViewPointToVirtualDisplay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -36,22 +37,6 @@ class OneStepSlotModelsTest {
         )
         assertEquals(1800, tiny.logicalWidth)
         assertEquals(360, tiny.logicalHeight)
-    }
-
-    @Test
-    fun bottomAnchorsOneToOneWhenHeightShrunkByIme() {
-        val proj = computeSlotTextureProjection(
-            viewWidth = 1264f,
-            viewHeight = 1480f,
-            bufferWidth = 1264,
-            bufferHeight = 2056,
-            centerCrop = false,
-            bottomAnchorWhenHeightShrunk = true,
-        )
-        assertTrue(proj.bottomAnchored)
-        assertEquals(1f, proj.scaleX, 0.0001f)
-        assertEquals(0f, proj.translateX, 0.0001f)
-        assertEquals(1480f - 2056f, proj.translateY, 0.0001f)
     }
 
     @Test
@@ -124,11 +109,37 @@ class OneStepSlotModelsTest {
     }
 
     @Test
-    fun shouldRebindSurfaceOnResizeDetectsOrientationFlipAndLargeDelta() {
+    fun shouldRebindSurfaceOnResizeDetectsOrientationFlipOnly() {
         assertTrue(shouldRebindSurfaceOnResize(2232, 1402, 754, 1748))
         assertTrue(shouldRebindSurfaceOnResize(754, 1748, 2232, 1402))
-        assertTrue(shouldRebindSurfaceOnResize(2560, 1246, 2560, 1600))
+        // 同方向伸缩（如顶部播放区展开/收起导致高度变化）不再解绑 Surface，避免 OFF->ON 竞态黑屏
+        assertFalse(shouldRebindSurfaceOnResize(948, 2500, 948, 1824))
+        assertFalse(shouldRebindSurfaceOnResize(2560, 1246, 2560, 1600))
         assertFalse(shouldRebindSurfaceOnResize(2232, 1402, 2240, 1410))
         assertFalse(shouldRebindSurfaceOnResize(0, 0, 2232, 1402))
+    }
+
+    @Test
+    fun computeSlotTextureProjectionAndTouchMappingHandleFitCenter() {
+        val proj = computeSlotTextureProjection(
+            viewWidth = 1264f,
+            viewHeight = 1400f,
+            bufferWidth = 1116,
+            bufferHeight = 2454,
+            centerCrop = false,
+        )
+        assertEquals(1f, proj.scaleY, 0.0001f)
+        assertTrue(proj.scaleX < 1f)
+
+        val (cx, cy) = mapViewPointToVirtualDisplay(
+            vx = 632f,
+            vy = 700f,
+            viewWidth = 1264f,
+            viewHeight = 1400f,
+            bufferWidth = 1116,
+            bufferHeight = 2454,
+        )
+        assertEquals(558f, cx, 0.5f)
+        assertEquals(1227f, cy, 0.5f)
     }
 }

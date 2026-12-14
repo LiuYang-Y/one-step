@@ -8,6 +8,7 @@ package com.qingke.desk.hosting;
 
 import android.os.ParcelFileDescriptor;
 import android.view.Surface;
+import com.qingke.desk.hosting.IHostShellEventCallback;
 
 interface IHostShell {
 
@@ -117,4 +118,29 @@ interface IHostShell {
 
     /** 执行有界输出上限的 shell 命令（防止 dumpsys / logcat 触发 Binder 1MB 上限）。 */
     String[] execBounded(String command, int maxOutputBytes);
+
+    /**
+     * 检查目标虚拟屏是否已有活跃任务；若虚拟屏已空且宿主位于 Display #0 前台，
+     * 则将 Display #0 上匹配 packageName 与 userId 的任务无感迁回目标虚拟屏。
+     * 返回：-1 = 宿主不在前台，0 = 未找到任务，1 = 已在目标虚拟屏中，2 = 已从主屏迁回。
+     */
+    int reclaimPackageToDisplay(String packageName, int userId, int targetDisplayId);
+
+    /** 安全解绑并重绑指定虚拟屏当前 Surface（setSurface(null) -> setSurface(cur)），修复锁屏/后台返回后渲染管线失步。 */
+    boolean refreshVirtualDisplaySurface(int displayId);
+
+    /** 注册宿主事件回调（虚拟屏根页面返回退出等实时推送）。 */
+    void setEventCallback(IHostShellEventCallback callback);
+
+    /** 主动将系统焦点切至指定虚拟屏，确保侧滑返回与键盘输入精准命中当前活跃主窗。 */
+    oneway void focusVirtualDisplay(int displayId);
+
+    /** 宿主 Activity 失去前台（onPause）时触发一次系统日志校验，防止虚拟屏应用（如抖音/红果）劫持桌面。 */
+    oneway void checkHostedHomeHijack();
+
+    /**
+     * 将指定虚拟屏中的运行任务无缝弹射回物理主屏 Display #0（用于支付、银行、生物识别或 FLAG_SECURE 兜底）。
+     * 内部先注销防逃逸拦截，再调用 moveRootTaskToDisplay(taskId, 0) 并置前聚焦。
+     */
+    boolean ejectDisplayTasksToDefault(int sourceDisplayId, String packageName, int userId);
 }

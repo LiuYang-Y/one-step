@@ -7,13 +7,18 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import android.view.Surface
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
@@ -26,7 +31,14 @@ class VdHostController(
     context: Context,
 ) {
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, throwable ->
+            HostLog.e("VdHostController uncaught coroutine exception", throwable)
+        },
+    )
+
+    @Volatile
+    private var isDestroyed: Boolean = false
 
     init {
         HostLog.init(appContext)
@@ -36,6 +48,7 @@ class VdHostController(
     private var connection: ServiceConnection? = null
     private var forwardJob: Job? = null
     private var slotsForwardJob: Job? = null
+    private var rootExitForwardJob: Job? = null
     private var pendingTarget: HostTarget? = null
 
     private data class AttachRequest(
@@ -55,6 +68,7 @@ class VdHostController(
     private val pendingSlotActions = ArrayDeque<PendingSlotAction>()
     private val cachedViewportSpecs = mutableMapOf<SlotAspect, SlotViewportSpec>()
     private var orientationMonitorEnabled: Boolean = false
+    private var maxLiveSlotsLimit: Int = 0
 
     private val _state = MutableStateFlow<HostState>(HostState.Idle)
     val state: StateFlow<HostState> = _state.asStateFlow()
@@ -62,12 +76,19 @@ class VdHostController(
     private val _slotsState = MutableStateFlow<Map<String, HostedSlotSnapshot>>(emptyMap())
     val slotsState: StateFlow<Map<String, HostedSlotSnapshot>> = _slotsState.asStateFlow()
 
+    private val _slotRootExited = MutableSharedFlow<String>(
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val slotRootExited: SharedFlow<String> = _slotRootExited.asSharedFlow()
+
     private val _target = MutableStateFlow(HostTargets.AMAP)
     val target: StateFlow<HostTarget> = _target.asStateFlow()
 
     val currentTargetLabel: String get() = _target.value.label
 
     fun bind() {
+        if (isDestroyed) return
         if (connection != null && service != null) return
         if (connection != null) return
         val intent = Intent(appContext, VdHostService::class.java)
@@ -90,6 +111,10 @@ class VdHostController(
                 slotsForwardJob = scope.launch {
                     svc.slotsState.collect { _slotsState.value = it }
                 }
+                rootExitForwardJob?.cancel()
+                rootExitForwardJob = scope.launch {
+                    svc.slotRootExited.collect { _slotRootExited.tryEmit(it) }
+                }
                 pendingTarget?.let { t ->
                     pendingTarget = null
                     svc.switchTarget(t)
@@ -102,6 +127,7 @@ class VdHostController(
                     svc.updateViewportSpec(aspect, spec)
                 }
                 svc.setOrientationMonitorEnabled(orientationMonitorEnabled)
+                svc.setMaxLiveSlots(maxLiveSlotsLimit)
                 while (pendingSlotActions.isNotEmpty()) {
                     val pending = pendingSlotActions.removeFirst()
                     pending.action(svc)
@@ -112,9 +138,9 @@ class VdHostController(
             override fun onServiceDisconnected(name: ComponentName?) {
                 HostLog.w("VdHostService disconnected")
                 service = null
-                connection = null
                 forwardJob?.cancel()
                 slotsForwardJob?.cancel()
+                rootExitForwardJob?.cancel()
             }
         }
         connection = conn
@@ -128,12 +154,15 @@ class VdHostController(
         forwardJob = null
         slotsForwardJob?.cancel()
         slotsForwardJob = null
+        rootExitForwardJob?.cancel()
+        rootExitForwardJob = null
         service = null
         runCatching { appContext.unbindService(conn) }
             .onFailure { HostLog.w("unbind failed: ${it.javaClass.simpleName}") }
     }
 
     fun destroy() {
+        isDestroyed = true
         pendingAttach = null
         pendingTarget = null
         pendingSlotActions.clear()
@@ -146,10 +175,14 @@ class VdHostController(
         attachToken: Long? = null,
         action: (VdHostService) -> Unit,
     ) {
+        if (isDestroyed) return
         val svc = service
         if (svc != null) {
             action(svc)
         } else {
+            if (pendingSlotActions.size >= MAX_PENDING_SLOT_ACTIONS) {
+                pendingSlotActions.removeFirst()
+            }
             pendingSlotActions.addLast(PendingSlotAction(slotId, attachToken, action))
             bind()
         }
@@ -175,6 +208,10 @@ class VdHostController(
         service?.detachSlotSurface(slotId, token)
     }
 
+    fun nudgeSlotSurfaceFrame(slotId: String, token: Long) {
+        service?.nudgeSlotSurfaceFrame(slotId, token)
+    }
+
     fun setSlotAspect(slotId: String, aspect: SlotAspect) {
         withService(slotId = slotId) { it.setSlotAspect(slotId, aspect) }
     }
@@ -190,6 +227,11 @@ class VdHostController(
     fun setOrientationMonitorEnabled(enabled: Boolean) {
         orientationMonitorEnabled = enabled
         service?.setOrientationMonitorEnabled(enabled)
+    }
+
+    fun setMaxLiveSlots(limit: Int) {
+        maxLiveSlotsLimit = if (limit <= 0) 0 else limit.coerceIn(4, 64)
+        service?.setMaxLiveSlots(maxLiveSlotsLimit)
     }
 
     fun updateSlotViewport(slotId: String, spec: SlotViewportSpec) {
@@ -209,8 +251,54 @@ class VdHostController(
         service?.touchSlot(slotId)
     }
 
+    fun focusSlot(slotId: String) {
+        service?.focusSlot(slotId)
+    }
+
+    fun checkHostedHomeHijack() {
+        service?.checkHostedHomeHijack()
+    }
+
     fun wakeSlot(slotId: String) {
         withService(slotId = slotId) { it.wakeSlot(slotId) }
+    }
+
+    fun ensureSlotHosted(slotId: String, refreshSurface: Boolean = false) {
+        service?.ensureSlotHosted(slotId, refreshSurface)
+    }
+
+    fun reclaimAndRefreshSlotsOnResume(prioritySlotIds: List<String>) {
+        service?.reclaimAndRefreshSlotsOnResume(prioritySlotIds)
+    }
+
+    fun suspendAllRenderingForBackground() {
+        service?.suspendAllRenderingForBackground()
+    }
+
+    fun scheduleSuspendRenderingForBackground(delayMs: Long = 1500L) {
+        service?.scheduleSuspendRenderingForBackground(delayMs)
+    }
+
+    fun resumeRenderingFromBackground(prioritySlotIds: List<String>) {
+        service?.resumeRenderingFromBackground(prioritySlotIds)
+    }
+
+    fun pauseSlotRendering(slotId: String) {
+        service?.pauseSlotRendering(slotId)
+    }
+
+    fun resumeSlotRendering(slotId: String) {
+        service?.resumeSlotRendering(slotId)
+    }
+
+    fun ejectSlotToNativeDisplay(slotId: String, onComplete: (Boolean) -> Unit = {}) {
+        pendingSlotActions.removeAll { it.slotId == slotId }
+        val svc = service
+        if (svc == null) {
+            onComplete(false)
+            return
+        }
+        svc.ejectSlotToNativeDisplay(slotId, onComplete)
     }
 
     fun closeSlot(slotId: String) {
@@ -259,14 +347,6 @@ class VdHostController(
         service?.injectSlotKey(slotId, code)
     }
 
-    fun deleteCharInSlot(slotId: String) {
-        service?.deleteCharInSlot(slotId)
-    }
-
-    fun clearInputInSlot(slotId: String) {
-        service?.clearInputInSlot(slotId)
-    }
-
     fun pasteClipboardToSlot(
         slotId: String,
         sendEnter: Boolean,
@@ -286,7 +366,7 @@ class VdHostController(
         service?.injectSlotBackOrDetectExit(slotId, onAppExited)
     }
 
-    fun execShellAction(command: String, onResult: (ShellResult) -> Unit = {}) {
+    internal fun execShellAction(command: String, onResult: (ShellResult) -> Unit = {}) {
         withService { it.execShellAction(command, onResult) }
     }
 
@@ -308,6 +388,7 @@ class VdHostController(
     // ---------------------------------------------------------------- Legacy 单槽位操作
 
     fun switchTarget(newTarget: HostTarget) {
+        if (isDestroyed) return
         _target.value = newTarget
         val svc = service
         if (svc == null) {
@@ -319,10 +400,15 @@ class VdHostController(
     }
 
     fun launchFreeformViaShell(targetApp: HostTarget, onResult: (Boolean) -> Unit = {}) {
+        if (isDestroyed) {
+            onResult(false)
+            return
+        }
         withService { it.launchFreeformViaShell(targetApp, onResult) }
     }
 
     fun attach(surface: Surface, width: Int, height: Int, densityDpi: Int) {
+        if (isDestroyed) return
         val svc = service
         if (svc == null) {
             pendingAttach = AttachRequest(surface, width, height, densityDpi)
@@ -356,6 +442,9 @@ class VdHostController(
     }
 
     fun stopHosting() {
+        pendingAttach = null
+        pendingTarget = null
+        pendingSlotActions.clear()
         service?.stopHosting() ?: run {
             val intent = Intent(appContext, VdHostService::class.java)
             appContext.stopService(intent)
@@ -366,5 +455,9 @@ class VdHostController(
 
     fun requestShizukuPermission() {
         ShizukuGate.requestPermission()
+    }
+
+    private companion object {
+        const val MAX_PENDING_SLOT_ACTIONS = 64
     }
 }

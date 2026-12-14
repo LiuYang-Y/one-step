@@ -102,4 +102,22 @@ class EdgeIndexMotionTest {
         )
         assertEquals(EdgeGestureDecision.ACTIVATE, hold)
     }
+
+    @Test
+    fun alphabetWaveHandlesZeroRadiusAndZeroProgressSafely() {
+        val factor = computeAlphabetWaveFactor(itemCenterY = 200f, fingerY = 250f, waveRadiusPx = 0f)
+        assertTrue(factor.isFinite())
+        assertTrue(factor in 0f..1f)
+
+        val zeroDisp = computeAlphabetWaveDisplacementPx(
+            itemCenterY = 200f,
+            fingerY = 200f,
+            waveRadiusPx = 80f,
+            basePullPx = 30f,
+            inwardDistancePx = 20f,
+            waveProgress = 0f,
+            directionSign = -1f,
+        )
+        assertEquals(0f, zeroDisp, 1e-5f)
+    }
 }

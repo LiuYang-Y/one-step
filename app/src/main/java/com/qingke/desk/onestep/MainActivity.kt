@@ -1,24 +1,30 @@
 package com.qingke.desk.onestep
 
 import android.Manifest
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
+import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.DragEvent
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Window
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.ReportDrawnWhen
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toDrawable
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -43,6 +49,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -56,7 +64,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import com.qingke.desk.core.data.ShellSettings
+import com.qingke.desk.core.ui.rememberReduceMotionEnabled
 import com.qingke.desk.hosting.HostLog
+import com.qingke.desk.hosting.ShellCommandSecurity
 import com.qingke.desk.hosting.ShizukuGate
 import com.qingke.desk.hosting.ShizukuStatusMonitor
 import com.qingke.desk.hosting.VdHostController
@@ -65,10 +77,14 @@ import com.qingke.desk.hosting.adb.AutoSetupState
 import com.qingke.desk.hosting.adb.ShizukuAutoSetup
 import com.qingke.desk.hosting.ui.ShizukuGuideScreen
 import com.qingke.desk.shell.AppCenterPage
+import com.qingke.desk.shell.AppIconCache
 import com.qingke.desk.shell.OneStepTransferRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * One Step 独立入口：
@@ -81,26 +97,31 @@ class MainActivity : ComponentActivity() {
 
     @Volatile
     private var hasWinFocus: Boolean = false
+    private var requestedHostFocusable: Boolean = true
+    private var hostWindowFocusable: Boolean = true
 
     @Volatile
     private var onVolumeSnapshotTrigger: (() -> Unit)? = null
+
+    @Volatile
+    private var onCheckHostedHomeHijack: (() -> Unit)? = null
 
     private val volDownTimestamps = LongArray(3)
     private var volDownCount = 0
     private var consumeNextVolDownUp = false
 
-    private val _incomingTransferEvent = MutableStateFlow(0)
     private val _incomingCaptureApp = MutableStateFlow<Pair<String, String>?>(null)
+    private val incomingCaptureApp: StateFlow<Pair<String, String>?> = _incomingCaptureApp.asStateFlow()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         HostLog.init(applicationContext)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+        OneStepTransferRepository.pruneStaleCacheAsync(applicationContext)
+        applyWindowWallpaperMode(ShellSettings.oneStepWallpaperBackground(this))
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
         )
-        WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
         }
@@ -117,6 +138,7 @@ class MainActivity : ComponentActivity() {
         }
         applyImmersiveSystemBars()
         requestMaxRefreshRate()
+        installVolumeSnapshotWindowCallback()
         handleIncomingIntent(intent)
         installNativeDragDropReceiver()
 
@@ -125,11 +147,23 @@ class MainActivity : ComponentActivity() {
                 OneStepStandaloneRoot(
                     hasWindowFocusProvider = { hasWinFocus },
                     registerVolumeSnapshotTrigger = { cb -> onVolumeSnapshotTrigger = cb },
-                    incomingTransferEvent = _incomingTransferEvent.asStateFlow(),
-                    incomingCaptureApp = _incomingCaptureApp.asStateFlow(),
+                    incomingCaptureApp = incomingCaptureApp,
                     onConsumeCaptureApp = { _incomingCaptureApp.value = null },
+                    onWallpaperBackgroundChanged = { enabled -> applyWindowWallpaperMode(enabled) },
+                    onSystemBarsConfigChanged = { applyImmersiveSystemBars() },
+                    onHostWindowFocusableChanged = { focusable -> applyHostWindowFocusable(focusable) },
+                    registerHomeHijackCheckHandler = { cb -> onCheckHostedHomeHijack = cb },
                 )
             }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            AppIconCache.trimMemory(halfOnly = false)
+        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            AppIconCache.trimMemory(halfOnly = true)
         }
     }
 
@@ -141,11 +175,31 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
-        val capPkg = intent.getStringExtra(CornerQuickTriggerService.EXTRA_CAPTURE_PACKAGE)
-        val capAct = intent.getStringExtra(CornerQuickTriggerService.EXTRA_CAPTURE_ACTIVITY)
-        if (!capPkg.isNullOrBlank() && !capAct.isNullOrBlank()) {
+        val nonce = runCatching {
+            intent.getStringExtra(CornerQuickTriggerService.EXTRA_CAPTURE_NONCE)
+        }.onFailure {
+            HostLog.w("MainActivity failed reading capture nonce: ${it.javaClass.simpleName}")
+        }.getOrNull()
+        val captured = PendingCaptureBridge.consume(nonce) ?: return
+        val (capPkg, capAct) = captured
+        if (capPkg != packageName &&
+            ShellCommandSecurity.isValidPackageName(capPkg) &&
+            ShellCommandSecurity.isValidActivityName(capAct) &&
+            isLaunchableExternalPackage(capPkg)
+        ) {
             _incomingCaptureApp.value = capPkg to capAct
+        } else {
+            HostLog.w("MainActivity rejected capture component: $capPkg/$capAct")
         }
+    }
+
+    private fun isLaunchableExternalPackage(targetPkg: String): Boolean {
+        if (targetPkg == "android" || targetPkg == "com.android.shell" || targetPkg == "com.android.systemui") {
+            return false
+        }
+        return runCatching {
+            packageManager.getLaunchIntentForPackage(targetPkg) != null
+        }.getOrDefault(false)
     }
 
     private fun installNativeDragDropReceiver() {
@@ -153,24 +207,30 @@ class MainActivity : ComponentActivity() {
             when (event.action) {
                 DragEvent.ACTION_DRAG_STARTED -> true
                 DragEvent.ACTION_DROP -> {
-                    val dropPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        runCatching { requestDragAndDropPermissions(event) }.getOrNull()
-                    } else {
-                        null
-                    }
-                    val count = try {
-                        OneStepTransferRepository.importFromClipData(applicationContext, event.clipData)
-                    } finally {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                            runCatching { dropPerm?.release() }
-                        }
-                    }
-                    if (count > 0) {
-                        OneStepTransferRepository.notifyExternalShareReceived(count)
-                        Toast.makeText(applicationContext, "已收入 $count 项到一步中转匣", Toast.LENGTH_SHORT).show()
-                        true
-                    } else {
+                    val clipData = event.clipData
+                    if (clipData == null || clipData.itemCount <= 0) {
                         false
+                    } else {
+                        val dropPerm = runCatching { requestDragAndDropPermissions(event) }
+                            .onFailure { HostLog.w("requestDragAndDropPermissions failed: ${it.javaClass.simpleName}") }
+                            .getOrNull()
+                        lifecycleScope.launch {
+                            val count = try {
+                                OneStepTransferRepository.importFromClipDataAsync(applicationContext, clipData)
+                            } catch (t: Throwable) {
+                                if (t is CancellationException) throw t
+                                HostLog.w("importFromClipDataAsync failed: ${t.javaClass.simpleName}")
+                                0
+                            } finally {
+                                runCatching { dropPerm?.release() }
+                                    .onFailure { HostLog.w("dropPerm.release failed: ${it.javaClass.simpleName}") }
+                            }
+                            if (count > 0) {
+                                OneStepTransferRepository.notifyExternalShareReceived(count)
+                                Toast.makeText(applicationContext, "已收入 $count 项到一步中转匣", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        true
                     }
                 }
                 else -> true
@@ -180,13 +240,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { setTranslucent(false) }
+        }
         CornerQuickTriggerService.setHostForeground(true)
         CornerQuickTriggerService.sync(this)
+        applyImmersiveSystemBars()
         requestMaxRefreshRate()
     }
 
     override fun onPause() {
         CornerQuickTriggerService.setHostForeground(false)
+        if (!requestedHostFocusable) {
+            onCheckHostedHomeHijack?.invoke()
+        }
         super.onPause()
     }
 
@@ -233,7 +300,13 @@ class MainActivity : ComponentActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    private fun installVolumeSnapshotWindowCallback() {
+        val delegate = window.callback ?: return
+        if (delegate is VolumeSnapshotWindowCallback) return
+        window.callback = VolumeSnapshotWindowCallback(delegate, ::handleVolumeSnapshotKeyEvent)
+    }
+
+    private fun handleVolumeSnapshotKeyEvent(event: KeyEvent): Boolean {
         if (HostLog.isFileLoggingEnabled && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 val now = SystemClock.uptimeMillis()
@@ -254,10 +327,25 @@ class MainActivity : ComponentActivity() {
                 return true
             }
         }
-        return super.dispatchKeyEvent(event)
+        return false
     }
 
-    private fun fmtTouchPx(v: Float): String = java.lang.String.format(java.util.Locale.ROOT, "%.1f", v)
+    private class VolumeSnapshotWindowCallback(
+        private val delegate: Window.Callback,
+        private val onKeyEvent: (KeyEvent) -> Boolean,
+    ) : Window.Callback by delegate {
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (onKeyEvent(event)) return true
+            return delegate.dispatchKeyEvent(event)
+        }
+    }
+
+    private fun fmtTouchPx(v: Float): String {
+        val tenths = (v * 10f).roundToInt()
+        val neg = if (tenths < 0) "-" else ""
+        val absTenths = kotlin.math.abs(tenths)
+        return "$neg${absTenths / 10}.${absTenths % 10}"
+    }
 
     private fun requestMaxRefreshRate() {
         runCatching {
@@ -267,11 +355,16 @@ class MainActivity : ComponentActivity() {
             } else {
                 windowManager.defaultDisplay
             } ?: return
-            val activeMode = currentDisplay.mode ?: return
-            val bestMode = currentDisplay.supportedModes
-                .filter { it.physicalWidth == activeMode.physicalWidth && it.physicalHeight == activeMode.physicalHeight }
+            val activeMode = currentDisplay.mode
+            val sameResModes = if (activeMode != null) {
+                currentDisplay.supportedModes.filter {
+                    it.physicalWidth == activeMode.physicalWidth && it.physicalHeight == activeMode.physicalHeight
+                }
+            } else {
+                emptyList()
+            }
+            val bestMode = (sameResModes.ifEmpty { currentDisplay.supportedModes.toList() })
                 .maxByOrNull { it.refreshRate } ?: return
-            if (bestMode.modeId == lastAppliedDisplayModeId) return
             lastAppliedDisplayModeId = bestMode.modeId
             val attrs = window.attributes
             if (attrs.preferredDisplayModeId != bestMode.modeId || attrs.preferredRefreshRate != bestMode.refreshRate) {
@@ -286,21 +379,89 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyHostWindowFocusable(focusable: Boolean) {
+        requestedHostFocusable = focusable
+        // 无论是三大金刚键还是全面屏边缘侧滑返回（如 ColorOS ColorSideGesture），系统均向 Display #0 注入 KEYCODE_BACK；
+        // Display #0 上的宿主窗口必须始终保持可获焦（禁止添加 FLAG_NOT_FOCUSABLE），否则返回键无法送达 BackHandler
+        // 且会在 5 秒后触发 NoFocusedWindow ANR。虚拟屏内的屏内软键盘焦点由触摸注入后 setFocusedTask 保障。
+        if (!hostWindowFocusable) {
+            hostWindowFocusable = true
+        }
+        window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+    }
+
+    private fun applyWindowWallpaperMode(useWallpaper: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { setTranslucent(false) }
+        }
+        if (useWallpaper) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            window.setBackgroundDrawable(AndroidColor.TRANSPARENT.toDrawable())
+            window.setFormat(PixelFormat.TRANSLUCENT)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            window.setBackgroundDrawable(0xFF090F1D.toInt().toDrawable())
+            window.setFormat(PixelFormat.OPAQUE)
+        }
+    }
+
+    private fun readSystemNavigationMode(): Int = runCatching {
+        Settings.Secure.getInt(contentResolver, "navigation_mode", -1)
+    }.getOrDefault(-1)
+
     private fun applyImmersiveSystemBars() {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
-        controller.hide(WindowInsetsCompat.Type.statusBars())
-        controller.show(WindowInsetsCompat.Type.navigationBars())
+        val rootInsets = ViewCompat.getRootWindowInsets(window.decorView)
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val navBottomDp = (rootInsets?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0) / density
+        val isGestureNav = isGestureNavigationMode(readSystemNavigationMode(), navBottomDp)
+        val keepStatusBar = ShellSettings.oneStepKeepStatusBar(this)
+        val autoHideThreeButton = ShellSettings.oneStepAutoHideThreeButtonNav(this)
+
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+
+        if (keepStatusBar) {
+            controller.show(WindowInsetsCompat.Type.statusBars())
+        } else {
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        }
+
+        if (!isGestureNav && autoHideThreeButton) {
+            // 三大金刚键（经典导航栏）：自动沉浸收起，上滑边缘临时呼出，防止遮挡 App 底部功能键
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.navigationBars())
+        } else {
+            // 全面屏手势小白条模式：保持 BEHAVIOR_DEFAULT 与透明导航栏可见（由工作区底部避让小白条高度），
+            // 避免触发 ColorOS / MagicOS 隐藏导航栏后的“再滑一次返回”防误触二次确认。
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+            controller.show(WindowInsetsCompat.Type.navigationBars())
+        }
+        applyHostWindowFocusable(requestedHostFocusable)
     }
 }
+
+internal fun isGestureNavigationMode(
+    navigationModeSetting: Int,
+    navBarBottomDp: Float,
+): Boolean = when (navigationModeSetting) {
+    2 -> true
+    0, 1 -> false
+    else -> navBarBottomDp in 1f..30f
+}
+
+private val EmptyCaptureAppFlow: StateFlow<Pair<String, String>?> = MutableStateFlow(null)
 
 @Composable
 private fun OneStepStandaloneRoot(
     hasWindowFocusProvider: () -> Boolean = { true },
     registerVolumeSnapshotTrigger: ((() -> Unit)?) -> Unit = {},
-    incomingTransferEvent: StateFlow<Int> = MutableStateFlow(0),
-    incomingCaptureApp: StateFlow<Pair<String, String>?> = MutableStateFlow(null),
+    incomingCaptureApp: StateFlow<Pair<String, String>?> = EmptyCaptureAppFlow,
     onConsumeCaptureApp: () -> Unit = {},
+    onWallpaperBackgroundChanged: (Boolean) -> Unit = {},
+    onSystemBarsConfigChanged: () -> Unit = {},
+    onHostWindowFocusableChanged: (Boolean) -> Unit = {},
+    registerHomeHijackCheckHandler: ((() -> Unit)?) -> Unit = {},
 ) {
     val context = LocalContext.current
     val appContext = context.applicationContext
@@ -329,12 +490,18 @@ private fun OneStepStandaloneRoot(
         onDispose { autoSetup.close() }
     }
     DisposableEffect(vdController) {
+        registerHomeHijackCheckHandler { vdController.checkHostedHomeHijack() }
         onDispose {
+            registerHomeHijackCheckHandler(null)
             vdController.stopHosting()
             vdController.destroy()
         }
     }
     var showShizukuGuide by remember { mutableStateOf(false) }
+    var appCenterNeedsFocus by remember { mutableStateOf(true) }
+    LaunchedEffect(showShizukuGuide, appCenterNeedsFocus) {
+        onHostWindowFocusableChanged(showShizukuGuide || appCenterNeedsFocus)
+    }
     var notificationPermissionGranted by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -395,11 +562,19 @@ private fun OneStepStandaloneRoot(
     }
 
     var initialAppsReady by remember { mutableStateOf(false) }
+    val reduceMotion = rememberReduceMotionEnabled()
     var curtainDismissed by remember { mutableStateOf(false) }
     val curtainAlpha = remember { Animatable(1f) }
 
-    LaunchedEffect(initialAppsReady) {
+    ReportDrawnWhen { initialAppsReady }
+
+    LaunchedEffect(initialAppsReady, reduceMotion) {
         if (!curtainDismissed) {
+            if (reduceMotion) {
+                curtainAlpha.snapTo(0f)
+                curtainDismissed = true
+                return@LaunchedEffect
+            }
             if (initialAppsReady) {
                 delay(40L)
             } else {
@@ -486,9 +661,11 @@ private fun OneStepStandaloneRoot(
                     onInitialAppsReady = { initialAppsReady = true },
                     hasWindowFocusProvider = hasWindowFocusProvider,
                     registerVolumeSnapshotTrigger = registerVolumeSnapshotTrigger,
-                    incomingTransferEvent = incomingTransferEvent,
                     incomingCaptureApp = incomingCaptureApp,
                     onConsumeCaptureApp = onConsumeCaptureApp,
+                    onWallpaperBackgroundChanged = onWallpaperBackgroundChanged,
+                    onSystemBarsConfigChanged = onSystemBarsConfigChanged,
+                    onHostFocusNeedChanged = { needsFocus -> appCenterNeedsFocus = needsFocus },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -512,6 +689,7 @@ private fun LaunchRevealCurtain(
 ) {
     Box(
         modifier = modifier
+            .clearAndSetSemantics { contentDescription = "正在进入 One Step 多窗工作区" }
             .graphicsLayer {
                 val a = alphaProvider()
                 val s = 1f + 0.04f * (1f - a)
@@ -543,8 +721,8 @@ private fun LaunchRevealCurtain(
             )
             Text(
                 text = "多窗工作区",
-                color = Color(0xFF93C5FD).copy(alpha = 0.68f),
-                fontSize = 11.sp,
+                color = Color(0xFF93C5FD).copy(alpha = 0.80f),
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Normal,
                 letterSpacing = 2.sp,
             )

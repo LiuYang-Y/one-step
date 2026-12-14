@@ -47,7 +47,8 @@
             android:authorities="${applicationId}.embedded_shell"
             android:enabled="true"
             android:exported="true"
-            android:multiprocess="false" />
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <receiver
             android:name=".adb.AdbPairingReplyReceiver"

@@ -2,6 +2,8 @@ package com.qingke.desk.hosting
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TouchStreamSanitizerTest {
@@ -237,5 +239,76 @@ class TouchStreamSanitizerTest {
         assertEquals(1, move2.size)
         assertArrayEquals(floatArrayOf(22f, 125f), move2[0].xs, 0.001f)
         assertArrayEquals(floatArrayOf(32f, 225f), move2[0].ys, 0.001f)
+    }
+
+    @Test
+    fun handlesEmptyArraysOverTenPointersAndMultiDisplayIsolation() {
+        val sanitizer = TouchStreamSanitizer()
+        assertTrue(
+            sanitizer.sanitize(
+                displayId = 10,
+                action = TouchStreamSanitizer.ACTION_DOWN,
+                pointerCount = 0,
+                pointerIds = IntArray(0),
+                xs = FloatArray(0),
+                ys = FloatArray(0),
+                downTimeMs = 100L,
+                eventTimeMs = 100L,
+            ).isEmpty(),
+        )
+
+        // 超过 10 指输入截断至安全上限 10 而不越界
+        val ids = IntArray(12) { it }
+        val xs = FloatArray(12) { it * 10f }
+        val ys = FloatArray(12) { it * 20f }
+        val clamped = sanitizer.sanitize(
+            displayId = 11,
+            action = TouchStreamSanitizer.ACTION_DOWN,
+            pointerCount = 12,
+            pointerIds = ids,
+            xs = xs,
+            ys = ys,
+            downTimeMs = 200L,
+            eventTimeMs = 200L,
+        )
+        assertEquals(1, clamped.size)
+        assertTrue(clamped[0].pointerIds.size in 1..10)
+
+        // 不同 displayId 彼此独立，不产生跨屏污染
+        sanitizer.sanitize(21, TouchStreamSanitizer.ACTION_DOWN, 1, intArrayOf(0), floatArrayOf(1f), floatArrayOf(1f), 300L, 300L)
+        val otherDisplayDown = sanitizer.sanitize(22, TouchStreamSanitizer.ACTION_DOWN, 1, intArrayOf(0), floatArrayOf(9f), floatArrayOf(9f), 310L, 310L)
+        assertEquals(1, otherDisplayDown.size)
+        assertEquals(TouchStreamSanitizer.ACTION_DOWN, otherDisplayDown[0].action)
+    }
+
+    @Test
+    fun sanitizedTouchEventEqualityComparesArrayContents() {
+        val a = SanitizedTouchEvent(
+            action = TouchStreamSanitizer.ACTION_MOVE,
+            pointerIds = intArrayOf(0, 1),
+            xs = floatArrayOf(10f, 20f),
+            ys = floatArrayOf(30f, 40f),
+            downTimeMs = 100L,
+            eventTimeMs = 110L,
+        )
+        val b = SanitizedTouchEvent(
+            action = TouchStreamSanitizer.ACTION_MOVE,
+            pointerIds = intArrayOf(0, 1),
+            xs = floatArrayOf(10f, 20f),
+            ys = floatArrayOf(30f, 40f),
+            downTimeMs = 100L,
+            eventTimeMs = 110L,
+        )
+        val c = SanitizedTouchEvent(
+            action = TouchStreamSanitizer.ACTION_MOVE,
+            pointerIds = intArrayOf(0, 1),
+            xs = floatArrayOf(99f, 20f),
+            ys = floatArrayOf(30f, 40f),
+            downTimeMs = 100L,
+            eventTimeMs = 110L,
+        )
+        assertEquals(a, b)
+        assertEquals(a.hashCode(), b.hashCode())
+        assertNotEquals(a, c)
     }
 }

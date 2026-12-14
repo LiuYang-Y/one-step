@@ -11,8 +11,32 @@ import java.io.FileOutputStream
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+
+/**
+ * 诊断文本脱敏器（纯 Kotlin，便于 JVM 单元测试）。
+ *
+ * 在快照落盘与 Zip 导出前移除一次性令牌、UUID、6 位配对码以及 Intent URI 查询参数。
+ */
+internal object DiagnosticRedactor {
+    private val TOKEN_KV_REGEX = Regex("""(?i)\b(token|auth|secret|password|passwd|apikey|api_key|bearer)\s*[=:]\s*([^\s,;&"'}\]]+)""")
+    private val UUID_REGEX = Regex("""\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""")
+    private val PAIRING_CODE_REGEX = Regex("""(?i)(pairing[_\s-]*code|pair(?:ing)?|配对码)\s*[:=：]?\s*(\d{3}[\s-]?\d{3})\b""")
+    private val INTENT_DAT_QUERY_REGEX = Regex("""(\bdat=[^\s}?]+)\?[^\s}]+""")
+    private val EXTRAS_KV_REGEX = Regex("""(?i)\b(android\.intent\.extra\.TEXT|EXTRA_TEXT|clipboard|cookie)\s*[=:]\s*([^\r\n}]+)""")
+
+    fun redact(text: String): String {
+        if (text.isEmpty()) return text
+        var out = TOKEN_KV_REGEX.replace(text) { m -> "${m.groupValues[1]}=[REDACTED]" }
+        out = UUID_REGEX.replace(out, "[REDACTED_UUID]")
+        out = PAIRING_CODE_REGEX.replace(out) { m -> "${m.groupValues[1]}=[REDACTED_CODE]" }
+        out = INTENT_DAT_QUERY_REGEX.replace(out) { m -> "${m.groupValues[1]}?[REDACTED]" }
+        out = EXTRAS_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}=[REDACTED]" }
+        return out
+    }
+}
 
 data class SnapshotCaptureResult(
     val file: File,
@@ -42,6 +66,9 @@ object DiagnosticCollector {
 
     private const val MAX_SNAPSHOTS = 10
     private const val MAX_EXPORT_ZIPS = 3
+    private const val RETENTION_MS = 7L * 24L * 60L * 60L * 1000L
+    private const val SELF_LOGCAT_MAX_CHARS = 128_000
+    private const val SELF_LOGCAT_TIMEOUT_MS = 3_000L
     private val fileTimeFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS", Locale.ROOT)
     private val zipTimeFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.ROOT)
     private val headerTimeFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT)
@@ -76,8 +103,9 @@ object DiagnosticCollector {
 
         val shellReady = vdController.isShellReady()
         val bundle = collectLiveSystemBundle(uiContext, vdController, shellReady)
-        outFile.writeText(bundle.fullText, Charsets.UTF_8)
+        outFile.writeText(DiagnosticRedactor.redact(bundle.fullText), Charsets.UTF_8)
 
+        pruneStaleFiles(snapDir, ".txt")
         val allSnapshots = HostLog.snapshotFiles(appCtx)
         if (allSnapshots.size > MAX_SNAPSHOTS) {
             allSnapshots.take(allSnapshots.size - MAX_SNAPSHOTS).forEach { old ->
@@ -108,7 +136,7 @@ object DiagnosticCollector {
         val logFiles = HostLog.collectLogFiles(appCtx)
         val shellRing = if (shellReady) vdController.dumpShellDiagnosticLog().orEmpty() else ""
 
-        val keyLines = ArrayList<String>(40)
+        val keyLines = ArrayDeque<String>(32)
         for (file in logFiles) {
             runCatching {
                 file.useLines(Charsets.UTF_8) { seq ->
@@ -124,8 +152,8 @@ object DiagnosticCollector {
                             line.contains("[ACT_FOCUS]") ||
                             line.contains("[DIAG]")
                         if (isKey) {
-                            if (keyLines.size >= 30) keyLines.removeAt(0)
-                            keyLines.add(line)
+                            if (keyLines.size >= 30) keyLines.removeFirst()
+                            keyLines.addLast(line)
                         }
                     }
                 }
@@ -146,21 +174,23 @@ object DiagnosticCollector {
             }.getOrNull()
         } ?: "(no snapshot)"
 
-        buildString {
-            appendLine("=== One Step 诊断摘要 ===")
-            appendLine("time=${headerTimeFormat.format(LocalDateTime.now())}")
-            appendLine(buildDeviceHeader(appCtx, uiContext, shellReady))
-            appendLine("snapshots=${snapshots.size} lastSnapshot=${snapshots.lastOrNull()?.name ?: "none"} $lastSnapshotBrief")
-            appendLine()
-            appendLine("--- Active Slots ---")
-            appendLine(vdController.describeActiveSlots())
-            appendLine()
-            appendLine("--- Recent Key App Logs (${keyLines.size}) ---")
-            if (keyLines.isEmpty()) appendLine("(none)") else keyLines.forEach { appendLine(it) }
-            appendLine()
-            appendLine("--- Shell Ring Tail ---")
-            appendLine(shellTail)
-        }
+        DiagnosticRedactor.redact(
+            buildString {
+                appendLine("=== One Step 诊断摘要 ===")
+                appendLine("time=${headerTimeFormat.format(LocalDateTime.now())}")
+                appendLine(buildDeviceHeader(appCtx, uiContext, shellReady))
+                appendLine("snapshots=${snapshots.size} lastSnapshot=${snapshots.lastOrNull()?.name ?: "none"} $lastSnapshotBrief")
+                appendLine()
+                appendLine("--- Active Slots ---")
+                appendLine(vdController.describeActiveSlots())
+                appendLine()
+                appendLine("--- Recent Key App Logs (${keyLines.size}) ---")
+                if (keyLines.isEmpty()) appendLine("(none)") else keyLines.forEach { appendLine(it) }
+                appendLine()
+                appendLine("--- Shell Ring Tail ---")
+                appendLine(shellTail)
+            },
+        )
     }
 
     suspend fun exportDiagnosticZip(
@@ -170,6 +200,9 @@ object DiagnosticCollector {
     ): File = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
         val exportDir = File(appCtx.cacheDir, "diagnostic_exports").apply { mkdirs() }
+        pruneStaleFiles(exportDir, ".zip")
+        pruneStaleFiles(HostLog.snapshotsDir(appCtx), ".txt")
+
         val existingZips = exportDir.listFiles { f -> f.isFile && f.name.endsWith(".zip") }
             ?.sortedBy { it.name }
             .orEmpty()
@@ -178,46 +211,80 @@ object DiagnosticCollector {
         }
 
         val zipFile = File(exportDir, "onestep-diag-${zipTimeFormat.format(LocalDateTime.now())}.zip")
-        val entries = LinkedHashMap<String, ByteArray>()
-
         val summary = buildSummaryText(appCtx, uiContext, vdController)
-        entries["summary.txt"] = summary.toByteArray(Charsets.UTF_8)
-
         val logFiles = HostLog.collectLogFiles(appCtx)
-        for (f in logFiles) {
-            val entryName = if (f.name == "hosting.prev.log") "app_hosting.prev.log" else "app_hosting.log"
-            runCatching { entries[entryName] = f.readBytes() }
-        }
-
         val shellReady = vdController.isShellReady()
-        if (shellReady) {
-            val shellRing = vdController.dumpShellDiagnosticLog().orEmpty()
-            if (shellRing.isNotBlank()) {
-                entries["shell_ring.log"] = shellRing.toByteArray(Charsets.UTF_8)
-            }
-            val bootRes = vdController.execShellBounded(CMD_EMBEDDED_SHELL_BOOT_LOG, 36_000)
-            if (bootRes.stdout.isNotBlank()) {
-                entries["embedded_shell_boot.log"] = bootRes.stdout.toByteArray(Charsets.UTF_8)
-            }
-        }
-
         val snapshots = HostLog.snapshotFiles(appCtx)
-        for (snap in snapshots) {
-            runCatching { entries["snapshots/${snap.name}"] = snap.readBytes() }
-        }
 
-        if (snapshots.isEmpty()) {
-            val live = collectLiveSystemBundle(uiContext, vdController, shellReady)
-            entries["export_live_snapshot.txt"] = live.fullText.toByteArray(Charsets.UTF_8)
-        } else if (shellReady) {
-            val logcatRes = vdController.execShellBounded(CMD_LOGCAT_WHITELIST, 160_000)
-            if (logcatRes.stdout.isNotBlank()) {
-                entries["export_live_logcat.txt"] = logcatRes.stdout.toByteArray(Charsets.UTF_8)
+        zipFile.parentFile?.mkdirs()
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(zipFile))).use { zos ->
+            writeRedactedTextEntry(zos, "summary.txt", summary)
+
+            for (f in logFiles) {
+                val entryName = if (f.name == "hosting.prev.log") "app_hosting.prev.log" else "app_hosting.log"
+                writeRedactedFileEntry(zos, entryName, f)
+            }
+
+            if (shellReady) {
+                val shellRing = vdController.dumpShellDiagnosticLog().orEmpty()
+                if (shellRing.isNotBlank()) {
+                    writeRedactedTextEntry(zos, "shell_ring.log", shellRing)
+                }
+                val bootRes = vdController.execShellBounded(CMD_EMBEDDED_SHELL_BOOT_LOG, 36_000)
+                if (bootRes.stdout.isNotBlank()) {
+                    writeRedactedTextEntry(zos, "embedded_shell_boot.log", bootRes.stdout)
+                }
+            }
+
+            for (snap in snapshots) {
+                writeRedactedFileEntry(zos, "snapshots/${snap.name}", snap)
+            }
+
+            if (snapshots.isEmpty()) {
+                val live = collectLiveSystemBundle(uiContext, vdController, shellReady)
+                writeRedactedTextEntry(zos, "export_live_snapshot.txt", live.fullText)
+            } else if (shellReady) {
+                val logcatRes = vdController.execShellBounded(CMD_LOGCAT_WHITELIST, 160_000)
+                if (logcatRes.stdout.isNotBlank()) {
+                    writeRedactedTextEntry(zos, "export_live_logcat.txt", logcatRes.stdout)
+                }
             }
         }
-
-        writeEntriesToZip(zipFile, entries)
         zipFile
+    }
+
+    private fun writeRedactedTextEntry(zos: ZipOutputStream, entryName: String, content: String) {
+        zos.putNextEntry(ZipEntry(entryName))
+        zos.write(DiagnosticRedactor.redact(content).toByteArray(Charsets.UTF_8))
+        zos.closeEntry()
+    }
+
+    private fun writeRedactedFileEntry(zos: ZipOutputStream, entryName: String, file: File) {
+        if (!file.exists() || !file.isFile) return
+        runCatching {
+            zos.putNextEntry(ZipEntry(entryName))
+            file.bufferedReader(Charsets.UTF_8).use { reader ->
+                var line = reader.readLine()
+                while (line != null) {
+                    val redacted = DiagnosticRedactor.redact(line)
+                    zos.write(redacted.toByteArray(Charsets.UTF_8))
+                    zos.write('\n'.code)
+                    line = reader.readLine()
+                }
+            }
+            zos.closeEntry()
+        }.onFailure {
+            runCatching { zos.closeEntry() }
+        }
+    }
+
+    private fun pruneStaleFiles(dir: File, suffix: String) {
+        val cutoff = System.currentTimeMillis() - RETENTION_MS
+        dir.listFiles { f -> f.isFile && f.name.endsWith(suffix) }?.forEach { file ->
+            if (file.lastModified() in 1L until cutoff) {
+                runCatching { file.delete() }
+            }
+        }
     }
 
     internal fun writeEntriesToZip(targetZip: File, entries: Map<String, ByteArray>) {
@@ -363,15 +430,48 @@ object DiagnosticCollector {
     }
 
     private fun collectSelfProcessLogcat(): String {
-        return runCatching {
-            val proc = Runtime.getRuntime().exec(
-                arrayOf("/system/bin/logcat", "-d", "-v", "threadtime", "-t", "400", "--pid=${Process.myPid()}"),
-            )
-            val text = proc.inputStream.bufferedReader().use { it.readText() }
-            proc.destroy()
-            "[DEGRADED self-pid logcat]\n$text"
-        }.getOrElse { t ->
+        var proc: java.lang.Process? = null
+        return try {
+            proc = ProcessBuilder(
+                "/system/bin/logcat",
+                "-d",
+                "-v",
+                "threadtime",
+                "-t",
+                "400",
+                "--pid=${Process.myPid()}",
+            ).redirectErrorStream(true).start()
+            val sb = StringBuilder()
+            val readerThread = Thread(
+                {
+                    runCatching {
+                        proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                            val buf = CharArray(4096)
+                            while (sb.length < SELF_LOGCAT_MAX_CHARS) {
+                                val n = reader.read(buf)
+                                if (n <= 0) break
+                                val remain = SELF_LOGCAT_MAX_CHARS - sb.length
+                                sb.append(buf, 0, minOf(n, remain))
+                            }
+                        }
+                    }
+                },
+                "diag-self-logcat",
+            ).apply {
+                isDaemon = true
+                start()
+            }
+            val exited = proc.waitFor(SELF_LOGCAT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            if (!exited) {
+                proc.destroyForcibly()
+                runCatching { proc.inputStream.close() }
+            }
+            readerThread.join(500L)
+            "[DEGRADED self-pid logcat]\n$sb"
+        } catch (t: Throwable) {
             "[DEGRADED self-pid logcat failed: ${t.javaClass.simpleName}: ${t.message}]"
+        } finally {
+            runCatching { proc?.destroyForcibly() }
         }
     }
 }

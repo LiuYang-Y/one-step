@@ -4,21 +4,28 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -28,25 +35,37 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qingke.desk.core.ui.DeskDimens
 import com.qingke.desk.hosting.ShizukuGate
 import com.qingke.desk.hosting.ShizukuStatus
 import com.qingke.desk.hosting.adb.AutoSetupState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Shizuku 的状态展示与引导。
@@ -93,15 +112,20 @@ fun ShizukuStatusChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val label = statusLabel(status)
     Surface(
         modifier = modifier
-            .height(DeskDimens.statusChipHeight)
+            .heightIn(min = 36.dp)
             .clip(RoundedCornerShape(DeskDimens.statusChipHeight / 2))
-            .clickable(onClick = onClick),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            .semantics {
+                role = Role.Button
+                contentDescription = "托管服务状态：$label"
+            }
+            .clickable(role = Role.Button, onClick = onClick),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -112,7 +136,7 @@ fun ShizukuStatusChip(
                     .background(statusColor(status)),
             )
             Text(
-                text = statusLabel(status),
+                text = label,
                 fontSize = DeskDimens.statusChipText,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -151,10 +175,32 @@ fun ShizukuGuideScreen(
     var preferManualGuide by remember(status) {
         mutableStateOf(status == ShizukuStatus.NOT_AUTHORIZED)
     }
+    val rootAvailable by produceState(initialValue = false) {
+        value = withContext(Dispatchers.IO) { ShizukuGate.isRootBinaryAvailable() }
+    }
+    val permanentlyDenied by produceState(initialValue = false, key1 = status) {
+        value = if (status == ShizukuStatus.NOT_AUTHORIZED) {
+            withContext(Dispatchers.IO) { ShizukuGate.isPermissionPermanentlyDenied() }
+        } else {
+            false
+        }
+    }
+    val shizukuIdentity by produceState(initialValue = "检测中…", key1 = status) {
+        value = if (status == ShizukuStatus.READY) {
+            withContext(Dispatchers.IO) { ShizukuGate.describeIdentity() }
+        } else {
+            ""
+        }
+    }
 
     BackHandler(onBack = onExit)
 
-    Box(modifier = modifier.fillMaxSize()) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .imePadding(),
+    ) {
         if (status != ShizukuStatus.READY && !preferManualGuide && onStartAutoSetup != null) {
             EmbeddedAutoSetupCard(
                 status = status,
@@ -162,6 +208,7 @@ fun ShizukuGuideScreen(
                 discoveredPairingPort = discoveredPairingPort,
                 a11yAutoReadEnabled = a11yAutoReadEnabled,
                 notificationPermissionGranted = notificationPermissionGranted,
+                rootAvailable = rootAvailable,
                 onStartAutoSetup = onStartAutoSetup,
                 onSubmitPairingCode = onSubmitPairingCode ?: { _, _ -> },
                 onOpenDeveloperOptions = onOpenDeveloperOptions ?: {},
@@ -173,7 +220,7 @@ fun ShizukuGuideScreen(
                 onSwitchToManual = { preferManualGuide = true },
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
             )
         } else {
             when (status) {
@@ -184,7 +231,9 @@ fun ShizukuGuideScreen(
                     "打开 Shizuku，按它的引导完成一次「无线调试 + 配对码」配对。",
                     "回到本应用，点下面的「重新检测」。",
                 ),
-                note = "不装 Shizuku 也能用时钟、日程、待办这些卡片；只有地图托管与投屏需要它。",
+                note = "也可点右上角「内置配置」免装 Shizuku 直接用无线调试或 Root 启动。",
+                primaryAction = if (onStartAutoSetup != null) "改用内置自动配置" else null,
+                onPrimaryAction = if (onStartAutoSetup != null) ({ preferManualGuide = false }) else null,
                 secondaryAction = "返回首页",
                 onSecondaryAction = onExit,
             )
@@ -207,7 +256,6 @@ fun ShizukuGuideScreen(
             )
 
             ShizukuStatus.NOT_AUTHORIZED -> {
-                val permanentlyDenied = ShizukuGate.isPermissionPermanentlyDenied()
                 HostingNotice(
                     title = "Shizuku 已运行，本应用还没被授权",
                     steps = if (permanentlyDenied) {
@@ -232,12 +280,12 @@ fun ShizukuGuideScreen(
             }
 
             ShizukuStatus.READY -> HostingNotice(
-                title = "Shizuku 运行中",
+                title = "托管服务运行中",
                 steps = listOf(
-                    "不需要任何操作 —— 地图托管与投屏现在可以启动。",
+                    "不需要任何操作 —— 应用托管与多窗工作区现在可以正常使用。",
                     "想确认服务还在，点「重新检测」再查一次。",
                 ),
-                note = "当前 Shizuku 身份：${ShizukuGate.describeIdentity()}。",
+                note = "当前服务身份：$shizukuIdentity。",
                 primaryAction = "重新检测",
                 onPrimaryAction = onRefresh,
                 secondaryAction = "返回首页",
@@ -246,17 +294,26 @@ fun ShizukuGuideScreen(
         }
         }
 
-        // 返回单独放右上角，不占 HostingNotice 的两个操作位：
-        // 那两个位留给"当前状态真正该做的动作"，混进来会让用户分不清主次。
-        GuideCloseChip(
-            onClick = onExit,
+        // 返回单独放右上角，不占 HostingNotice 的两个操作位；手动页额外提供切回「内置配置」的快捷退路。
+        Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(12.dp),
-        )
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (status != ShizukuStatus.READY && preferManualGuide && onStartAutoSetup != null) {
+                GuideTopChip(
+                    label = "内置配置",
+                    onClick = { preferManualGuide = false },
+                )
+            }
+            GuideCloseChip(onClick = onExit)
+        }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmbeddedAutoSetupCard(
     status: ShizukuStatus,
@@ -264,6 +321,7 @@ private fun EmbeddedAutoSetupCard(
     discoveredPairingPort: Int?,
     a11yAutoReadEnabled: Boolean,
     notificationPermissionGranted: Boolean,
+    rootAvailable: Boolean,
     onStartAutoSetup: () -> Unit,
     onSubmitPairingCode: (code: String, port: Int?) -> Unit,
     onOpenDeveloperOptions: () -> Unit,
@@ -275,8 +333,8 @@ private fun EmbeddedAutoSetupCard(
     onSwitchToManual: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var pairingCode by remember { mutableStateOf("") }
-    var manualPortText by remember { mutableStateOf("") }
+    var pairingCode by rememberSaveable { mutableStateOf("") }
+    var manualPortText by rememberSaveable { mutableStateOf("") }
 
     Surface(
         modifier = modifier
@@ -297,29 +355,46 @@ private fun EmbeddedAutoSetupCard(
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
+                modifier = Modifier.semantics { heading() },
             )
             Text(
-                text = "当前状态：${statusLabel(status)}。已 Root 设备可直接点「Root 一键授权」（重启免配对）；未 Root 设备可使用「一键自动配置（无线调试）」。",
+                text = if (rootAvailable && onStartRootSetup != null) {
+                    "当前状态：${statusLabel(status)}。检测到设备具备 Root 环境，推荐「Root 一键授权」（重启免配对），也可使用无线调试自动配置。"
+                } else {
+                    "当前状态：${statusLabel(status)}。推荐使用「一键无线调试配置」（免装 Shizuku），已 Root 设备亦可使用 Root 授权。"
+                },
                 fontSize = 13.sp,
-                color = Color.White.copy(alpha = 0.78f),
+                color = Color.White.copy(alpha = 0.84f),
                 lineHeight = 18.sp,
             )
 
             when (autoSetupState) {
                 AutoSetupState.Idle -> {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (onStartRootSetup != null) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (rootAvailable && onStartRootSetup != null) {
                                 Button(onClick = onStartRootSetup) {
                                     Text("Root 一键授权")
                                 }
-                            }
-                            OutlinedButton(onClick = onStartAutoSetup) {
-                                Text("无线调试配置", color = Color.White)
+                                OutlinedButton(onClick = onStartAutoSetup) {
+                                    Text("无线调试配置", color = Color.White)
+                                }
+                            } else {
+                                Button(onClick = onStartAutoSetup) {
+                                    Text("无线调试一键配置")
+                                }
+                                if (onStartRootSetup != null) {
+                                    OutlinedButton(onClick = onStartRootSetup) {
+                                        Text("Root 一键授权", color = Color.White)
+                                    }
+                                }
                             }
                         }
                         TextButton(onClick = onOpenDeveloperOptions) {
-                            Text("打开开发者选项", color = Color(0xFF93C5FD), fontSize = 12.sp)
+                            Text("打开开发者选项", color = Color(0xFF93C5FD), fontSize = 13.sp)
                         }
                     }
                 }
@@ -333,14 +408,17 @@ private fun EmbeddedAutoSetupCard(
                         AutoSetupState.Checking -> "正在检测环境…"
                         AutoSetupState.Connecting -> "正在连接本机无线调试…"
                         AutoSetupState.Pairing -> "正在配对无线调试…"
-                        AutoSetupState.StartingService -> "正在启动内置托管服务（UID 2000）…"
+                        AutoSetupState.StartingService -> "正在启动内置托管服务…"
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Text(text = label, color = Color.White, fontSize = 14.sp)
+                        Text(text = label, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    }
+                    OutlinedButton(onClick = onResetAutoSetup) {
+                        Text("取消", color = Color.White)
                     }
                 }
 
@@ -350,8 +428,16 @@ private fun EmbeddedAutoSetupCard(
                         color = Color(0xFF93C5FD),
                         fontSize = 13.sp,
                     )
-                    Button(onClick = onStartAutoSetup) {
-                        Text("重新检测")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(onClick = onStartAutoSetup) {
+                            Text("重新检测")
+                        }
+                        OutlinedButton(onClick = onResetAutoSetup) {
+                            Text("返回", color = Color.White)
+                        }
                     }
                 }
 
@@ -361,8 +447,11 @@ private fun EmbeddedAutoSetupCard(
                         color = Color(0xFFFCA5A5),
                         fontSize = 13.sp,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (onStartRootSetup != null) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (rootAvailable && onStartRootSetup != null) {
                             Button(onClick = onStartRootSetup) {
                                 Text("Root 一键授权")
                             }
@@ -379,7 +468,7 @@ private fun EmbeddedAutoSetupCard(
                             Text(
                                 text = "已开无线调试？手动输入配对码",
                                 color = Color(0xFF93C5FD),
-                                fontSize = 12.sp,
+                                fontSize = 13.sp,
                             )
                         }
                     }
@@ -423,9 +512,14 @@ private fun EmbeddedAutoSetupCard(
                         } else {
                             "未发现配对端口（可先打开系统配对弹窗，或手动填写端口）"
                         },
-                        color = Color.White.copy(alpha = 0.72f),
+                        color = Color.White.copy(alpha = 0.80f),
                         fontSize = 12.sp,
                     )
+                    val submitPairing = {
+                        if (pairingCode.length == 6) {
+                            onSubmitPairingCode(pairingCode, manualPortText.toIntOrNull() ?: activePort)
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -434,20 +528,27 @@ private fun EmbeddedAutoSetupCard(
                             value = pairingCode,
                             onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) pairingCode = it },
                             placeholder = "6 位配对码",
+                            fieldDescription = "6 位无线调试配对码",
+                            imeAction = ImeAction.Done,
+                            onDone = submitPairing,
                             modifier = Modifier.weight(1f),
                         )
                         CompactInputBox(
                             value = manualPortText,
                             onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) manualPortText = it },
                             placeholder = if (activePort != null) "端口:$activePort" else "端口号",
+                            fieldDescription = "无线调试配对端口号",
+                            imeAction = ImeAction.Done,
+                            onDone = submitPairing,
                             modifier = Modifier.weight(0.75f),
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Button(
-                            onClick = {
-                                onSubmitPairingCode(pairingCode, manualPortText.toIntOrNull() ?: activePort)
-                            },
+                            onClick = submitPairing,
                             enabled = pairingCode.length == 6,
                         ) {
                             Text("配对并启动")
@@ -464,8 +565,11 @@ private fun EmbeddedAutoSetupCard(
                         color = Color(0xFFFCA5A5),
                         fontSize = 13.sp,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (onStartRootSetup != null) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (rootAvailable && onStartRootSetup != null) {
                             Button(onClick = onStartRootSetup) {
                                 Text("Root 一键授权")
                             }
@@ -499,8 +603,8 @@ private fun EmbeddedAutoSetupCard(
             TextButton(onClick = onSwitchToManual) {
                 Text(
                     text = "改用手动 Shizuku 引导",
-                    color = Color.White.copy(alpha = 0.72f),
-                    fontSize = 12.sp,
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontSize = 13.sp,
                 )
             }
         }
@@ -512,15 +616,18 @@ private fun CompactInputBox(
     value: String,
     onValueChange: (String) -> Unit,
     placeholder: String,
+    fieldDescription: String,
+    imeAction: ImeAction,
+    onDone: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(
         modifier = modifier
-            .height(40.dp)
+            .heightIn(min = 44.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(Color.White.copy(alpha = 0.10f))
-            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp),
+            .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         BasicTextField(
@@ -529,13 +636,20 @@ private fun CompactInputBox(
             singleLine = true,
             textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
             cursorBrush = SolidColor(Color(0xFF60A5FA)),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Number,
+                autoCorrectEnabled = false,
+                imeAction = imeAction,
+            ),
+            keyboardActions = KeyboardActions(onDone = { onDone() }),
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { contentDescription = fieldDescription },
             decorationBox = { inner ->
                 if (value.isEmpty()) {
                     Text(
                         text = placeholder,
-                        color = Color.White.copy(alpha = 0.45f),
+                        color = Color.White.copy(alpha = 0.62f),
                         fontSize = 13.sp,
                     )
                 }
@@ -546,15 +660,44 @@ private fun CompactInputBox(
 }
 
 @Composable
+private fun GuideTopChip(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .widthIn(min = 68.dp)
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .semantics { role = Role.Button }
+            .clickable(role = Role.Button, onClick = onClick),
+        color = Color(0xFF1D4ED8).copy(alpha = 0.72f),
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(text = label, fontSize = 14.sp, color = Color.White, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+@Composable
 private fun GuideCloseChip(onClick: () -> Unit, modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier
-            .size(width = 64.dp, height = 40.dp)
+            .widthIn(min = 68.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
-        color = Color.Black.copy(alpha = 0.45f),
+            .semantics { role = Role.Button }
+            .clickable(role = Role.Button, onClick = onClick),
+        color = Color.Black.copy(alpha = 0.55f),
     ) {
-        Box(contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
             Text(text = "返回", fontSize = 14.sp, color = Color.White)
         }
     }
@@ -577,7 +720,13 @@ fun ShizukuBootPromptCard(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.35f)),
+            .background(Color.Black.copy(alpha = 0.45f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            )
+            .safeDrawingPadding(),
     ) {
         HostingNotice(
             title = when (status) {
@@ -595,6 +744,33 @@ fun ShizukuBootPromptCard(
             onPrimaryAction = onOpenGuide,
             secondaryAction = "知道了",
             onSecondaryAction = onDismiss,
+        )
+    }
+}
+
+@Preview(name = "Pairing Phone", widthDp = 390, heightDp = 844, showBackground = true)
+@Preview(name = "Pairing Tablet Landscape", widthDp = 960, heightDp = 600, fontScale = 1.3f, showBackground = true)
+@Composable
+private fun ShizukuGuideAutoSetupPreview() {
+    MaterialTheme(colorScheme = darkColorScheme()) {
+        ShizukuGuideScreen(
+            status = ShizukuStatus.NOT_RUNNING,
+            onRefresh = {},
+            onRequestPermission = {},
+            onOpenShizuku = {},
+            onExit = {},
+            autoSetupState = AutoSetupState.NeedPairing(
+                pairingPort = 37891,
+                connectPort = 41235,
+                hint = "请在系统「使用配对码配对设备」弹窗中查看 6 位配对码并填写下方输入框。",
+            ),
+            discoveredPairingPort = 37891,
+            onStartAutoSetup = {},
+            onSubmitPairingCode = { _, _ -> },
+            onOpenDeveloperOptions = {},
+            onOpenAccessibilitySettings = {},
+            onResetAutoSetup = {},
+            onStartRootSetup = {},
         )
     }
 }

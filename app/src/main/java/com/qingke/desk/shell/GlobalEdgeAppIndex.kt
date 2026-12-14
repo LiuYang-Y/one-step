@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -12,7 +13,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -38,8 +38,10 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -54,12 +56,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -69,6 +74,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.qingke.desk.core.data.SidebarSide
+import com.qingke.desk.core.ui.rememberReduceMotionEnabled
 import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -158,15 +165,20 @@ internal fun GlobalEdgeAppIndexOverlay(
     onLaunchInSide: (InstalledLauncherApp) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val currentOnActiveChange by rememberUpdatedState(onActiveChange)
+    val currentOnLaunchInMain by rememberUpdatedState(onLaunchInMain)
+    val currentOnLaunchInSide by rememberUpdatedState(onLaunchInSide)
+
     if (!enabled || hostBounds == null || hostBounds.isEmpty) {
         LaunchedEffect(enabled, hostBounds) {
-            onActiveChange(false)
+            currentOnActiveChange(false)
         }
         return
     }
 
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val reduceMotion = rememberReduceMotionEnabled()
 
     var phase by remember { mutableStateOf(EdgeIndexPhase.IDLE) }
     var selectedLetter by remember { mutableStateOf('A') }
@@ -174,6 +186,10 @@ internal fun GlobalEdgeAppIndexOverlay(
     var hoveredAppKey by remember { mutableStateOf<String?>(null) }
 
     val geometry = remember { EdgeIndexGeometry() }
+
+    DisposableEffect(Unit) {
+        onDispose { currentOnActiveChange(false) }
+    }
 
     LaunchedEffect(suppressed) {
         if (suppressed) {
@@ -184,7 +200,7 @@ internal fun GlobalEdgeAppIndexOverlay(
     }
 
     LaunchedEffect(phase) {
-        onActiveChange(phase != EdgeIndexPhase.IDLE)
+        currentOnActiveChange(phase != EdgeIndexPhase.IDLE)
     }
 
     LaunchedEffect(selectedLetter) {
@@ -212,6 +228,9 @@ internal fun GlobalEdgeAppIndexOverlay(
         }
         map
     }
+    val currentGroupedApps by rememberUpdatedState(groupedApps)
+    val currentSelectedLetter by rememberUpdatedState(selectedLetter)
+    val iconShape = remember { RoundedCornerShape(12.dp) }
 
     val letters = remember(groupedApps) { groupedApps.keys.toList() }
     LaunchedEffect(letters) {
@@ -223,7 +242,7 @@ internal fun GlobalEdgeAppIndexOverlay(
     val currentApps = groupedApps[selectedLetter].orEmpty()
     val revealProgressState = animateFloatAsState(
         targetValue = if (phase != EdgeIndexPhase.IDLE) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.88f, stiffness = 520f),
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.88f, stiffness = 520f),
         label = "globalEdgeIndexReveal",
     )
     val showOverlay by remember {
@@ -395,9 +414,9 @@ internal fun GlobalEdgeAppIndexOverlay(
                                         val hasAnyHover = hoveredAppKey != null
                                         val isRunning = app.appKey in activePackages
 
-                                        val hoverProgress by animateFloatAsState(
+                                        val hoverProgressState = animateFloatAsState(
                                             targetValue = if (isHovered) 1f else 0f,
-                                            animationSpec = spring(dampingRatio = 0.62f, stiffness = 560f),
+                                            animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.62f, stiffness = 560f),
                                             label = "iconHover",
                                         )
                                         val dimScale = if (hasAnyHover && !isHovered) 0.94f else 1f
@@ -412,10 +431,11 @@ internal fun GlobalEdgeAppIndexOverlay(
                                                     geometry.iconRects[appKey] = coords.boundsInRoot()
                                                 }
                                                 .graphicsLayer {
-                                                    val s = dimScale + 0.28f * hoverProgress
+                                                    val hp = hoverProgressState.value
+                                                    val s = dimScale + 0.28f * hp
                                                     scaleX = s
                                                     scaleY = s
-                                                    translationY = -with(density) { 8.dp.toPx() } * hoverProgress
+                                                    translationY = -with(density) { 8.dp.toPx() } * hp
                                                     alpha = dimAlpha
                                                 }
                                                 .then(
@@ -427,14 +447,14 @@ internal fun GlobalEdgeAppIndexOverlay(
                                                                 phase = EdgeIndexPhase.IDLE
                                                                 scrubState.externalWaveActive = false
                                                                 hoveredAppKey = null
-                                                                onLaunchInMain(app)
+                                                                currentOnLaunchInMain(app)
                                                             },
                                                             onLongClick = {
                                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                                 phase = EdgeIndexPhase.IDLE
                                                                 scrubState.externalWaveActive = false
                                                                 hoveredAppKey = null
-                                                                onLaunchInSide(app)
+                                                                currentOnLaunchInSide(app)
                                                             },
                                                         )
                                                     } else {
@@ -442,7 +462,6 @@ internal fun GlobalEdgeAppIndexOverlay(
                                                     },
                                                 ),
                                         ) {
-                                            val iconShape = RoundedCornerShape(12.dp)
                                             val iconBmp = rememberAppIcon(app.packageName, app.activityName, app.userId)
                                             Box(
                                                 modifier = Modifier
@@ -450,11 +469,19 @@ internal fun GlobalEdgeAppIndexOverlay(
                                                     .shadow(if (isHovered) 12.dp else 6.dp, iconShape)
                                                     .clip(iconShape)
                                                     .background(Color(0xFF1E293B).copy(alpha = 0.85f))
-                                                    .border(
-                                                        width = 1.8.dp,
-                                                        color = Color.White.copy(alpha = 0.92f * hoverProgress),
-                                                        shape = iconShape,
-                                                    ),
+                                                    .drawWithContent {
+                                                        drawContent()
+                                                        val hp = hoverProgressState.value
+                                                        if (hp > 0.01f) {
+                                                            val strokePx = 1.8.dp.toPx()
+                                                            val radiusPx = 12.dp.toPx()
+                                                            drawRoundRect(
+                                                                color = Color.White.copy(alpha = 0.92f * hp),
+                                                                cornerRadius = CornerRadius(radiusPx, radiusPx),
+                                                                style = Stroke(width = strokePx),
+                                                            )
+                                                        }
+                                                    },
                                                 contentAlignment = Alignment.Center,
                                             ) {
                                                 if (iconBmp != null) {
@@ -676,7 +703,7 @@ internal fun GlobalEdgeAppIndexOverlay(
                             scrubState.externalWaveActive = false
                             if (activated) {
                                 val targetKey = hoveredAppKey
-                                val activeList = groupedApps[selectedLetter].orEmpty()
+                                val activeList = currentGroupedApps[currentSelectedLetter].orEmpty()
                                 val hitApp = if (targetKey != null) {
                                     activeList.firstOrNull { it.uniqueUiKey == targetKey }
                                 } else {
@@ -687,13 +714,13 @@ internal fun GlobalEdgeAppIndexOverlay(
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         phase = EdgeIndexPhase.IDLE
                                         hoveredAppKey = null
-                                        onLaunchInMain(hitApp)
+                                        currentOnLaunchInMain(hitApp)
                                     }
                                     !letterLocked && activeList.size == 1 -> {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         phase = EdgeIndexPhase.IDLE
                                         hoveredAppKey = null
-                                        onLaunchInMain(activeList.first())
+                                        currentOnLaunchInMain(activeList.first())
                                     }
                                     !letterLocked && activeList.size > 1 -> {
                                         phase = EdgeIndexPhase.PINNED
@@ -792,25 +819,31 @@ private fun HoverAppLabelPill(label: String) {
 private fun PinnedHintRow(onClose: () -> Unit) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(Color(0x880F172A))
-            .padding(horizontal = 8.dp, vertical = 3.dp),
+            .background(Color(0x990F172A))
+            .padding(start = 10.dp, end = 2.dp),
     ) {
         Text(
             text = "轻点主屏 · 长按副窗",
-            color = Color.White.copy(alpha = 0.78f),
-            fontSize = 10.sp,
+            color = Color.White.copy(alpha = 0.84f),
+            fontSize = 10.5.sp,
         )
-        Icon(
-            imageVector = Icons.Default.Close,
-            contentDescription = "关闭",
-            tint = Color.White.copy(alpha = 0.85f),
+        Box(
             modifier = Modifier
-                .size(13.dp)
-                .clickable(onClick = onClose),
-        )
+                .size(32.dp)
+                .clip(CircleShape)
+                .clickable(role = Role.Button, onClickLabel = "关闭边缘索引", onClick = onClose),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "关闭",
+                tint = Color.White.copy(alpha = 0.90f),
+                modifier = Modifier.size(14.dp),
+            )
+        }
     }
 }
 
@@ -836,6 +869,7 @@ private fun GraceCurveEdgeAlphabetRail(
     if (letters.isEmpty()) return
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val reduceMotion = rememberReduceMotionEnabled()
     val currentOnRailBoundsChanged by rememberUpdatedState(onRailBoundsChanged)
     val currentOnSelectLetter by rememberUpdatedState(onSelectLetter)
     val currentOnFingerYChanged by rememberUpdatedState(onFingerYChanged)
@@ -850,7 +884,7 @@ private fun GraceCurveEdgeAlphabetRail(
 
     val waveProgressState = animateFloatAsState(
         targetValue = if (waveActive) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = 700f),
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.86f, stiffness = 700f),
         label = "edgeCurveWave",
     )
 
@@ -906,54 +940,104 @@ private fun GraceCurveEdgeAlphabetRail(
     ) {
         val cellHeightPx = railHeightPx / letters.size.coerceAtLeast(1)
         val cellHeightDp = with(density) { cellHeightPx.toDp() }
+        val sparseDisplay = cellHeightDp < 13.dp && letters.size > 14
 
         letters.forEachIndexed { index, ch ->
-            val isSelected = if (internalState.active) internalState.selectedIndex == index else ch == selectedLetter
-            val itemCenterY = (index + 0.5f) * cellHeightPx
-            Box(
-                modifier = Modifier
-                    .align(if (side == SidebarSide.RIGHT) Alignment.TopEnd else Alignment.TopStart)
-                    .width(24.dp)
-                    .height(cellHeightDp)
-                    .offset { IntOffset(0, (index * cellHeightPx).roundToInt()) }
-                    .graphicsLayer {
-                        val activeFingerY = if (internalState.active) internalState.fingerY else scrubState.externalFingerY
-                        val activeInwardPx = if (internalState.active) internalState.inwardPx else scrubState.externalInwardPx
-                        val wp = waveProgressState.value
-                        val gaussian = computeAlphabetWaveFactor(itemCenterY, activeFingerY, waveRadiusPx)
-                        translationX = computeAlphabetWaveDisplacementPx(
-                            itemCenterY = itemCenterY,
-                            fingerY = activeFingerY,
-                            waveRadiusPx = waveRadiusPx,
-                            basePullPx = basePullPx,
-                            inwardDistancePx = activeInwardPx,
-                            waveProgress = wp,
-                            directionSign = directionSign,
-                            inwardMultiplier = 0.25f,
-                            maxExtraPullPx = basePullPx * 0.6f,
-                        )
-                        val s = 1f + 0.35f * gaussian * wp
-                        scaleX = s
-                        scaleY = s
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = ch.toString(),
-                    color = when {
-                        isSelected && waveActive -> Color(0xFF93C5FD)
-                        isSelected -> Color.White
-                        else -> Color.White.copy(alpha = 0.76f)
-                    },
-                    style = TextStyle(
-                        fontSize = if (isSelected) 11.5.sp else 9.5.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                        shadow = EdgeGlyphShadow,
-                    ),
-                    modifier = Modifier.wrapContentSize(unbounded = true),
-                    maxLines = 1,
-                )
-            }
+            GraceCurveEdgeLetterItem(
+                ch = ch,
+                index = index,
+                lastIndex = letters.lastIndex,
+                selectedLetter = selectedLetter,
+                sparseDisplay = sparseDisplay,
+                cellHeightPx = cellHeightPx,
+                cellHeightDp = cellHeightDp,
+                internalState = internalState,
+                scrubState = scrubState,
+                waveActive = waveActive,
+                waveProgressState = waveProgressState,
+                waveRadiusPx = waveRadiusPx,
+                basePullPx = basePullPx,
+                directionSign = directionSign,
+                reduceMotion = reduceMotion,
+                modifier = Modifier.align(if (side == SidebarSide.RIGHT) Alignment.TopEnd else Alignment.TopStart),
+            )
         }
+    }
+}
+
+@Composable
+private fun GraceCurveEdgeLetterItem(
+    ch: Char,
+    index: Int,
+    lastIndex: Int,
+    selectedLetter: Char,
+    sparseDisplay: Boolean,
+    cellHeightPx: Float,
+    cellHeightDp: Dp,
+    internalState: InternalRailScrubState,
+    scrubState: EdgeIndexScrubState,
+    waveActive: Boolean,
+    waveProgressState: State<Float>,
+    waveRadiusPx: Float,
+    basePullPx: Float,
+    directionSign: Float,
+    reduceMotion: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val isSelected by remember(internalState, index, ch, selectedLetter) {
+        derivedStateOf {
+            if (internalState.active) internalState.selectedIndex == index else ch == selectedLetter
+        }
+    }
+    val showChar = !sparseDisplay || isSelected || index == 0 || index == lastIndex || index % 2 == 0
+    val itemCenterY = (index + 0.5f) * cellHeightPx
+    Box(
+        modifier = modifier
+            .width(24.dp)
+            .height(cellHeightDp)
+            .offset { IntOffset(0, (index * cellHeightPx).roundToInt()) }
+            .graphicsLayer {
+                if (reduceMotion) {
+                    translationX = 0f
+                    scaleX = 1f
+                    scaleY = 1f
+                } else {
+                    val activeFingerY = if (internalState.active) internalState.fingerY else scrubState.externalFingerY
+                    val activeInwardPx = if (internalState.active) internalState.inwardPx else scrubState.externalInwardPx
+                    val wp = waveProgressState.value
+                    val gaussian = computeAlphabetWaveFactor(itemCenterY, activeFingerY, waveRadiusPx)
+                    translationX = computeAlphabetWaveDisplacementPx(
+                        itemCenterY = itemCenterY,
+                        fingerY = activeFingerY,
+                        waveRadiusPx = waveRadiusPx,
+                        basePullPx = basePullPx,
+                        inwardDistancePx = activeInwardPx,
+                        waveProgress = wp,
+                        directionSign = directionSign,
+                        inwardMultiplier = 0.25f,
+                        maxExtraPullPx = basePullPx * 0.6f,
+                    )
+                    val s = 1f + 0.35f * gaussian * wp
+                    scaleX = s
+                    scaleY = s
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (showChar) ch.toString() else "·",
+            color = when {
+                isSelected && waveActive -> Color(0xFF93C5FD)
+                isSelected -> Color.White
+                else -> Color.White.copy(alpha = if (showChar) 0.76f else 0.42f)
+            },
+            style = TextStyle(
+                fontSize = if (isSelected) 11.5.sp else 9.5.sp,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                shadow = EdgeGlyphShadow,
+            ),
+            modifier = Modifier.wrapContentSize(unbounded = true),
+            maxLines = 1,
+        )
     }
 }

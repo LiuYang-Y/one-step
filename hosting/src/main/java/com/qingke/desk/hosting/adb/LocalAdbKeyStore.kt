@@ -1,6 +1,9 @@
 package com.qingke.desk.hosting.adb
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.system.Os
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -8,27 +11,36 @@ import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
+import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Signature
 import java.security.cert.Certificate
 import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import java.security.spec.PKCS8EncodedKeySpec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * 在应用私有 `noBackupFilesDir` 中生成并持久化本机 ADB TLS 认证所需的 RSA-2048 密钥对与自签名 X.509 证书。
  *
- * 使用纯 JDK API + 轻量 ASN.1 DER 编码器生成 X.509 v3 证书，不额外引入 BouncyCastle。
+ * - Android 设备上优先通过 Android Keystore（AES-256-GCM）对 PKCS#8 私钥信封加密落盘，
+ *   并自动将历史明文 `.pk8` 迁移至加密文件 `.pk8.enc` 后清零删除；
+ * - 所有写入均采用 0600 临时文件原子替换，加载时强制验证证书有效期与 RSA 公私钥配对。
  */
 internal class LocalAdbKeyStore(storageDir: File) {
 
     constructor(context: Context) : this(context.noBackupFilesDir)
 
-    private val keyFile = File(storageDir, "onestep_adb.pk8")
+    private val encryptedKeyFile = File(storageDir, "onestep_adb.pk8.enc")
+    private val legacyPlainKeyFile = File(storageDir, "onestep_adb.pk8")
     private val certFile = File(storageDir, "onestep_adb.crt")
 
     data class AdbIdentity(
@@ -40,30 +52,211 @@ internal class LocalAdbKeyStore(storageDir: File) {
     fun getOrCreate(): AdbIdentity {
         loadExisting()?.let { return it }
         val generated = generateIdentity()
-        keyFile.parentFile?.mkdirs()
-        keyFile.writeBytes(generated.privateKey.encoded)
-        keyFile.setReadable(false, false)
-        keyFile.setReadable(true, true)
-        keyFile.setWritable(false, false)
-        keyFile.setWritable(true, true)
-        certFile.writeBytes(generated.certificate.encoded)
+        persistIdentity(generated)
         return generated
     }
 
+    private fun persistIdentity(identity: AdbIdentity) {
+        certFile.parentFile?.mkdirs()
+        val pk8Bytes = identity.privateKey.encoded
+        val certBytes = identity.certificate.encoded
+        try {
+            val wrapped = wrapWithAndroidKeystore(pk8Bytes)
+            if (wrapped != null) {
+                writeAtomicallyRestricted(encryptedKeyFile, wrapped)
+                secureDeleteFile(legacyPlainKeyFile)
+            } else {
+                writeAtomicallyRestricted(legacyPlainKeyFile, pk8Bytes)
+            }
+            writeAtomicallyRestricted(certFile, certBytes)
+        } finally {
+            pk8Bytes.fill(0)
+        }
+    }
+
     private fun loadExisting(): AdbIdentity? {
-        if (!keyFile.exists() || !certFile.exists()) return null
+        if (!certFile.exists()) return null
+        val certBytes = runCatching { certFile.readBytes() }.getOrNull() ?: return null
+        val cert = runCatching {
+            CertificateFactory.getInstance("X.509")
+                .generateCertificate(ByteArrayInputStream(certBytes))
+        }.getOrNull() ?: return null
+        if (!isCertificateValid(cert)) return null
+
+        // 1. 优先加载 Android Keystore 信封加密私钥
+        if (encryptedKeyFile.exists()) {
+            val encBytes = runCatching { encryptedKeyFile.readBytes() }.getOrNull()
+            val plainKeyBytes = encBytes?.let { unwrapWithAndroidKeystore(it) }
+            if (plainKeyBytes != null) {
+                try {
+                    val identity = decodeAndVerifyPair(plainKeyBytes, cert)
+                    if (identity != null) {
+                        if (legacyPlainKeyFile.exists()) {
+                            secureDeleteFile(legacyPlainKeyFile)
+                        }
+                        return identity
+                    }
+                } finally {
+                    plainKeyBytes.fill(0)
+                }
+            }
+        }
+
+        // 2. 兼容历史明文 .pk8（Android 环境下自动迁移至 Keystore 加密存储）
+        if (legacyPlainKeyFile.exists()) {
+            val plainKeyBytes = runCatching { legacyPlainKeyFile.readBytes() }.getOrNull() ?: return null
+            try {
+                val identity = decodeAndVerifyPair(plainKeyBytes, cert) ?: return null
+                val wrapped = wrapWithAndroidKeystore(plainKeyBytes)
+                if (wrapped != null) {
+                    runCatching {
+                        writeAtomicallyRestricted(encryptedKeyFile, wrapped)
+                        secureDeleteFile(legacyPlainKeyFile)
+                    }
+                }
+                return identity
+            } finally {
+                plainKeyBytes.fill(0)
+            }
+        }
+
+        return null
+    }
+
+    private fun decodeAndVerifyPair(keyBytes: ByteArray, cert: Certificate): AdbIdentity? {
         return runCatching {
-            val keyBytes = keyFile.readBytes()
-            val certBytes = certFile.readBytes()
             val keySpec = PKCS8EncodedKeySpec(keyBytes)
             val privateKey = KeyFactory.getInstance("RSA").generatePrivate(keySpec)
-            val cert = CertificateFactory.getInstance("X.509")
-                .generateCertificate(ByteArrayInputStream(certBytes))
+            if (!verifyKeyMatchesCert(privateKey, cert)) return null
             AdbIdentity(privateKey = privateKey, certificate = cert)
         }.getOrNull()
     }
 
+    private fun isCertificateValid(cert: Certificate): Boolean {
+        val x509 = cert as? X509Certificate ?: return false
+        return runCatching {
+            x509.checkValidity()
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun verifyKeyMatchesCert(privateKey: PrivateKey, cert: Certificate): Boolean {
+        return runCatching {
+            val challenge = ByteArray(16)
+            SecureRandom().nextBytes(challenge)
+            val signer = Signature.getInstance("SHA256withRSA")
+            signer.initSign(privateKey)
+            signer.update(challenge)
+            val sig = signer.sign()
+            val verifier = Signature.getInstance("SHA256withRSA")
+            verifier.initVerify(cert.publicKey)
+            verifier.update(challenge)
+            verifier.verify(sig)
+        }.getOrDefault(false)
+    }
+
+    private fun writeAtomicallyRestricted(target: File, data: ByteArray) {
+        val parent = target.parentFile ?: error("Missing parent directory for ${target.name}")
+        parent.mkdirs()
+        val tmp = File(parent, ".${target.name}.${System.nanoTime()}.tmp")
+        try {
+            tmp.outputStream().use { out ->
+                out.write(data)
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+            restrictOwnerOnly(tmp)
+            if (!tmp.renameTo(target)) {
+                // Windows / 跨文件系统回退
+                target.delete()
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(data)
+                    restrictOwnerOnly(target)
+                }
+            }
+        } finally {
+            if (tmp.exists()) {
+                runCatching { tmp.delete() }
+            }
+        }
+    }
+
+    private fun restrictOwnerOnly(file: File) {
+        runCatching { Os.chmod(file.absolutePath, 0x180) } // 0600
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
+    }
+
+    private fun secureDeleteFile(file: File) {
+        if (!file.exists()) return
+        runCatching {
+            val len = file.length().coerceIn(0L, 65_536L).toInt()
+            if (len > 0) {
+                file.writeBytes(ByteArray(len))
+            }
+            file.delete()
+        }
+    }
+
+    private fun getOrCreateKeystoreSecretKey(): SecretKey? {
+        return runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+            if (existing != null) return@runCatching existing
+            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGenerator.init(spec)
+            keyGenerator.generateKey()
+        }.getOrNull()
+    }
+
+    private fun wrapWithAndroidKeystore(plainBytes: ByteArray): ByteArray? {
+        val secretKey = getOrCreateKeystoreSecretKey() ?: return null
+        return runCatching {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            val iv = cipher.iv
+            val ciphertext = cipher.doFinal(plainBytes)
+            ByteArrayOutputStream(ENVELOPE_MAGIC.size + 1 + iv.size + ciphertext.size).apply {
+                write(ENVELOPE_MAGIC)
+                write(iv.size)
+                write(iv)
+                write(ciphertext)
+            }.toByteArray()
+        }.getOrNull()
+    }
+
+    private fun unwrapWithAndroidKeystore(envelope: ByteArray): ByteArray? {
+        if (envelope.size <= ENVELOPE_MAGIC.size + 2) return null
+        for (i in ENVELOPE_MAGIC.indices) {
+            if (envelope[i] != ENVELOPE_MAGIC[i]) return null
+        }
+        val ivLen = envelope[ENVELOPE_MAGIC.size].toInt() and 0xFF
+        val cipherOffset = ENVELOPE_MAGIC.size + 1 + ivLen
+        if (ivLen < 12 || cipherOffset >= envelope.size) return null
+        val secretKey = getOrCreateKeystoreSecretKey() ?: return null
+        return runCatching {
+            val iv = envelope.copyOfRange(ENVELOPE_MAGIC.size + 1, cipherOffset)
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            cipher.doFinal(envelope, cipherOffset, envelope.size - cipherOffset)
+        }.getOrNull()
+    }
+
     companion object {
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val KEYSTORE_ALIAS = "onestep_local_adb_wrap_v1"
+        private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
+        private val ENVELOPE_MAGIC = byteArrayOf('O'.code.toByte(), 'S'.code.toByte(), 'K'.code.toByte(), '1'.code.toByte())
         private const val VALIDITY_MS = 10L * 365 * 24 * 60 * 60 * 1000L
         private const val CLOCK_SKEW_GRACE_MS = 24L * 60 * 60 * 1000L
 

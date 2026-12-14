@@ -12,19 +12,16 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -36,23 +33,22 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AttachFile
@@ -63,12 +59,12 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Smartphone
-import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -82,6 +78,8 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shadow
@@ -93,19 +91,25 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.qingke.desk.core.ui.DeskLiquidGlassBox
+import com.qingke.desk.core.ui.rememberReduceMotionEnabled
 import com.qingke.desk.hosting.ShizukuStatus
-import com.qingke.desk.hosting.SlotAspect
 import com.qingke.desk.hosting.VdHostController
-import com.qingke.desk.hosting.ui.OneStepSlotView
 
 @Composable
 internal fun HeaderIconBtn(
@@ -117,20 +121,20 @@ internal fun HeaderIconBtn(
 ) {
     Box(
         modifier = Modifier
-            .size(26.dp)
-            .clip(RoundedCornerShape(7.dp))
+            .size(30.dp)
+            .clip(RoundedCornerShape(8.dp))
             .background(
                 if (active) activeTint.copy(alpha = 0.22f)
                 else Color.Transparent,
             )
-            .clickable(onClick = onClick),
+            .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDesc,
-            tint = if (active) activeTint else Color.White.copy(alpha = 0.85f),
-            modifier = Modifier.size(15.dp),
+            tint = if (active) activeTint else Color.White.copy(alpha = 0.88f),
+            modifier = Modifier.size(16.dp),
         )
     }
 }
@@ -140,17 +144,16 @@ internal fun OneStepTopSubTaskStrip(
     height: Dp,
     gap: Dp,
     slots: List<WorkspaceSlotItem?>,
-    slotAspect: SlotAspect,
     infiniteWindows: Boolean,
     mainHasLiveApp: Boolean,
-    vdController: VdHostController,
-    onOpenShizukuGuide: () -> Unit,
     onStashFromMain: (Int?) -> Unit,
     transitionBounds: WorkspaceSlotBounds? = null,
     scrollState: ScrollState = rememberScrollState(),
     highlightedDropIndex: Int? = null,
 ) {
-    transitionBounds?.topStripInfinite = infiniteWindows
+    SideEffect {
+        transitionBounds?.topStripInfinite = infiniteWindows
+    }
     if (!infiniteWindows) {
         Row(
             modifier = Modifier
@@ -187,9 +190,11 @@ internal fun OneStepTopSubTaskStrip(
             }
             val cellWidth = ((maxWidth - gap * FIXED_TOP_SLOT_COUNT) / divisor)
                 .coerceAtLeast(72.dp)
-            with(density) {
-                transitionBounds?.topStripCellWidthPx = cellWidth.toPx()
-                transitionBounds?.topStripGapPx = gap.toPx()
+            val cellWidthPx = with(density) { cellWidth.toPx() }
+            val gapPx = with(density) { gap.toPx() }
+            SideEffect {
+                transitionBounds?.topStripCellWidthPx = cellWidthPx
+                transitionBounds?.topStripGapPx = gapPx
             }
             Row(
                 modifier = Modifier
@@ -272,9 +277,9 @@ private fun SubTaskCellPlaceholder(
                     color = when {
                         highlighted -> Color(0xFFE0F2FE)
                         mainHasLiveApp -> Color(0xFFBFDBFE)
-                        else -> Color.White.copy(alpha = 0.42f)
+                        else -> Color.White.copy(alpha = 0.68f)
                     },
-                    fontSize = 9.sp,
+                    fontSize = 9.5.sp,
                 )
             }
         }
@@ -287,72 +292,10 @@ private fun SubTaskCellPlaceholder(
     }
 }
 
-@Composable
-internal fun WorkspaceSplitDivider(
-    isVerticalDivider: Boolean,
-    onDragStart: () -> Unit,
-    onDragDelta: (Float) -> Unit,
-    onDragEnd: () -> Unit,
-    onDoubleTapReset: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var dragging by remember { mutableStateOf(false) }
-    val handleModifier = if (isVerticalDivider) {
-        Modifier
-            .width(3.dp)
-            .height(if (dragging) 46.dp else 34.dp)
-    } else {
-        Modifier
-            .width(if (dragging) 46.dp else 34.dp)
-            .height(3.dp)
-    }
-    Box(
-        modifier = modifier
-            .then(
-                if (isVerticalDivider) Modifier.width(10.dp).fillMaxHeight()
-                else Modifier.fillMaxWidth().height(10.dp),
-            )
-            .background(Color(0xFF050912).copy(alpha = if (dragging) 0.72f else 0.42f))
-            .pointerInput(isVerticalDivider) {
-                detectTapGestures(
-                    onDoubleTap = { onDoubleTapReset() },
-                )
-            }
-            .pointerInput(isVerticalDivider) {
-                detectDragGestures(
-                    onDragStart = {
-                        dragging = true
-                        onDragStart()
-                    },
-                    onDragEnd = {
-                        dragging = false
-                        onDragEnd()
-                    },
-                    onDragCancel = {
-                        dragging = false
-                        onDragEnd()
-                    },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        onDragDelta(if (isVerticalDivider) dragAmount.x else dragAmount.y)
-                    },
-                )
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = handleModifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (dragging) Color(0xFF60A5FA) else Color.White.copy(alpha = 0.42f)),
-        )
-    }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun OneStepMainStage(
     mainSlot: WorkspaceSlotItem?,
-    slotAspect: SlotAspect,
     isPortraitLayout: Boolean,
     showingLauncher: Boolean,
     hasOverlay: Boolean = false,
@@ -367,27 +310,34 @@ internal fun OneStepMainStage(
     onAppClick: (InstalledLauncherApp) -> Unit,
     onAppLongClick: () -> Unit,
     onResumeMainApp: () -> Unit,
-    onShowLauncher: () -> Unit,
-    onStashMain: () -> Unit,
-    onMoveMainToPortrait: () -> Unit,
     onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
     onOpenTransfer: () -> Unit = {},
     transferItemCount: Int = 0,
-    onCloseMain: () -> Unit,
     hideBuiltInAlphabetRail: Boolean = false,
     transitionBounds: WorkspaceSlotBounds? = null,
-    modifier: Modifier = Modifier,
+    onExpandCollapsedTopMedia: (() -> Unit)? = null,
+    onOpenLandscapeSide: (() -> Unit)? = null,
+    bottomNavAvoidDp: Dp = 0.dp,
+    launcherBottomPadding: Dp = 0.dp,
 ) {
-    val mainZoneModifier = modifier.onGloballyPositioned {
-        transitionBounds?.update(MainZone, it.boundsInRoot())
-    }
     if (!showingLauncher && mainSlot != null) {
-        Box(
-            modifier = mainZoneModifier
-                .clipToBounds()
-                .background(Color.Black),
-        )
+        Box(modifier = modifier) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = bottomNavAvoidDp)
+                    .onGloballyPositioned {
+                        transitionBounds?.update(MainZone, it.boundsInRoot())
+                    }
+                    .clipToBounds()
+                    .background(Color.Black),
+            )
+        }
     } else {
+        val mainZoneModifier = modifier.onGloballyPositioned {
+            transitionBounds?.update(MainZone, it.boundsInRoot())
+        }
         var searchExpanded by remember { mutableStateOf(false) }
         var showAllApps by remember { mutableStateOf(false) }
         var selectedLetter by remember { mutableStateOf<Char?>(null) }
@@ -461,13 +411,16 @@ internal fun OneStepMainStage(
         val dateFmt = remember { java.time.format.DateTimeFormatter.ofPattern("M月d日 EEEE", java.util.Locale.CHINA) }
         var clockText by remember { mutableStateOf(timeFmt.format(java.time.LocalDateTime.now())) }
         var dateText by remember { mutableStateOf(dateFmt.format(java.time.LocalDateTime.now())) }
-        LaunchedEffect(Unit) {
-            while (true) {
-                val now = java.time.LocalDateTime.now()
-                clockText = timeFmt.format(now)
-                dateText = dateFmt.format(now)
-                val delayMs = ((60 - now.second) * 1000L - now.nano / 1_000_000L).coerceAtLeast(250L)
-                kotlinx.coroutines.delay(delayMs)
+        val clockLifecycleOwner = LocalLifecycleOwner.current
+        LaunchedEffect(clockLifecycleOwner) {
+            clockLifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    val now = java.time.LocalDateTime.now()
+                    clockText = timeFmt.format(now)
+                    dateText = dateFmt.format(now)
+                    val delayMs = ((60 - now.second) * 1000L - now.nano / 1_000_000L).coerceAtLeast(250L)
+                    kotlinx.coroutines.delay(delayMs)
+                }
             }
         }
 
@@ -480,7 +433,16 @@ internal fun OneStepMainStage(
         Box(
             modifier = mainZoneModifier
                 .fillMaxSize()
+                .imePadding()
                 .drawBehind {
+                    // 透明壁纸模式加极轻渐变 scrim，保障亮壁纸下白字与图标可读性
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.Black.copy(alpha = 0.22f),
+                            0.45f to Color.Black.copy(alpha = 0.08f),
+                            1f to Color.Black.copy(alpha = 0.20f),
+                        ),
+                    )
                     val alpha = when {
                         searchExpanded -> 0.36f * searchDimState.value * (searchTransition?.searchBackground ?: 1f)
                         drawerOpen -> 0.32f * homeListMotion.drawer.value.x
@@ -490,7 +452,7 @@ internal fun OneStepMainStage(
                         drawRect(Color.Black.copy(alpha = alpha))
                     }
                 }
-                .padding(start = 18.dp, end = 6.dp, top = 10.dp, bottom = 6.dp),
+                .padding(start = 18.dp, end = 6.dp, top = 10.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -504,7 +466,12 @@ internal fun OneStepMainStage(
                     verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         Text(
                             text = clockText,
                             maxLines = 1,
@@ -524,8 +491,10 @@ internal fun OneStepMainStage(
                         )
                         Text(
                             text = dateText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             style = TextStyle(
-                                color = Color.White.copy(alpha = 0.84f),
+                                color = Color.White.copy(alpha = 0.86f),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Normal,
                                 shadow = Shadow(
@@ -561,6 +530,58 @@ internal fun OneStepMainStage(
                                     color = Color(0xFFFDE68A),
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+
+                        if (onExpandCollapsedTopMedia != null) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0xFF10B981).copy(alpha = 0.28f))
+                                    .border(0.8.dp, Color(0xFF34D399).copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                                    .clickable(role = Role.Button, onClick = onExpandCollapsedTopMedia)
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "展开顶屏",
+                                    tint = Color(0xFFA7F3D0),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "顶屏",
+                                    color = Color(0xFFECFDF5),
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+
+                        if (onOpenLandscapeSide != null) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0xFF10B981).copy(alpha = 0.28f))
+                                    .border(0.8.dp, Color(0xFF34D399).copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                                    .clickable(role = Role.Button, onClick = onOpenLandscapeSide)
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Smartphone,
+                                    contentDescription = "打开独立竖屏侧窗",
+                                    tint = Color(0xFFA7F3D0),
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "侧窗",
+                                    color = Color(0xFFECFDF5),
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
                                 )
                             }
                         }
@@ -639,11 +660,12 @@ internal fun OneStepMainStage(
                     visible = searchExpanded,
                     enter = fadeIn(tween(120)) + expandVertically(tween(150)),
                     exit = fadeOut(tween(120)) + shrinkVertically(tween(150)),
+                    label = "workspaceSearchBar",
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(34.dp)
+                            .height(38.dp)
                             .onGloballyPositioned { coords ->
                                 searchTransition?.searchBounds = coords.boundsInRoot()
                             }
@@ -653,14 +675,14 @@ internal fun OneStepMainStage(
                             .clip(RoundedCornerShape(999.dp))
                             .background(Color(0xFF0F172A).copy(alpha = 0.84f))
                             .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(999.dp))
-                            .padding(horizontal = 12.dp),
+                            .padding(start = 12.dp, end = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Default.Search,
                             contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.7f),
+                            tint = Color.White.copy(alpha = 0.78f),
                             modifier = Modifier.size(14.dp),
                         )
                         BasicTextField(
@@ -676,7 +698,7 @@ internal fun OneStepMainStage(
                                 if (searchQuery.isEmpty()) {
                                     Text(
                                         text = "搜索应用名或拼音首字母（如 wx）…",
-                                        color = Color.White.copy(alpha = 0.5f),
+                                        color = Color.White.copy(alpha = 0.68f),
                                         fontSize = 11.5.sp,
                                         maxLines = 1,
                                     )
@@ -685,14 +707,20 @@ internal fun OneStepMainStage(
                             },
                         )
                         if (searchQuery.isNotEmpty()) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "清空",
-                                tint = Color.White.copy(alpha = 0.75f),
+                            Box(
                                 modifier = Modifier
-                                    .size(14.dp)
-                                    .clickable { onSearchQueryChange("") },
-                            )
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable(role = Role.Button, onClick = { onSearchQueryChange("") }),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "清空搜索",
+                                    tint = Color.White.copy(alpha = 0.84f),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -711,12 +739,12 @@ internal fun OneStepMainStage(
                         )
                         Text(
                             text = "· 返回收藏",
-                            color = Color.White.copy(alpha = 0.65f),
-                            fontSize = 11.sp,
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontSize = 11.5.sp,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { selectedLetter = null }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                .clickable(role = Role.Button) { selectedLetter = null }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
                         )
                     }
                 } else if (showAllApps && searchQuery.isBlank()) {
@@ -726,18 +754,18 @@ internal fun OneStepMainStage(
                     ) {
                         Text(
                             text = "全部应用 (${apps.size})",
-                            color = Color.White.copy(alpha = 0.85f),
+                            color = Color.White.copy(alpha = 0.88f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
                             text = "· 返回收藏",
                             color = Color(0xFF93C5FD),
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { showAllApps = false }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                .clickable(role = Role.Button) { showAllApps = false }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
                         )
                     }
                 }
@@ -755,10 +783,14 @@ internal fun OneStepMainStage(
                                 .graphicsLayer {
                                     alpha = searchTransition?.searchResultsAlpha ?: 1f
                                 },
-                            contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp),
+                            contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp + launcherBottomPadding),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            items(apps, key = { "search-${it.uniqueUiKey}" }) { app ->
+                            items(
+                                items = apps,
+                                key = { "search-${it.uniqueUiKey}" },
+                                contentType = { "app-row" },
+                            ) { app ->
                                 NiagaraAppRow(
                                     app = app,
                                     isRunning = app.appKey in activePackages,
@@ -779,13 +811,17 @@ internal fun OneStepMainStage(
                                         translationY = if (drawerTransition != null) 0f else h.y * pageLiftDistance
                                     }
                                     .graceRadialReveal(drawerTransition, reveal = false),
-                                contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp),
+                                contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp + launcherBottomPadding),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                item(key = "niagara-spacer") {
+                                item(key = "niagara-spacer", contentType = "spacer") {
                                     Spacer(modifier = Modifier.height(if (isPortraitLayout) 28.dp else 6.dp))
                                 }
-                                items(favoriteApps, key = { "fav-${it.uniqueUiKey}" }) { app ->
+                                items(
+                                    items = favoriteApps,
+                                    key = { "fav-${it.uniqueUiKey}" },
+                                    contentType = { "app-row" },
+                                ) { app ->
                                     NiagaraAppRow(
                                         app = app,
                                         isRunning = app.appKey in activePackages,
@@ -795,19 +831,19 @@ internal fun OneStepMainStage(
                                     )
                                 }
                                 if (apps.size > favoriteApps.size) {
-                                    item(key = "niagara-all-entry") {
+                                    item(key = "niagara-all-entry", contentType = "all-entry") {
                                         Row(
                                             modifier = Modifier
                                                 .padding(top = 8.dp)
                                                 .clip(RoundedCornerShape(10.dp))
-                                                .clickable { showAllApps = true }
+                                                .clickable(role = Role.Button) { showAllApps = true }
                                                 .padding(horizontal = 6.dp, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
                                             Text(
                                                 text = "▸ 全部应用（共 ${apps.size} 个）",
-                                                color = Color.White.copy(alpha = 0.72f),
+                                                color = Color.White.copy(alpha = 0.80f),
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Medium,
                                             )
@@ -827,10 +863,14 @@ internal fun OneStepMainStage(
                                         translationY = if (drawerTransition != null) 0f else d.y * pageLiftDistance
                                     }
                                     .graceRadialReveal(drawerTransition, reveal = true),
-                                contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp),
+                                contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp + launcherBottomPadding),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                items(drawerApps, key = { "drawer-${it.uniqueUiKey}" }) { app ->
+                                items(
+                                    items = drawerApps,
+                                    key = { "drawer-${it.uniqueUiKey}" },
+                                    contentType = { "app-row" },
+                                ) { app ->
                                     NiagaraAppRow(
                                         app = app,
                                         isRunning = app.appKey in activePackages,
@@ -878,7 +918,7 @@ internal fun OneStepMainStage(
                 onLongPress = onOpenSettings,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 46.dp, bottom = 12.dp),
+                    .padding(end = 46.dp, bottom = 12.dp + launcherBottomPadding),
             )
 
             orbTransition?.let { transition ->
@@ -905,8 +945,9 @@ private fun NiagaraAppRow(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
+    val reduceMotion = rememberReduceMotionEnabled()
     val pressScaleState = animateFloatAsState(
-        targetValue = if (isPressed) 0.965f else 1f,
+        targetValue = if (isPressed && !reduceMotion) 0.965f else 1f,
         animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
         label = "rowPressScale",
     )
@@ -914,6 +955,11 @@ private fun NiagaraAppRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                if (isRunning) {
+                    stateDescription = "运行中"
+                }
+            }
             .graphicsLayer {
                 val s = pressScaleState.value
                 scaleX = s
@@ -942,14 +988,14 @@ private fun NiagaraAppRow(
             if (appIconBmp != null) {
                 Image(
                     bitmap = appIconBmp,
-                    contentDescription = app.label,
+                    contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
                 Icon(
                     imageVector = Icons.Default.Apps,
-                    contentDescription = app.label,
+                    contentDescription = null,
                     tint = Color.White,
                     modifier = Modifier.size(22.dp),
                 )
@@ -981,61 +1027,34 @@ private fun NiagaraAppRow(
 }
 
 @Composable
-private fun MiniStageAction(
-    icon: ImageVector,
-    label: String?,
-    contentDesc: String? = label,
-    tint: Color = Color.White,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 5.dp, vertical = 2.5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDesc,
-            tint = tint,
-            modifier = Modifier.size(12.dp),
-        )
-        if (label != null) {
-            Text(
-                text = label,
-                color = tint,
-                fontSize = 9.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
 internal fun OneStepPortraitSidePane(
     slot: WorkspaceSlotItem?,
-    slotAspect: SlotAspect,
     paneTitle: String,
     suggestedApps: List<InstalledLauncherApp>,
     mainHasApp: Boolean,
-    vdController: VdHostController,
-    onOpenShizukuGuide: () -> Unit,
     onPickApp: (InstalledLauncherApp) -> Unit,
     onMoveMainToPortrait: () -> Unit,
-    onSwapWithMain: () -> Unit,
     onClosePortrait: () -> Unit,
-    transitionBounds: WorkspaceSlotBounds? = null,
     modifier: Modifier = Modifier,
+    transitionBounds: WorkspaceSlotBounds? = null,
+    bottomNavAvoidDp: Dp = 0.dp,
 ) {
-    val sideZoneModifier = modifier.onGloballyPositioned {
-        transitionBounds?.update(SideZone, it.boundsInRoot())
-    }
     if (slot != null) {
-        Box(modifier = sideZoneModifier.background(Color(0xFF0A0F1A)))
+        Box(modifier = modifier) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = bottomNavAvoidDp)
+                    .onGloballyPositioned {
+                        transitionBounds?.update(SideZone, it.boundsInRoot())
+                    }
+                    .background(Color(0xFF0A0F1A)),
+            )
+        }
     } else {
+        val sideZoneModifier = modifier.onGloballyPositioned {
+            transitionBounds?.update(SideZone, it.boundsInRoot())
+        }
         DeskLiquidGlassBox(
             modifier = sideZoneModifier,
             shape = RectangleShape,
@@ -1092,9 +1111,9 @@ internal fun OneStepPortraitSidePane(
 
                 Text(
                     text = "点选应用以 9:16 竖屏在侧窗独立运行：",
-                    color = Color.White.copy(alpha = 0.56f),
-                    fontSize = 9.5.sp,
-                    lineHeight = 13.sp,
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
                 )
 
                 LazyVerticalGrid(
@@ -1105,7 +1124,11 @@ internal fun OneStepPortraitSidePane(
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    items(suggestedApps, key = { "side-${it.uniqueUiKey}" }) { app ->
+                    items(
+                        items = suggestedApps,
+                        key = { "side-${it.uniqueUiKey}" },
+                        contentType = { "side-app" },
+                    ) { app ->
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
@@ -1150,16 +1173,20 @@ internal fun OneStepVerticalSubTaskRail(
     infiniteWindows: Boolean,
     mainHasLiveApp: Boolean,
     onStashFromMain: (Int?) -> Unit,
+    modifier: Modifier = Modifier,
+    visibleSlotCount: Int = PORTRAIT_VISIBLE_SUB_SLOTS,
     transitionBounds: WorkspaceSlotBounds? = null,
     scrollState: ScrollState = rememberScrollState(),
     highlightedDropIndex: Int? = null,
-    modifier: Modifier = Modifier,
 ) {
-    transitionBounds?.topStripVertical = true
-    transitionBounds?.topStripInfinite = infiniteWindows
+    val baseVisibleSlots = visibleSlotCount.coerceAtLeast(1)
+    SideEffect {
+        transitionBounds?.topStripVertical = true
+        transitionBounds?.topStripInfinite = infiniteWindows
+    }
     if (!infiniteWindows) {
         val visibleCount = maxOf(
-            PORTRAIT_VISIBLE_SUB_SLOTS,
+            baseVisibleSlots,
             slots.indexOfLast { it != null } + 1,
         ).coerceAtMost(slots.size)
         Column(
@@ -1187,16 +1214,18 @@ internal fun OneStepVerticalSubTaskRail(
                 .width(width)
                 .onGloballyPositioned { transitionBounds?.update(TopStripZone, it.boundsInRoot()) },
         ) {
-            val divisor = if (slots.count { it != null } >= PORTRAIT_VISIBLE_SUB_SLOTS || slots.size > PORTRAIT_VISIBLE_SUB_SLOTS) {
-                3.22f
+            val divisor = if (slots.count { it != null } >= baseVisibleSlots || slots.size > baseVisibleSlots) {
+                baseVisibleSlots + 0.22f
             } else {
-                PORTRAIT_VISIBLE_SUB_SLOTS.toFloat()
+                baseVisibleSlots.toFloat()
             }
-            val cellHeight = ((maxHeight - gap * (PORTRAIT_VISIBLE_SUB_SLOTS - 1)) / divisor)
-                .coerceAtLeast(80.dp)
-            with(density) {
-                transitionBounds?.topStripCellHeightPx = cellHeight.toPx()
-                transitionBounds?.topStripGapPx = gap.toPx()
+            val cellHeight = ((maxHeight - gap * (baseVisibleSlots - 1)) / divisor)
+                .coerceAtLeast(64.dp)
+            val cellHeightPx = with(density) { cellHeight.toPx() }
+            val gapPx = with(density) { gap.toPx() }
+            SideEffect {
+                transitionBounds?.topStripCellHeightPx = cellHeightPx
+                transitionBounds?.topStripGapPx = gapPx
             }
             Column(
                 modifier = Modifier
@@ -1242,46 +1271,108 @@ internal fun OneStepTopMediaStage(
     onPickApp: (InstalledLauncherApp) -> Unit,
     onMoveMainToMedia: () -> Unit,
     onToggleCollapsed: () -> Unit,
-    transitionBounds: WorkspaceSlotBounds? = null,
     modifier: Modifier = Modifier,
+    transitionBounds: WorkspaceSlotBounds? = null,
 ) {
     if (collapsed) {
+        val density = LocalDensity.current
+        val expandDragThresholdPx = with(density) { 10.dp.toPx() }
+        val maxCancelHorizontalPx = with(density) { 42.dp.toPx() }
+        val currentToggle by androidx.compose.runtime.rememberUpdatedState(onToggleCollapsed)
+        val desc = if (slot != null) "展开 ${slot.app.label}" else "展开顶部播放区"
         Box(
             modifier = modifier
                 .height(totalHeight)
                 .clipToBounds()
                 .background(Color(0xFF0C1424))
-                .clickable(onClick = onToggleCollapsed),
+                .semantics {
+                    role = Role.Button
+                    contentDescription = desc
+                    onClick(label = desc) {
+                        currentToggle()
+                        true
+                    }
+                }
+                .pointerInput(Unit) {
+                    // 统一在单手势作用域内同时支持「轻点即开」与「下滑即开」，避免 detectVerticalDragGestures 与 clickable 抢事件吞点击
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val startPos = down.position
+                        var triggered = false
+                        var cancelled = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull() ?: break
+                            if (!change.pressed) {
+                                if (!triggered && !cancelled) {
+                                    triggered = true
+                                    currentToggle()
+                                }
+                                break
+                            }
+                            val dx = kotlin.math.abs(change.position.x - startPos.x)
+                            val dy = change.position.y - startPos.y
+                            if (!triggered && dy > expandDragThresholdPx && dy > dx * 0.6f) {
+                                triggered = true
+                                change.consume()
+                                currentToggle()
+                            } else if (dx > maxCancelHorizontalPx && dx > kotlin.math.abs(dy) * 1.6f) {
+                                cancelled = true
+                            }
+                        }
+                    }
+                }
+                .padding(horizontal = 12.dp, vertical = 2.dp),
+            contentAlignment = Alignment.Center,
         ) {
+            val slotIconBmp = slot?.let { rememberAppIcon(it.app.packageName, it.app.activityName, it.app.userId) }
             Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 12.dp),
+                    .heightIn(min = 20.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        if (slot != null) Color(0xFF3B82F6).copy(alpha = 0.28f)
+                        else Color.White.copy(alpha = 0.08f),
+                    )
+                    .border(
+                        0.7.dp,
+                        if (slot != null) Color(0xFF60A5FA).copy(alpha = 0.50f)
+                        else Color.White.copy(alpha = 0.16f),
+                        RoundedCornerShape(999.dp),
+                    )
+                    .padding(horizontal = 10.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                val slotIconBmp = slot?.let { rememberAppIcon(it.app.packageName, it.app.activityName, it.app.userId) }
                 if (slotIconBmp != null) {
                     Image(
                         bitmap = slotIconBmp,
                         contentDescription = slot.app.label,
                         modifier = Modifier
-                            .size(16.dp)
-                            .clip(RoundedCornerShape(4.dp)),
+                            .size(13.dp)
+                            .clip(RoundedCornerShape(3.dp)),
                     )
                 } else {
                     Icon(
                         imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "展开横屏播放区",
+                        contentDescription = null,
                         tint = Color(0xFF60A5FA),
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(12.dp),
                     )
                 }
+                Text(
+                    text = "展开",
+                    color = if (slot != null) Color(0xFFEFF6FF) else Color.White.copy(alpha = 0.85f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Icon(
                     imageVector = Icons.Default.KeyboardArrowDown,
                     contentDescription = "展开横屏播放区",
                     tint = Color(0xFF93C5FD),
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(16.dp),
                 )
             }
         }
@@ -1302,7 +1393,7 @@ internal fun OneStepTopMediaStage(
             cornerRadius = 0.dp,
             showBorder = false,
             tintColor = Color(0xFF0C1424),
-            tintAlpha = 0.78f,
+            tintAlpha = 0.82f,
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
@@ -1314,29 +1405,47 @@ internal fun OneStepTopMediaStage(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        tint = Color(0xFF60A5FA),
-                        modifier = Modifier.size(15.dp),
-                    )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        if (mainHasApp) {
-                            HeaderIconBtn(
-                                icon = Icons.Default.VerticalAlignTop,
-                                contentDesc = "移入主应用",
-                                active = true,
-                                onClick = onMoveMainToMedia,
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            tint = Color(0xFF60A5FA),
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = "顶部播放区",
+                            color = Color.White.copy(alpha = 0.88f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                    if (mainHasApp) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFF3B82F6).copy(alpha = 0.24f))
+                                .clickable(role = Role.Button, onClick = onMoveMainToMedia)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VerticalAlignTop,
+                                contentDescription = "移入主应用",
+                                tint = Color(0xFF93C5FD),
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "移入主应用",
+                                color = Color(0xFF93C5FD),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
                             )
                         }
-                        HeaderIconBtn(
-                            icon = Icons.Default.KeyboardArrowUp,
-                            contentDesc = "折叠播放区",
-                            onClick = onToggleCollapsed,
-                        )
                     }
                 }
 
@@ -1344,8 +1453,8 @@ internal fun OneStepTopMediaStage(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(4),
@@ -1355,7 +1464,11 @@ internal fun OneStepTopMediaStage(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        items(suggestedApps, key = { "media-${it.uniqueUiKey}" }) { app ->
+                        items(
+                            items = suggestedApps,
+                            key = { "media-${it.uniqueUiKey}" },
+                            contentType = { "media-app" },
+                        ) { app ->
                             Column(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
@@ -1385,6 +1498,39 @@ internal fun OneStepTopMediaStage(
                                 )
                             }
                         }
+                    }
+                }
+
+                // 底部居中宽大收起栏：单手大拇指轻松够到，无需伸手按屏幕最右上角
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(32.dp)
+                        .background(Color(0xFF111A2E))
+                        .clickable(role = Role.Button, onClick = onToggleCollapsed),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xFF3B82F6).copy(alpha = 0.22f))
+                            .border(0.6.dp, Color(0xFF60A5FA).copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 14.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = "收起顶部播放区",
+                            tint = Color(0xFF93C5FD),
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = "收起顶部播放区",
+                            color = Color(0xFFBFDBFE),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 }
             }

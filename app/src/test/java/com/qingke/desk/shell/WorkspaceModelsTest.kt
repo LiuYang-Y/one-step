@@ -58,4 +58,35 @@ class WorkspaceModelsTest {
         assertEquals("com.tencent.mm@999", clone.appKey)
         assertEquals(999, clone.toHostTarget().userId)
     }
+
+    @Test
+    fun parseThirdPartyPackagesRejectsMalformedAndInjectionEntries() {
+        val output = """
+            package:com.tencent.mm
+            package:com.bad;rm -rf /
+            package:not_dotted
+            package:com.example.good_app
+            unrelated:com.ignored.app
+        """.trimIndent()
+        assertEquals(
+            listOf("com.tencent.mm", "com.example.good_app"),
+            parseThirdPartyPackages(output),
+        )
+    }
+
+    @Test
+    fun computePinyinIndexHandlesAsciiEmptyAndSymbols() {
+        val empty = computePinyinIndex("   ")
+        assertEquals('#', empty.first)
+        assertEquals("", empty.second)
+        assertEquals("", empty.third)
+
+        val ascii = computePinyinIndex("One Step")
+        assertEquals('O', ascii.first)
+        assertEquals("onestep", ascii.second)
+        assertEquals("os", ascii.third)
+
+        val numeric = computePinyinIndex("12306")
+        assertEquals('#', numeric.first)
+    }
 }

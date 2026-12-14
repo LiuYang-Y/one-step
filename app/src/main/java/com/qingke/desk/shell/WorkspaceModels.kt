@@ -14,23 +14,37 @@ import android.os.Build
 import android.os.UserHandle
 import android.os.UserManager
 import android.util.LruCache
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.createBitmap
+import com.qingke.desk.hosting.HostLog
 import com.qingke.desk.hosting.HostTarget
 import com.qingke.desk.hosting.SlotOrientationRequest
+import com.qingke.desk.hosting.ui.SlotRenderMode
+import java.lang.reflect.Method
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 internal const val HOME_APPS_CARD_TAG = "home-apps-card"
 internal const val FIXED_TOP_SLOT_COUNT = 4
 internal const val PORTRAIT_VISIBLE_SUB_SLOTS = 3
-internal const val KEYCODE_BACK = 4
 
+@Immutable
 data class InstalledLauncherApp(
     val packageName: String,
     val activityName: String,
@@ -61,16 +75,26 @@ data class InstalledLauncherApp(
     }
 }
 
+@Immutable
 internal data class WorkspaceSlotItem(
     val slotId: String,
     val app: InstalledLauncherApp,
 )
 
 /**
- * 按需异步图标缓存（LruCache），避免冷启动时一次性把所有已安装应用图标解码进内存。
+ * 按需异步图标缓存（按估算 KB 限额的 LruCache + 并发去重），避免冷启动全量解码与滚动期重复解码。
  */
 internal object AppIconCache {
-    private val cache = object : LruCache<String, ImageBitmap>(120) {}
+    private const val MAX_CACHE_KB = 8 * 1024 // ~8MB 上限（约 170 枚 108x108 ARGB_8888 图标）
+    private const val CLONE_BADGE_BG_COLOR = 0xFFF59E0B.toInt()
+
+    private val cache = object : LruCache<String, ImageBitmap>(MAX_CACHE_KB) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int {
+            val bytes = value.width.toLong() * value.height.toLong() * 4L
+            return (bytes / 1024L).toInt().coerceAtLeast(1)
+        }
+    }
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ImageBitmap?>>()
 
     fun get(packageName: String, activityName: String, userId: Int = 0): ImageBitmap? =
         cache.get("$packageName/$activityName@$userId")
@@ -81,6 +105,14 @@ internal object AppIconCache {
         keys.forEach { cache.remove(it) }
     }
 
+    fun trimMemory(halfOnly: Boolean = false) {
+        if (halfOnly) {
+            cache.trimToSize(MAX_CACHE_KB / 2)
+        } else {
+            cache.evictAll()
+        }
+    }
+
     suspend fun load(
         context: Context,
         packageName: String,
@@ -89,43 +121,60 @@ internal object AppIconCache {
     ): ImageBitmap? {
         val key = "$packageName/$activityName@$userId"
         cache.get(key)?.let { return it }
-        return withContext(Dispatchers.IO) {
-            cache.get(key)?.let { return@withContext it }
-            val pm = context.packageManager
-            val bmp = runCatching {
-                val sizePx = 108
-                val bitmap = createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-                val canvas = AndroidCanvas(bitmap)
-                var drawn = false
-                if (userId != 0) {
-                    val userHandle = findUserHandle(context, userId)
-                    if (userHandle != null) {
-                        val la = context.getSystemService(LauncherApps::class.java)
-                        val activityInfo = la?.getActivityList(packageName, userHandle)?.firstOrNull {
-                            it.componentName.className == activityName
-                        } ?: la?.getActivityList(packageName, userHandle)?.firstOrNull()
-                        val badged = activityInfo?.getBadgedIcon(0)
-                        if (badged != null) {
-                            badged.setBounds(0, 0, sizePx, sizePx)
-                            badged.draw(canvas)
-                            drawn = true
+
+        val created = CompletableDeferred<ImageBitmap?>()
+        val existing = inFlight.putIfAbsent(key, created)
+        if (existing != null) {
+            return existing.await()
+        }
+
+        return try {
+            val loaded = withContext(Dispatchers.IO) {
+                cache.get(key)?.let { return@withContext it }
+                val pm = context.packageManager
+                runCatching {
+                    val sizePx = 108
+                    var drawable: android.graphics.drawable.Drawable? = null
+                    var needsCloneBadge = false
+                    if (userId != 0) {
+                        val userHandle = findUserHandle(context, userId)
+                        if (userHandle != null) {
+                            val la = context.getSystemService(LauncherApps::class.java)
+                            val activityList = la?.getActivityList(packageName, userHandle)
+                            val activityInfo = activityList?.firstOrNull {
+                                it.componentName.className == activityName
+                            } ?: activityList?.firstOrNull()
+                            drawable = activityInfo?.getBadgedIcon(0)
                         }
                     }
-                }
-                if (!drawn) {
-                    val drawable = pm.getActivityIcon(ComponentName(packageName, activityName))
-                    drawable.setBounds(0, 0, sizePx, sizePx)
-                    drawable.draw(canvas)
-                    if (userId != 0) {
+                    if (drawable == null) {
+                        drawable = pm.getActivityIcon(ComponentName(packageName, activityName))
+                        needsCloneBadge = userId != 0
+                    }
+                    val resolvedDrawable = drawable
+                    val bitmap = createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+                    val canvas = AndroidCanvas(bitmap)
+                    resolvedDrawable.setBounds(0, 0, sizePx, sizePx)
+                    resolvedDrawable.draw(canvas)
+                    if (needsCloneBadge) {
                         drawCloneBadge(canvas, sizePx)
                     }
-                }
-                bitmap.asImageBitmap()
-            }.getOrNull()
-            if (bmp != null) {
-                cache.put(key, bmp)
+                    bitmap.asImageBitmap()
+                }.getOrNull()
             }
-            bmp
+            if (loaded != null) {
+                cache.put(key, loaded)
+            }
+            created.complete(loaded)
+            loaded
+        } catch (ce: CancellationException) {
+            created.cancel(ce)
+            throw ce
+        } catch (t: Throwable) {
+            created.complete(null)
+            null
+        } finally {
+            inFlight.remove(key, created)
         }
     }
 
@@ -134,7 +183,7 @@ internal object AppIconCache {
         val cx = sizePx - r - sizePx * 0.04f
         val cy = sizePx - r - sizePx * 0.04f
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.parseColor("#F59E0B")
+            color = CLONE_BADGE_BG_COLOR
             style = Paint.Style.FILL
         }
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -156,13 +205,28 @@ internal object AppIconCache {
     }
 }
 
+private val USER_HANDLE_STR_ID_REGEX = Regex("""UserHandle\{(\d+)\}""")
+private val userHandleGetIdentifierMethod: Method? by lazy {
+    runCatching { UserHandle::class.java.getMethod("getIdentifier") }.getOrNull()
+}
+private val setLaunchWindowingModeMethod: Method? by lazy {
+    runCatching {
+        ActivityOptions::class.java.getMethod(
+            "setLaunchWindowingMode",
+            Int::class.javaPrimitiveType,
+        )
+    }.getOrNull()
+}
+
 internal fun extractUserIdFromHandle(handle: UserHandle): Int {
-    return runCatching {
-        val m = UserHandle::class.java.getMethod("getIdentifier")
-        (m.invoke(handle) as? Int) ?: 0
-    }.getOrElse {
-        handle.hashCode()
+    val viaReflect = userHandleGetIdentifierMethod?.let { method ->
+        runCatching { method.invoke(handle) as? Int }.getOrNull()
     }
+    if (viaReflect != null) return viaReflect
+    USER_HANDLE_STR_ID_REGEX.find(handle.toString())?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+        return it
+    }
+    return 0
 }
 
 private fun findUserHandle(context: Context, userId: Int): UserHandle? {
@@ -189,6 +253,40 @@ internal fun rememberAppIcon(
     return icon
 }
 
+/**
+ * 标准物理主屏（Display #0）原生全屏启动：
+ * 用于 Shizuku 断连无感降级、原生屏直出名单（支付/银行/相机）以及弹射回原生屏兜底。
+ */
+internal fun launchOnNativeDisplay(context: Context, target: HostTarget): Boolean {
+    return runCatching {
+        val component = ComponentName(target.packageName, target.activityName)
+        if (target.userId != 0) {
+            val handle = findUserHandle(context, target.userId)
+            val la = context.getSystemService(LauncherApps::class.java)
+            if (handle != null && la != null) {
+                la.startMainActivity(component, handle, null, null)
+                return@runCatching true
+            }
+        }
+        val explicit = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            this.component = component
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        }
+        val startedExplicit = runCatching {
+            context.startActivity(explicit)
+            true
+        }.getOrDefault(false)
+        if (startedExplicit) return@runCatching true
+
+        val fallback = context.packageManager.getLaunchIntentForPackage(target.packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        } ?: return@runCatching false
+        context.startActivity(fallback)
+        true
+    }.getOrDefault(false)
+}
+
 internal fun launchNativeFreeform(context: Context, target: HostTarget): Boolean {
     return runCatching {
         val dm = context.resources.displayMetrics
@@ -199,13 +297,13 @@ internal fun launchNativeFreeform(context: Context, target: HostTarget): Boolean
         val launchRect = Rect(left, top, left + w, top + h)
         val options = ActivityOptions.makeBasic().apply {
             setLaunchBounds(launchRect)
-            if (Build.VERSION.SDK_INT >= 28) {
-                runCatching {
-                    val m = ActivityOptions::class.java.getMethod(
-                        "setLaunchWindowingMode",
-                        Int::class.javaPrimitiveType,
-                    )
-                    m.invoke(this, 5)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val method = setLaunchWindowingModeMethod
+                if (method != null) {
+                    runCatching { method.invoke(this, 5) }
+                        .onFailure { t ->
+                            HostLog.w("launchNativeFreeform setLaunchWindowingMode fallback: ${t.javaClass.simpleName}")
+                        }
                 }
             }
         }
@@ -249,7 +347,7 @@ internal fun parseThirdPartyPackages(pmListPackagesOutput: String): List<String>
         .map { it.trim() }
         .filter { it.startsWith("package:") }
         .map { it.removePrefix("package:").trim() }
-        .filter { it.isNotEmpty() }
+        .filter { com.qingke.desk.hosting.ShellCommandSecurity.isValidPackageName(it) }
         .distinct()
         .toList()
 }
@@ -380,25 +478,33 @@ internal suspend fun loadInstalledApps(
             }
         }
 
-        // 阶段 C：通过 Shell 探测系统隐藏的双开用户（如 ColorOS / 小米 userId=999）
+        // 阶段 C：通过 Shell 探测系统隐藏的双开用户（如 ColorOS / 小米 userId=999），并发限流解析入口 Activity
         if (shellExec != null) {
             val usersOut = runCatching { shellExec("pm list users") }.getOrNull().orEmpty()
             val hiddenUserIds = parseSecondaryUserIds(usersOut).filter { it !in probedProfileUserIds }
             val multiple = (probedProfileUserIds.size + hiddenUserIds.size) > 1
+            val resolveLimiter = Semaphore(4)
             for (uid in hiddenUserIds) {
                 val pkgsOut = runCatching { shellExec("pm list packages -3 --user $uid") }.getOrNull().orEmpty()
-                val pkgs = parseThirdPartyPackages(pkgsOut)
-                for (pkg in pkgs) {
-                    if (pkg == selfPkg) continue
-                    val primary = primaryByPackage[pkg]
-                    val act = primary?.activityName ?: run {
-                        val resolvedOut = runCatching {
-                            shellExec("cmd package resolve-activity --user $uid --brief $pkg")
-                        }.getOrNull().orEmpty()
-                        parseResolvedActivity(resolvedOut, pkg)
-                    } ?: continue
-                    val baseLabel = primary?.label ?: pkg
-                    val cloneLabel = formatCloneAppLabel(baseLabel, uid, multipleCloneUsers = multiple)
+                val pkgs = parseThirdPartyPackages(pkgsOut).filter { it != selfPkg }
+                val resolvedEntries = coroutineScope {
+                    pkgs.map { pkg ->
+                        async {
+                            val primary = primaryByPackage[pkg]
+                            val act = primary?.activityName ?: resolveLimiter.withPermit {
+                                val resolvedOut = runCatching {
+                                    val qPkg = com.qingke.desk.hosting.ShellCommandSecurity.shellSingleQuote(pkg)
+                                    shellExec("cmd package resolve-activity --user $uid --brief $qPkg")
+                                }.getOrNull().orEmpty()
+                                parseResolvedActivity(resolvedOut, pkg)
+                            } ?: return@async null
+                            val baseLabel = primary?.label ?: pkg
+                            val cloneLabel = formatCloneAppLabel(baseLabel, uid, multipleCloneUsers = multiple)
+                            Triple(pkg, act, cloneLabel)
+                        }
+                    }.awaitAll().filterNotNull()
+                }
+                for ((pkg, act, cloneLabel) in resolvedEntries) {
                     val (idxChar, pyFull, pyInitials) = computePinyinIndex(cloneLabel)
                     val item = InstalledLauncherApp(
                         packageName = pkg,
@@ -415,24 +521,25 @@ internal suspend fun loadInstalledApps(
             }
         }
 
-        collected.values
-            .sortedWith(
-                compareByDescending<InstalledLauncherApp> { it.categoryScore }
-                    .thenBy { it.label }
-                    .thenBy { it.userId },
-            )
-            .toList()
+        withContext(Dispatchers.Default) {
+            collected.values
+                .sortedWith(
+                    compareByDescending<InstalledLauncherApp> { it.categoryScore }
+                        .thenBy { it.label }
+                        .thenBy { it.userId },
+                )
+                .toList()
+        }
     }
 
 private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
 
-private val hanLatinTransliterator: Any? by lazy {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+@RequiresApi(Build.VERSION_CODES.Q)
+private object HanLatinTransliteratorHolder {
+    val instance: android.icu.text.Transliterator? by lazy {
         runCatching {
             android.icu.text.Transliterator.getInstance("Han-Latin; NFD; [:Nonspacing Mark:] Remove; NFC")
         }.getOrNull()
-    } else {
-        null
     }
 }
 
@@ -441,7 +548,7 @@ internal fun computePinyinIndex(label: String): Triple<Char, String, String> {
     if (clean.isEmpty()) return Triple('#', "", "")
     val latin = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         runCatching {
-            (hanLatinTransliterator as? android.icu.text.Transliterator)?.transliterate(clean)
+            HanLatinTransliteratorHolder.instance?.transliterate(clean)
         }.getOrNull()
     } else {
         null
@@ -449,7 +556,7 @@ internal fun computePinyinIndex(label: String): Triple<Char, String, String> {
 
     val fullBuilder = StringBuilder()
     val initialsBuilder = StringBuilder()
-    for (token in latin.lowercase().split(NON_ALNUM_REGEX)) {
+    for (token in latin.lowercase(Locale.ROOT).split(NON_ALNUM_REGEX)) {
         if (token.isNotEmpty()) {
             fullBuilder.append(token)
             initialsBuilder.append(token[0])
@@ -461,22 +568,7 @@ internal fun computePinyinIndex(label: String): Triple<Char, String, String> {
     return Triple(firstAlpha, pyFull, pyInitials)
 }
 
-internal fun resolveActiveInputTarget(
-    currentTarget: WorkspaceSlotItem?,
-    mainSlot: WorkspaceSlotItem?,
-    showingLauncherInMain: Boolean,
-    sideSlot: WorkspaceSlotItem?,
-): WorkspaceSlotItem? {
-    val target = currentTarget ?: return null
-    if (!showingLauncherInMain && mainSlot?.slotId == target.slotId) {
-        return mainSlot
-    }
-    if (sideSlot?.slotId == target.slotId) {
-        return sideSlot
-    }
-    return null
-}
-
+@Immutable
 internal data class PortraitCinemaMetrics(
     val topMediaBarHeightDp: Float,
     val topMediaVideoHeightDp: Float,
@@ -571,3 +663,155 @@ internal fun compactSubSlots(
     val targetSize = if (infiniteWindows) maxOf(minSize, nonNulls.size) else minSize
     return List(targetSize) { idx -> nonNulls.getOrNull(idx) }
 }
+
+/**
+ * 精准返回键路由：优先命中用户最后触摸的活跃交互槽位（主窗或 9:16 侧窗），
+ * 若最后触摸槽位已不可见/关闭，则依次回退至主窗（非桌面态）→ 侧窗 → null（交由宿主接管）。
+ */
+internal fun resolveBackTargetSlotId(
+    lastTouchedSlotId: String?,
+    mainSlotId: String?,
+    showingLauncherInMain: Boolean,
+    sideSlotId: String?,
+    sideVisible: Boolean = true,
+): String? {
+    val activeMain = if (!showingLauncherInMain) mainSlotId else null
+    val activeSide = if (sideVisible) sideSlotId else null
+    if (lastTouchedSlotId != null) {
+        if (lastTouchedSlotId == activeMain) return activeMain
+        if (lastTouchedSlotId == activeSide) return activeSide
+    }
+    return activeMain ?: activeSide
+}
+
+internal const val TOP_SLOT_IDLE_FREEZE_MS = 10_000L
+
+/**
+ * 判断顶部非活跃缩略副窗是否满足「闲置自动冻结」条件：
+ * 持续无触摸交互超过阈值（默认 10 秒）且未被用户锁定「保持实时刷新」时返回 true。
+ */
+internal fun shouldFreezeIdleTopSlot(
+    autoFreezeEnabled: Boolean,
+    isPinnedLive: Boolean,
+    isAlreadyFrozen: Boolean,
+    isHostForeground: Boolean,
+    nowUptimeMs: Long,
+    lastActiveUptimeMs: Long,
+    idleThresholdMs: Long = TOP_SLOT_IDLE_FREEZE_MS,
+): Boolean {
+    if (!autoFreezeEnabled || isPinnedLive || isAlreadyFrozen || !isHostForeground) return false
+    if (lastActiveUptimeMs <= 0L || idleThresholdMs <= 0L) return false
+    return (nowUptimeMs - lastActiveUptimeMs) >= idleThresholdMs
+}
+
+/**
+ * 计算单个槽位当前的渲染引擎：
+ * - 兼容模式关闭 SurfaceView、顶部缩略副窗、或窗口处于隐藏/半透明淡入淡出期时一律使用 [SlotRenderMode.TEXTURE_VIEW]（避免 punchHole 打穿壁纸）；
+ * - 从 [SlotRenderMode.TEXTURE_VIEW] 切入主舞台/侧窗时，在飞行动画期间及落地稳态窗口期内保持 [SlotRenderMode.TEXTURE_VIEW] 零重建，
+ *   完全静止稳态后再升格为 [SlotRenderMode.SURFACE_VIEW] 走 HWC 硬件叠加。
+ */
+internal fun resolveSlotRenderMode(
+    useSurfaceViewEngine: Boolean,
+    isTopSlot: Boolean,
+    isVisibleAndOpaque: Boolean = true,
+    isAnimatingOrDragging: Boolean,
+    isSettledInStage: Boolean = true,
+    wasTextureView: Boolean,
+): SlotRenderMode {
+    if (!useSurfaceViewEngine || isTopSlot || !isVisibleAndOpaque) return SlotRenderMode.TEXTURE_VIEW
+    if (wasTextureView && (isAnimatingOrDragging || !isSettledInStage)) return SlotRenderMode.TEXTURE_VIEW
+    return SlotRenderMode.SURFACE_VIEW
+}
+
+@Immutable
+internal data class BottomNavBackdropPlan(
+    val showFullWidthBackdrop: Boolean = false,
+    val showMainBackdrop: Boolean = false,
+    val mainAlignEnd: Boolean = false,
+    val showSideBackdrop: Boolean = false,
+    val sideAlignEnd: Boolean = false,
+)
+
+internal fun resolveBottomNavBackdropPlan(
+    bottomNavAvoidDp: Float,
+    isPortraitLayout: Boolean,
+    mainHasLiveApp: Boolean,
+    mainFullscreen: Boolean,
+    mainIsGame: Boolean,
+    portraitMainOnRight: Boolean,
+    showLandscapeSide: Boolean,
+    sideHasLiveApp: Boolean,
+    landscapeMainOnRight: Boolean,
+): BottomNavBackdropPlan {
+    if (bottomNavAvoidDp <= 0f) return BottomNavBackdropPlan()
+    if (mainHasLiveApp && mainFullscreen) {
+        return if (mainIsGame) BottomNavBackdropPlan() else BottomNavBackdropPlan(showFullWidthBackdrop = true)
+    }
+    if (isPortraitLayout) {
+        return if (mainHasLiveApp) {
+            BottomNavBackdropPlan(showMainBackdrop = true, mainAlignEnd = portraitMainOnRight)
+        } else {
+            BottomNavBackdropPlan()
+        }
+    }
+    val hasSide = showLandscapeSide && sideHasLiveApp
+    if (mainHasLiveApp && hasSide) {
+        return BottomNavBackdropPlan(showFullWidthBackdrop = true)
+    }
+    return BottomNavBackdropPlan(
+        showMainBackdrop = mainHasLiveApp,
+        mainAlignEnd = showLandscapeSide && landscapeMainOnRight,
+        showSideBackdrop = hasSide,
+        sideAlignEnd = !landscapeMainOnRight,
+    )
+}
+
+/**
+ * 从缩略采样的 RGBA 像素缓冲区中提取最底行（排除左右边缘圆角/抗锯齿列）的 R/G/B 中位数颜色，
+ * 抗底部 Tab 图标、文字与红点干扰，精准还原应用底栏真实原底色。
+ */
+internal fun computeBottomEdgeMedianColor(
+    pixels: IntArray,
+    width: Int,
+    height: Int,
+): Int? {
+    if (width <= 0 || height <= 0 || pixels.size < width * height) return null
+    val rowOffset = (height - 1) * width
+    val margin = (width / 8).coerceAtLeast(if (width >= 4) 1 else 0)
+    val startX = margin.coerceAtMost(width - 1)
+    val endX = (width - 1 - margin).coerceAtLeast(startX)
+    val count = endX - startX + 1
+    if (count <= 0) return null
+
+    val rs = IntArray(count)
+    val gs = IntArray(count)
+    val bs = IntArray(count)
+    var valid = 0
+    for (x in startX..endX) {
+        val px = pixels[rowOffset + x]
+        val alpha = (px ushr 24) and 0xFF
+        if (alpha < 128) continue
+        rs[valid] = (px ushr 16) and 0xFF
+        gs[valid] = (px ushr 8) and 0xFF
+        bs[valid] = px and 0xFF
+        valid++
+    }
+    if (valid == 0) return null
+    rs.sort(0, valid)
+    gs.sort(0, valid)
+    bs.sort(0, valid)
+    val mid = valid / 2
+    return (0xFF shl 24) or (rs[mid] shl 16) or (gs[mid] shl 8) or bs[mid]
+}
+
+internal const val COMPACT_LANDSCAPE_HEIGHT_THRESHOLD_DP = 520f
+
+/**
+ * 判断当前横屏窗口是否为「直板手机/折叠屏外屏紧凑横屏」（短边高度 < 520dp）：
+ * - true：手机横屏，纵向高度宝贵而横向充裕，采用「左侧副窗竖轨 + 中间满高主舞台 + 右侧独立竖屏副窗」三栏布局；
+ * - false：平板或折叠屏展开大屏横屏，保持「顶部横排副窗栏 + 下方主舞台 + 侧边独立竖屏副窗」布局。
+ */
+internal fun isCompactPhoneLandscapeLayout(
+    totalWidthDp: Float,
+    totalHeightDp: Float,
+): Boolean = totalWidthDp > totalHeightDp && totalHeightDp < COMPACT_LANDSCAPE_HEIGHT_THRESHOLD_DP

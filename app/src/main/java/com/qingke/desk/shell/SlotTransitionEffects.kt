@@ -3,6 +3,7 @@ package com.qingke.desk.shell
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -10,13 +11,16 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -24,19 +28,22 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
-import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
@@ -47,6 +54,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,19 +63,27 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.qingke.desk.core.ui.rememberReduceMotionEnabled
 import com.qingke.desk.hosting.SlotAspect
 import com.qingke.desk.hosting.VdHostController
+import com.qingke.desk.hosting.ui.OneStepSlotSnapshotRegistry
 import com.qingke.desk.hosting.ui.OneStepSlotView
+import com.qingke.desk.hosting.ui.SlotRenderMode
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -82,6 +98,7 @@ internal enum class TransitionZoneType {
     FULLSCREEN,
 }
 
+@Immutable
 internal data class TransitionZoneKey(
     val type: TransitionZoneType,
     val index: Int = -1,
@@ -99,6 +116,7 @@ internal enum class LiveSlotRole {
     SIDE,
 }
 
+@Immutable
 internal data class LiveSlotPlacement(
     val slot: WorkspaceSlotItem,
     val role: LiveSlotRole,
@@ -107,8 +125,6 @@ internal data class LiveSlotPlacement(
     val visible: Boolean,
     val topIndex: Int = -1,
     val isFullscreen: Boolean = false,
-    val imeBottomAnchored: Boolean = false,
-    val imeElevated: Boolean = false,
 )
 
 @Stable
@@ -252,6 +268,16 @@ internal fun UnifiedLiveSlotsLayer(
     isPortraitLayout: Boolean,
     vdController: VdHostController,
     onOpenShizukuGuide: () -> Unit,
+    onTopTap: (Int) -> Unit,
+    onTopDismiss: (Int) -> Unit,
+    onMainStash: () -> Unit,
+    onMainMoveToSide: () -> Unit,
+    onMainShowLauncher: () -> Unit,
+    onMainToggleFullscreen: () -> Unit,
+    onMainClose: () -> Unit,
+    onSideSwapWithMain: () -> Unit,
+    onSideClose: () -> Unit,
+    modifier: Modifier = Modifier,
     topSlotCount: Int = 4,
     verticalSubStrip: Boolean = false,
     instantLayoutSync: Boolean = false,
@@ -261,24 +287,24 @@ internal fun UnifiedLiveSlotsLayer(
     onTopDropOnTop: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
     onTopDropOnMain: (fromIndex: Int) -> Unit = {},
     onTopDropOnSide: (fromIndex: Int) -> Unit = {},
-    onTopTap: (Int) -> Unit,
-    onTopDismiss: (Int) -> Unit,
     onTopHorizontalScrollDelta: ((Float) -> Unit)? = null,
     onTopHorizontalScrollEnd: ((Float) -> Unit)? = null,
     onTopVerticalScrollDelta: ((Float) -> Unit)? = null,
     onTopVerticalScrollEnd: ((Float) -> Unit)? = null,
-    onMainStash: () -> Unit,
-    onMainMoveToSide: () -> Unit,
-    onMainShowLauncher: () -> Unit,
-    onMainToggleFullscreen: () -> Unit,
-    onMainOpenInput: () -> Unit,
     onMainOpenTransfer: () -> Unit = {},
-    onMainClose: () -> Unit,
-    onSideSwapWithMain: () -> Unit,
-    onSideOpenInput: () -> Unit,
+    onMainEjectToNative: () -> Unit = {},
+    onSideEjectToNative: () -> Unit = {},
     onSideToggleCollapse: (() -> Unit)? = null,
-    onSideClose: () -> Unit,
-    modifier: Modifier = Modifier,
+    onMainExpandCollapsedTopMedia: (() -> Unit)? = null,
+    onSlotInteracted: (String) -> Unit = {},
+    useSurfaceViewEngine: Boolean = false,
+    transitionSnapshots: Map<String, ImageBitmap> = emptyMap(),
+    onConsumeTransitionSnapshot: (String) -> Unit = {},
+    frozenTopThumbs: Map<String, ImageBitmap> = emptyMap(),
+    pinnedLiveTopSlotIds: Set<String> = emptySet(),
+    showKeepLivePinButton: Boolean = true,
+    onToggleTopSlotKeepLive: (String) -> Unit = {},
+    onTopSlotWakeInteraction: (String) -> Unit = {},
 ) {
     Box(modifier = modifier.fillMaxSize()) {
         for (placement in placements) {
@@ -298,8 +324,14 @@ internal fun UnifiedLiveSlotsLayer(
                     onTopDropOnTop = onTopDropOnTop,
                     onTopDropOnMain = onTopDropOnMain,
                     onTopDropOnSide = onTopDropOnSide,
-                    onTopTap = { onTopTap(placement.topIndex) },
-                    onTopDismiss = { onTopDismiss(placement.topIndex) },
+                    onTopTap = {
+                        onTopSlotWakeInteraction(placement.slot.slotId)
+                        onTopTap(placement.topIndex)
+                    },
+                    onTopDismiss = {
+                        onTopSlotWakeInteraction(placement.slot.slotId)
+                        onTopDismiss(placement.topIndex)
+                    },
                     onTopHorizontalScrollDelta = onTopHorizontalScrollDelta,
                     onTopHorizontalScrollEnd = onTopHorizontalScrollEnd,
                     onTopVerticalScrollDelta = onTopVerticalScrollDelta,
@@ -308,13 +340,23 @@ internal fun UnifiedLiveSlotsLayer(
                     onMainMoveToSide = onMainMoveToSide,
                     onMainShowLauncher = onMainShowLauncher,
                     onMainToggleFullscreen = onMainToggleFullscreen,
-                    onMainOpenInput = onMainOpenInput,
                     onMainOpenTransfer = onMainOpenTransfer,
+                    onMainEjectToNative = onMainEjectToNative,
                     onMainClose = onMainClose,
                     onSideSwapWithMain = onSideSwapWithMain,
-                    onSideOpenInput = onSideOpenInput,
+                    onSideEjectToNative = onSideEjectToNative,
                     onSideToggleCollapse = onSideToggleCollapse,
+                    onMainExpandCollapsedTopMedia = onMainExpandCollapsedTopMedia,
                     onSideClose = onSideClose,
+                    onSlotInteracted = onSlotInteracted,
+                    useSurfaceViewEngine = useSurfaceViewEngine,
+                    externalTransitionSnapshot = transitionSnapshots[placement.slot.slotId],
+                    onConsumeTransitionSnapshot = { onConsumeTransitionSnapshot(placement.slot.slotId) },
+                    frozenTopThumb = if (placement.role == LiveSlotRole.TOP) frozenTopThumbs[placement.slot.slotId] else null,
+                    isTopSlotPinnedLive = placement.slot.slotId in pinnedLiveTopSlotIds,
+                    showKeepLivePinButton = showKeepLivePinButton,
+                    onToggleTopSlotKeepLive = { onToggleTopSlotKeepLive(placement.slot.slotId) },
+                    onTopSlotWakeInteraction = { onTopSlotWakeInteraction(placement.slot.slotId) },
                 )
             }
         }
@@ -323,11 +365,15 @@ internal fun UnifiedLiveSlotsLayer(
 
 private class SlotCardMotionHolder {
     var prevRect: Rect? = null
+    var lastRenderedRect: Rect? = null
     var prevTopIndex: Int = -1
     var animFromRect: Rect? = null
     var animToRect: Rect? = null
     var movingToMain: Boolean = false
-    var usePendingStart by mutableStateOf(false)
+    var lastRenderMode: SlotRenderMode? = null
+    var pendingBridgeBitmap: ImageBitmap? = null
+    @Volatile
+    var usePendingStart: Boolean = false
 }
 
 @Stable
@@ -361,25 +407,45 @@ private fun AnimatedLiveSlotCard(
     onMainMoveToSide: () -> Unit,
     onMainShowLauncher: () -> Unit,
     onMainToggleFullscreen: () -> Unit,
-    onMainOpenInput: () -> Unit,
     onMainOpenTransfer: () -> Unit = {},
+    onMainEjectToNative: () -> Unit = {},
     onMainClose: () -> Unit,
     onSideSwapWithMain: () -> Unit,
-    onSideOpenInput: () -> Unit,
+    onSideEjectToNative: () -> Unit = {},
     onSideToggleCollapse: (() -> Unit)?,
+    onMainExpandCollapsedTopMedia: (() -> Unit)? = null,
     onSideClose: () -> Unit,
+    onSlotInteracted: (String) -> Unit = {},
+    useSurfaceViewEngine: Boolean = false,
+    externalTransitionSnapshot: ImageBitmap? = null,
+    onConsumeTransitionSnapshot: () -> Unit = {},
+    frozenTopThumb: ImageBitmap? = null,
+    isTopSlotPinnedLive: Boolean = false,
+    showKeepLivePinButton: Boolean = true,
+    onToggleTopSlotKeepLive: () -> Unit = {},
+    onTopSlotWakeInteraction: () -> Unit = {},
 ) {
     val baseRect = bounds.unScrolledRelativeRect(placement.zoneKey) ?: return
     if (baseRect.width <= 1f || baseRect.height <= 1f) return
 
     val density = LocalDensity.current
+    val reduceMotion = rememberReduceMotionEnabled()
     val holder = remember { SlotCardMotionHolder() }
     val moveProgress = remember { Animatable(1f) }
     var isAnimatingMove by remember { mutableStateOf(false) }
     var moveAnimNonce by remember { mutableIntStateOf(0) }
 
+    val currentOnTopDragTargetChange by rememberUpdatedState(onTopDragTargetChange)
+    val currentOnTopDragEdgeScroll by rememberUpdatedState(onTopDragEdgeScroll)
+    val currentOnTopDropOnTop by rememberUpdatedState(onTopDropOnTop)
+    val currentOnTopDropOnMain by rememberUpdatedState(onTopDropOnMain)
+    val currentOnTopDropOnSide by rememberUpdatedState(onTopDropOnSide)
+    val currentOnTopSlotWakeInteraction by rememberUpdatedState(onTopSlotWakeInteraction)
+    val currentOnConsumeTransitionSnapshot by rememberUpdatedState(onConsumeTransitionSnapshot)
+
     var isDragging by remember { mutableStateOf(false) }
     val dragState = remember { SlotDragOffsetState() }
+    var localBridgeSnap by remember { mutableStateOf<ImageBitmap?>(null) }
 
     fun resolveTargetRect(): Rect {
         if (placement.role == LiveSlotRole.TOP && bounds.topStripInfinite) {
@@ -408,47 +474,48 @@ private fun AnimatedLiveSlotCard(
         return if (p < 0.999f) lerpRect(from, target, p) else target
     }
 
-    val enterProgress = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        enterProgress.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 260, easing = CalmDecelerateEasing),
-        )
+    val enterProgress = remember { Animatable(if (reduceMotion) 1f else 0f) }
+    LaunchedEffect(reduceMotion) {
+        if (reduceMotion) {
+            enterProgress.snapTo(1f)
+        } else if (enterProgress.value < 1f) {
+            enterProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 260, easing = CalmDecelerateEasing),
+            )
+        }
     }
 
-    val rectChanged = holder.prevRect?.let { prev ->
-        abs(prev.left - baseRect.left) > 3f ||
-            abs(prev.top - baseRect.top) > 3f ||
-            abs(prev.width - baseRect.width) > 3f ||
-            abs(prev.height - baseRect.height) > 3f
-    } ?: false
+    // 先在组合期同步计算位置变更与待启动插值起点，确保第 0 帧即准确获知 activelyMoving，绝不提前抢跑切换 SurfaceView
+    val prevSnapshot = holder.prevRect
+    val rectChanged = prevSnapshot != null && (
+        abs(prevSnapshot.left - baseRect.left) > 3f ||
+            abs(prevSnapshot.top - baseRect.top) > 3f ||
+            abs(prevSnapshot.width - baseRect.width) > 3f ||
+            abs(prevSnapshot.height - baseRect.height) > 3f
+        )
 
-    if (holder.prevRect == null) {
+    if (prevSnapshot == null) {
         holder.prevRect = baseRect
         holder.prevTopIndex = placement.topIndex
     } else if (rectChanged) {
-        val prev = holder.prevRect!!
-        val heightOnlyChange = abs(prev.left - baseRect.left) <= 3f &&
-            abs(prev.top - baseRect.top) <= 3f &&
-            abs(prev.width - baseRect.width) <= 3f
+        val heightOnlyChange = abs(prevSnapshot.left - baseRect.left) <= 3f &&
+            abs(prevSnapshot.top - baseRect.top) <= 3f &&
+            abs(prevSnapshot.width - baseRect.width) <= 3f
         val topScrollOnly = placement.role == LiveSlotRole.TOP &&
             holder.prevTopIndex == placement.topIndex &&
-            abs(prev.width - baseRect.width) <= 3f &&
-            abs(prev.height - baseRect.height) <= 3f &&
-            (if (verticalSubStrip) abs(prev.left - baseRect.left) <= 3f else abs(prev.top - baseRect.top) <= 3f)
+            abs(prevSnapshot.width - baseRect.width) <= 3f &&
+            abs(prevSnapshot.height - baseRect.height) <= 3f &&
+            (if (verticalSubStrip) abs(prevSnapshot.left - baseRect.left) <= 3f else abs(prevSnapshot.top - baseRect.top) <= 3f)
         holder.prevTopIndex = placement.topIndex
-        if (instantLayoutSync || heightOnlyChange || topScrollOnly) {
+        if (reduceMotion || instantLayoutSync || heightOnlyChange || topScrollOnly) {
             holder.prevRect = baseRect
             holder.animFromRect = null
             holder.animToRect = null
             holder.usePendingStart = false
         } else {
             val targetNow = resolveTargetRect()
-            val currentVisual = if (moveProgress.value < 0.999f && holder.animFromRect != null && holder.animToRect != null) {
-                lerpRect(holder.animFromRect!!, holder.animToRect!!, moveProgress.value)
-            } else {
-                prev
-            }
+            val currentVisual = holder.lastRenderedRect ?: prevSnapshot
             holder.animFromRect = currentVisual
             holder.animToRect = targetNow
             holder.usePendingStart = true
@@ -457,10 +524,10 @@ private fun AnimatedLiveSlotCard(
         }
     }
 
-    LaunchedEffect(baseRect, moveAnimNonce) {
+    LaunchedEffect(baseRect, moveAnimNonce, reduceMotion) {
         val from = holder.animFromRect
         val to = holder.animToRect
-        if (from != null && to != null) {
+        if (!reduceMotion && from != null && to != null) {
             isAnimatingMove = true
             moveProgress.snapTo(0f)
             holder.usePendingStart = false
@@ -477,6 +544,8 @@ private fun AnimatedLiveSlotCard(
             }
         } else {
             holder.usePendingStart = false
+            holder.animFromRect = null
+            holder.animToRect = null
             isAnimatingMove = false
             if (moveProgress.value < 0.999f) {
                 moveProgress.snapTo(1f)
@@ -486,14 +555,88 @@ private fun AnimatedLiveSlotCard(
 
     val visProgressState = animateFloatAsState(
         targetValue = if (placement.visible) 1f else 0f,
-        animationSpec = tween(durationMillis = 220, easing = CalmDecelerateEasing),
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 220, easing = CalmDecelerateEasing),
         label = "slotVisibility",
     )
+
+    val activelyMoving = isAnimatingMove || isDragging || holder.usePendingStart || holder.animFromRect != null
+    val fullyOpaqueVisible = placement.visible && visProgressState.value > 0.98f && enterProgress.value > 0.98f
+    var settledForSurfaceView by remember { mutableStateOf(false) }
+    val canSettleInStage = useSurfaceViewEngine &&
+        placement.role != LiveSlotRole.TOP &&
+        fullyOpaqueVisible &&
+        !activelyMoving
+    LaunchedEffect(canSettleInStage) {
+        if (!canSettleInStage) {
+            settledForSurfaceView = false
+        } else {
+            delay(280L)
+            settledForSurfaceView = true
+        }
+    }
+
+    val renderMode = resolveSlotRenderMode(
+        useSurfaceViewEngine = useSurfaceViewEngine,
+        isTopSlot = placement.role == LiveSlotRole.TOP,
+        isVisibleAndOpaque = fullyOpaqueVisible,
+        isAnimatingOrDragging = activelyMoving,
+        isSettledInStage = settledForSurfaceView,
+        wasTextureView = holder.lastRenderMode == null || holder.lastRenderMode == SlotRenderMode.TEXTURE_VIEW,
+    )
+    if (holder.lastRenderMode == SlotRenderMode.TEXTURE_VIEW &&
+        renderMode == SlotRenderMode.SURFACE_VIEW &&
+        externalTransitionSnapshot == null
+    ) {
+        val captured = OneStepSlotSnapshotRegistry.captureBitmap(
+            slotId = placement.slot.slotId,
+            maxLongEdgePx = 1280,
+        )?.asImageBitmap()
+        if (captured != null) {
+            holder.pendingBridgeBitmap = captured
+        }
+    }
+    holder.lastRenderMode = renderMode
+
+    LaunchedEffect(renderMode) {
+        val pending = holder.pendingBridgeBitmap
+        if (pending != null) {
+            localBridgeSnap = pending
+            holder.pendingBridgeBitmap = null
+        }
+    }
+
+    // 本地升格垫帧最大安全超时兜底（正常由 onFirstFrameRendered 提前精准撤下）
+    LaunchedEffect(localBridgeSnap) {
+        val snap = localBridgeSnap ?: return@LaunchedEffect
+        delay(750L)
+        if (localBridgeSnap === snap) {
+            localBridgeSnap = null
+        }
+    }
+
+    val activeTransitionSnap = externalTransitionSnapshot ?: localBridgeSnap ?: holder.pendingBridgeBitmap
+    val hideSurfaceDuringTransition = renderMode == SlotRenderMode.SURFACE_VIEW &&
+        activelyMoving &&
+        externalTransitionSnapshot != null
+
+    var engineFirstFrameReady by remember(renderMode, hideSurfaceDuringTransition) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(engineFirstFrameReady, activelyMoving, externalTransitionSnapshot != null, localBridgeSnap != null) {
+        if (engineFirstFrameReady && !activelyMoving) {
+            // 新渲染层真实首帧已上屏且位移动画已结束，多留 1 帧合成缓冲后无缝撤下过渡截图
+            delay(16L)
+            localBridgeSnap = null
+            holder.pendingBridgeBitmap = null
+            if (externalTransitionSnapshot != null) {
+                currentOnConsumeTransitionSnapshot()
+            }
+        }
+    }
 
     val cardZIndex = when {
         isDragging -> 12f
         isAnimatingMove -> if (holder.movingToMain) 4f else 2f
-        placement.imeElevated -> 5f
         placement.isFullscreen -> 3f
         placement.role == LiveSlotRole.MAIN -> 1.5f
         placement.role == LiveSlotRole.SIDE -> 1.2f
@@ -511,17 +654,18 @@ private fun AnimatedLiveSlotCard(
             isDropTargetHighlighted && placement.role == LiveSlotRole.TOP -> 0.95f
             else -> 1f
         },
-        animationSpec = tween(durationMillis = 120),
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 120),
         label = "slotDragScale",
     )
 
     val cornerDp = if (placement.role == LiveSlotRole.TOP && !isPortraitLayout) 6.dp else 0.dp
+    val cardShape = remember(cornerDp) { RoundedCornerShape(cornerDp) }
     val topBarHeight = when (placement.role) {
         LiveSlotRole.MAIN -> if (placement.isFullscreen) 0.dp else 24.dp
         LiveSlotRole.SIDE -> if (isPortraitLayout) 0.dp else 26.dp
         LiveSlotRole.TOP -> 0.dp
     }
-    val bottomBarHeight = if (placement.role == LiveSlotRole.SIDE && isPortraitLayout) 24.dp else 0.dp
+    val bottomBarHeight = if (placement.role == LiveSlotRole.SIDE && isPortraitLayout) 30.dp else 0.dp
 
     val widthDp = with(density) { baseRect.width.toDp() }
     val heightDp = with(density) { baseRect.height.toDp() }
@@ -540,6 +684,9 @@ private fun AnimatedLiveSlotCard(
     }
     val isVisibleEnough by remember {
         derivedStateOf { visProgressState.value > 0.5f }
+    }
+    val effectivelyHidden by remember(placement.visible) {
+        derivedStateOf { !placement.visible && visProgressState.value <= 0.02f }
     }
 
     val clipBoundsProvider: (() -> android.graphics.Rect?)? = remember(
@@ -631,7 +778,7 @@ private fun AnimatedLiveSlotCard(
                     }
                 }
                 if (step != 0f) {
-                    onTopDragEdgeScroll(step)
+                    currentOnTopDragEdgeScroll(step)
                 }
             }
             delay(16L)
@@ -640,15 +787,22 @@ private fun AnimatedLiveSlotCard(
 
     Box(
         modifier = Modifier
-            .zIndex(cardZIndex)
+            .zIndex(if (effectivelyHidden) -1f else cardZIndex)
             .offset {
-                val t = resolveTargetRect()
-                IntOffset(t.left.roundToInt(), t.top.roundToInt())
+                if (effectivelyHidden) {
+                    // 收起/隐藏完毕后将卡片几何位置移出屏幕外：既保持 TextureView Surface 在树中不断流（音频继续播、再展开 0ms 秒显），
+                    // 又彻底避免透明层留在原位拦截顶部收起栏或主副窗口的触摸点击。
+                    IntOffset(-20000, -20000)
+                } else {
+                    val t = resolveTargetRect()
+                    IntOffset(t.left.roundToInt(), t.top.roundToInt())
+                }
             }
             .size(width = widthDp, height = heightDp)
             .graphicsLayer {
                 val t = resolveTargetRect()
                 val cur = resolveCurRect(t)
+                holder.lastRenderedRect = cur
                 val offset = if (isDragging) dragState.offset else Offset.Zero
                 val enterP = enterProgress.value.coerceIn(0f, 1f)
                 val enterScale = 0.95f + 0.05f * enterP
@@ -660,7 +814,7 @@ private fun AnimatedLiveSlotCard(
                 scaleX = (cur.width / t.width.coerceAtLeast(1f)) * enterScale * visScale * ds
                 scaleY = (cur.height / t.height.coerceAtLeast(1f)) * enterScale * visScale * ds
                 alpha = if (isTopClippedOut) 0f else enterP * visP
-                shape = RoundedCornerShape(cornerDp)
+                shape = cardShape
                 clip = true
                 shadowElevation = when {
                     isDragging -> 24f
@@ -673,7 +827,7 @@ private fun AnimatedLiveSlotCard(
                     Modifier.border(
                         width = 2.dp,
                         color = if (isDragging) Color(0xFF60A5FA) else Color(0xFF38BDF8),
-                        shape = RoundedCornerShape(cornerDp),
+                        shape = cardShape,
                     )
                 } else {
                     Modifier
@@ -705,7 +859,7 @@ private fun AnimatedLiveSlotCard(
             }
             .background(Color.Black),
     ) {
-        // 唯一持久挂载的 OneStepSlotView：在 TOP / MAIN / SIDE 切换全程保持同一组合节点，绝不销毁重建
+        // 唯一持久挂载的 OneStepSlotView：主舞台/侧窗可走 HWC SurfaceView，顶部副窗走 TextureView，互换与引擎热切绝不断流
         OneStepSlotView(
             controller = vdController,
             slotId = placement.slot.slotId,
@@ -713,6 +867,9 @@ private fun AnimatedLiveSlotCard(
             interactive = placement.role != LiveSlotRole.TOP,
             touchEnabled = placement.visible && isVisibleEnough && !isTopClippedOut,
             compactStatus = placement.role == LiveSlotRole.TOP,
+            renderMode = renderMode,
+            hideSurfaceDuringTransition = hideSurfaceDuringTransition,
+            onFirstFrameRendered = { engineFirstFrameReady = true },
             onTapCard = if (placement.role == LiveSlotRole.TOP) onTopTap else null,
             onSwipeOutDismiss = if (placement.role == LiveSlotRole.TOP) onTopDismiss else null,
             onHorizontalScrollDelta = if (placement.role == LiveSlotRole.TOP && !verticalSubStrip) onTopHorizontalScrollDelta else null,
@@ -722,9 +879,10 @@ private fun AnimatedLiveSlotCard(
             swipeDismissHorizontally = placement.role == LiveSlotRole.TOP && verticalSubStrip,
             onLongPressDragStart = if (placement.role == LiveSlotRole.TOP) {
                 {
+                    currentOnTopSlotWakeInteraction()
                     isDragging = true
                     dragState.offset = Offset.Zero
-                    onTopDragTargetChange(null)
+                    currentOnTopDragTargetChange(null)
                 }
             } else {
                 null
@@ -732,7 +890,7 @@ private fun AnimatedLiveSlotCard(
             onLongPressDragMove = if (placement.role == LiveSlotRole.TOP) {
                 { dx, dy ->
                     dragState.offset = Offset(dx, dy)
-                    onTopDragTargetChange(computeDropTarget(dx, dy))
+                    currentOnTopDragTargetChange(computeDropTarget(dx, dy))
                 }
             } else {
                 null
@@ -744,16 +902,16 @@ private fun AnimatedLiveSlotCard(
                     val finalTarget = if (cancelled) null else computeDropTarget(dx, dy)
                     isDragging = false
                     dragState.offset = Offset.Zero
-                    onTopDragTargetChange(null)
+                    currentOnTopDragTargetChange(null)
                     holder.prevRect = baseRect
                     holder.animFromRect = dropVisualRect
                     holder.animToRect = targetNow
-                    holder.usePendingStart = true
+                    holder.usePendingStart = !reduceMotion
                     moveAnimNonce++
                     when (finalTarget) {
-                        is TopDragDropTarget.TopSlot -> onTopDropOnTop(placement.topIndex, finalTarget.index)
-                        TopDragDropTarget.MainStage -> onTopDropOnMain(placement.topIndex)
-                        TopDragDropTarget.SideStage -> onTopDropOnSide(placement.topIndex)
+                        is TopDragDropTarget.TopSlot -> currentOnTopDropOnTop(placement.topIndex, finalTarget.index)
+                        TopDragDropTarget.MainStage -> currentOnTopDropOnMain(placement.topIndex)
+                        TopDragDropTarget.SideStage -> currentOnTopDropOnSide(placement.topIndex)
                         null -> Unit
                     }
                 }
@@ -761,7 +919,11 @@ private fun AnimatedLiveSlotCard(
                 null
             },
             deferViewportResize = instantLayoutSync,
-            imeBottomAnchored = placement.imeBottomAnchored,
+            onSlotTouched = if (placement.role != LiveSlotRole.TOP) {
+                { onSlotInteracted(placement.slot.slotId) }
+            } else {
+                null
+            },
             clipBoundsInView = null,
             clipBoundsProvider = clipBoundsProvider,
             onOpenShizukuGuide = onOpenShizukuGuide,
@@ -770,12 +932,45 @@ private fun AnimatedLiveSlotCard(
                 .padding(top = topBarHeight, bottom = bottomBarHeight),
         )
 
-        when (placement.role) {
-            LiveSlotRole.MAIN -> {
+        if (activeTransitionSnap != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = topBarHeight, bottom = bottomBarHeight)
+                    .background(Color(0xFF070B12)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    bitmap = activeTransitionSnap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        } else if (frozenTopThumb != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF070B12)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    bitmap = frozenTopThumb,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+
+        if (!effectivelyHidden) {
+            when (placement.role) {
+                LiveSlotRole.MAIN -> {
                 if (placement.isFullscreen) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
+                            .displayCutoutPadding()
                             .padding(top = 8.dp, end = 10.dp)
                             .graphicsLayer {
                                 val p = readChromeMoveProgress()
@@ -794,10 +989,11 @@ private fun AnimatedLiveSlotCard(
                             onClick = { vdController.injectSlotBackOrDetectExit(placement.slot.slotId, onMainClose) },
                         )
                         LiveStageAction(
-                            icon = Icons.Default.Keyboard,
-                            label = "输入",
-                            tint = Color(0xFF7DD3FC),
-                            onClick = onMainOpenInput,
+                            icon = Icons.AutoMirrored.Filled.OpenInNew,
+                            label = "原生",
+                            contentDesc = "弹射回原生屏",
+                            tint = Color(0xFFFBBF24),
+                            onClick = onMainEjectToNative,
                         )
                         LiveStageAction(
                             icon = Icons.Default.FullscreenExit,
@@ -807,11 +1003,12 @@ private fun AnimatedLiveSlotCard(
                         )
                     }
                 } else {
+                    val compactMainBar = widthDp < 280.dp
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .height(24.dp)
+                            .heightIn(min = 24.dp)
                             .graphicsLayer {
                                 val p = readChromeMoveProgress()
                                 alpha = smoothWindow(0.55f, 1f, p) * visProgressState.value
@@ -821,91 +1018,130 @@ private fun AnimatedLiveSlotCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        val mainIconBmp = rememberAppIcon(placement.slot.app.packageName, placement.slot.app.activityName, placement.slot.app.userId)
-                        if (mainIconBmp != null) {
-                            Image(
-                                bitmap = mainIconBmp,
-                                contentDescription = null,
-                                modifier = Modifier
-                                    .size(13.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            val mainIconBmp = rememberAppIcon(placement.slot.app.packageName, placement.slot.app.activityName, placement.slot.app.userId)
+                            if (mainIconBmp != null) {
+                                Image(
+                                    bitmap = mainIconBmp,
+                                    contentDescription = null,
+                                    modifier = Modifier
+                                        .size(13.dp)
+                                        .clip(RoundedCornerShape(3.dp)),
+                                )
+                            }
+                            Text(
+                                text = placement.slot.app.label,
+                                color = Color.White.copy(alpha = 0.92f),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Text(
-                            text = placement.slot.app.label,
-                            color = Color.White.copy(alpha = 0.92f),
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        LiveStageAction(
-                            icon = Icons.Default.AttachFile,
-                            label = "中转",
-                            tint = Color(0xFF93C5FD),
-                            onClick = onMainOpenTransfer,
-                        )
-                        LiveStageAction(
-                            icon = Icons.Default.Keyboard,
-                            label = "输入",
-                            tint = Color(0xFF7DD3FC),
-                            onClick = onMainOpenInput,
-                        )
-                        LiveStageAction(
-                            icon = Icons.Default.VerticalAlignTop,
-                            label = "收纳",
-                            tint = Color(0xFF93C5FD),
-                            onClick = onMainStash,
-                        )
-                        if (!isPortraitLayout) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            if (isPortraitLayout && onMainExpandCollapsedTopMedia != null) {
+                                LiveStageAction(
+                                    icon = Icons.Default.KeyboardArrowDown,
+                                    label = "顶屏",
+                                    contentDesc = "展开顶部播放区",
+                                    tint = Color(0xFF6EE7B7),
+                                    onClick = onMainExpandCollapsedTopMedia,
+                                )
+                            }
                             LiveStageAction(
-                                icon = Icons.Default.Smartphone,
-                                label = "竖屏",
-                                tint = Color(0xFF6EE7B7),
-                                onClick = onMainMoveToSide,
+                                icon = Icons.Default.AttachFile,
+                                label = if (compactMainBar) null else "中转",
+                                contentDesc = "一步中转匣",
+                                tint = Color(0xFF93C5FD),
+                                onClick = onMainOpenTransfer,
+                            )
+                            LiveStageAction(
+                                icon = Icons.Default.VerticalAlignTop,
+                                label = if (compactMainBar) null else "收纳",
+                                contentDesc = "收纳到副窗",
+                                tint = Color(0xFF93C5FD),
+                                onClick = onMainStash,
+                            )
+                            if (!isPortraitLayout) {
+                                LiveStageAction(
+                                    icon = Icons.Default.Smartphone,
+                                    label = if (compactMainBar) null else "竖屏",
+                                    contentDesc = "移入竖屏副窗",
+                                    tint = Color(0xFF6EE7B7),
+                                    onClick = onMainMoveToSide,
+                                )
+                            }
+                            LiveStageAction(
+                                icon = Icons.AutoMirrored.Filled.OpenInNew,
+                                label = if (compactMainBar) null else "原生",
+                                contentDesc = "弹射回原生屏",
+                                tint = Color(0xFFFBBF24),
+                                onClick = onMainEjectToNative,
+                            )
+                            LiveStageAction(
+                                icon = Icons.Default.Fullscreen,
+                                label = if (compactMainBar) null else "全屏",
+                                contentDesc = "切换全屏",
+                                tint = Color(0xFF93C5FD),
+                                onClick = onMainToggleFullscreen,
+                            )
+                            LiveStageAction(
+                                icon = Icons.Default.Close,
+                                label = null,
+                                contentDesc = "关闭",
+                                tint = Color(0xFFFCA5A5),
+                                onClick = onMainClose,
                             )
                         }
-                        LiveStageAction(
-                            icon = Icons.Default.Fullscreen,
-                            label = "全屏",
-                            tint = Color(0xFF93C5FD),
-                            onClick = onMainToggleFullscreen,
-                        )
-                        LiveStageAction(
-                            icon = Icons.Default.Close,
-                            label = null,
-                            contentDesc = "关闭",
-                            tint = Color(0xFFFCA5A5),
-                            onClick = onMainClose,
-                        )
                     }
-                }
                 }
             }
 
             LiveSlotRole.SIDE -> {
                 if (isPortraitLayout) {
+                    val compactSideBar = widthDp < 300.dp
+                    val collapseThresholdPx = with(density) { 18.dp.toPx() }
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .height(24.dp)
+                            .height(30.dp)
                             .graphicsLayer {
                                 val p = readChromeMoveProgress()
                                 alpha = smoothWindow(0.55f, 1f, p) * visProgressState.value
                             }
-                            .background(Color(0xFF111A2E)),
+                            .background(Color(0xFF111A2E))
+                            .then(
+                                if (onSideToggleCollapse != null) {
+                                    Modifier.pointerInput(onSideToggleCollapse) {
+                                        var totalDy = 0f
+                                        var triggered = false
+                                        detectVerticalDragGestures(
+                                            onDragStart = {
+                                                totalDy = 0f
+                                                triggered = false
+                                            },
+                                            onVerticalDrag = { _, dragAmount ->
+                                                totalDy += dragAmount
+                                                if (!triggered && totalDy < -collapseThresholdPx) {
+                                                    triggered = true
+                                                    onSideToggleCollapse()
+                                                }
+                                            },
+                                        )
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            ),
                     ) {
                         Row(
                             modifier = Modifier
@@ -929,7 +1165,7 @@ private fun AnimatedLiveSlotCard(
                                         bitmap = sideIconBmp,
                                         contentDescription = null,
                                         modifier = Modifier
-                                            .size(13.dp)
+                                            .size(14.dp)
                                             .clip(RoundedCornerShape(3.dp)),
                                     )
                                 }
@@ -944,33 +1180,55 @@ private fun AnimatedLiveSlotCard(
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 LiveStageAction(
-                                    icon = Icons.Default.Keyboard,
-                                    label = "输入",
-                                    tint = Color(0xFF7DD3FC),
-                                    onClick = onSideOpenInput,
-                                )
-                                LiveStageAction(
                                     icon = Icons.AutoMirrored.Filled.ArrowBack,
-                                    label = "返回",
+                                    label = if (compactSideBar) null else "返回",
+                                    contentDesc = "副窗返回",
                                     tint = Color(0xFF93C5FD),
                                     onClick = { vdController.injectSlotBackOrDetectExit(placement.slot.slotId, onSideClose) },
                                 )
                                 LiveStageAction(
                                     icon = Icons.Default.SwapHoriz,
-                                    label = "回主屏",
+                                    label = if (compactSideBar) null else "回主屏",
+                                    contentDesc = "与主区域交换",
                                     tint = Color(0xFF6EE7B7),
                                     onClick = onSideSwapWithMain,
                                 )
+                                LiveStageAction(
+                                    icon = Icons.AutoMirrored.Filled.OpenInNew,
+                                    label = if (compactSideBar) null else "原生",
+                                    contentDesc = "弹射回原生屏",
+                                    tint = Color(0xFFFBBF24),
+                                    onClick = onSideEjectToNative,
+                                )
                                 if (onSideToggleCollapse != null) {
-                                    LiveStageAction(
-                                        icon = Icons.Default.KeyboardArrowUp,
-                                        label = "收起",
-                                        tint = Color(0xFF93C5FD),
-                                        onClick = onSideToggleCollapse,
-                                    )
+                                    // 醒目易按的独立蓝底收起胶囊（也支持在底栏直接上滑收起）
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color(0xFF3B82F6).copy(alpha = 0.30f))
+                                            .border(0.6.dp, Color(0xFF60A5FA).copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                            .clickable(role = Role.Button, onClick = onSideToggleCollapse)
+                                            .padding(horizontal = 9.dp, vertical = 3.5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.KeyboardArrowUp,
+                                            contentDescription = "收起播放区",
+                                            tint = Color(0xFFBFDBFE),
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Text(
+                                            text = "收起",
+                                            color = Color(0xFFEFF6FF),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                        )
+                                    }
                                 }
                                 LiveStageAction(
                                     icon = Icons.Default.Close,
@@ -994,7 +1252,7 @@ private fun AnimatedLiveSlotCard(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .height(26.dp)
+                            .heightIn(min = 26.dp)
                             .graphicsLayer {
                                 val p = readChromeMoveProgress()
                                 alpha = smoothWindow(0.55f, 1f, p) * visProgressState.value
@@ -1031,14 +1289,16 @@ private fun AnimatedLiveSlotCard(
 
                         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                             HeaderIconBtn(
-                                icon = Icons.Default.Keyboard,
-                                contentDesc = "输入文字",
-                                onClick = onSideOpenInput,
-                            )
-                            HeaderIconBtn(
                                 icon = Icons.AutoMirrored.Filled.ArrowBack,
                                 contentDesc = "副窗返回",
                                 onClick = { vdController.injectSlotBackOrDetectExit(placement.slot.slotId, onSideClose) },
+                            )
+                            HeaderIconBtn(
+                                icon = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDesc = "弹射回原生屏",
+                                active = true,
+                                activeTint = Color(0xFFFBBF24),
+                                onClick = onSideEjectToNative,
                             )
                             HeaderIconBtn(
                                 icon = Icons.Default.SwapHoriz,
@@ -1089,27 +1349,101 @@ private fun AnimatedLiveSlotCard(
                     )
                 }
 
-                Box(
+                if (frozenTopThumb != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(4.dp)
+                            .graphicsLayer {
+                                val p = readChromeMoveProgress()
+                                alpha = smoothWindow(0.55f, 1f, p) * visProgressState.value
+                            }
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color.Black.copy(alpha = 0.62f))
+                            .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                    ) {
+                        Text(
+                            text = "省电冻结",
+                            color = Color(0xFF93C5FD),
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(4.dp)
-                        .size(16.dp)
                         .graphicsLayer {
                             val p = readChromeMoveProgress()
                             alpha = smoothWindow(0.55f, 1f, p) * visProgressState.value
-                        }
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.52f))
-                        .clickable(onClick = onTopDismiss),
-                    contentAlignment = Alignment.Center,
+                        },
+                    verticalAlignment = Alignment.Top,
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "移出副窗",
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(10.dp),
-                    )
+                    if (showKeepLivePinButton || isTopSlotPinnedLive) {
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = if (isTopSlotPinnedLive) "取消保持实时刷新" else "锁定保持实时刷新",
+                                    onClick = onToggleTopSlotKeepLive,
+                                ),
+                            contentAlignment = Alignment.TopEnd,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 4.dp, end = 1.dp)
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isTopSlotPinnedLive) {
+                                            Color(0xCC0284C7)
+                                        } else {
+                                            Color.Black.copy(alpha = 0.56f)
+                                        },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (isTopSlotPinnedLive) Icons.Default.Lock else Icons.Default.LockOpen,
+                                    contentDescription = if (isTopSlotPinnedLive) "已锁定保持实时刷新" else "锁定保持实时刷新",
+                                    tint = if (isTopSlotPinnedLive) Color.White else Color.White.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(10.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = "移出副窗",
+                                onClick = onTopDismiss,
+                            ),
+                        contentAlignment = Alignment.TopEnd,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 4.dp, end = 4.dp)
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.56f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "移出副窗",
+                                tint = Color.White.copy(alpha = 0.90f),
+                                modifier = Modifier.size(11.dp),
+                            )
+                        }
+                    }
                 }
+            }
             }
         }
     }
@@ -1126,7 +1460,7 @@ private fun LiveStageAction(
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 5.dp, vertical = 2.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),

@@ -84,17 +84,24 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.qingke.desk.core.ui.DeskLiquidGlassBox
+import com.qingke.desk.hosting.HostLog
 import com.qingke.desk.hosting.HostState
+import com.qingke.desk.hosting.ShellCommandSecurity
 import com.qingke.desk.hosting.ShizukuGate
 import com.qingke.desk.hosting.ShizukuStatus
 import com.qingke.desk.hosting.VdHostController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
@@ -148,17 +155,46 @@ internal sealed interface TransferDropTarget {
     }
 }
 
+private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif")
+private val UNSAFE_FILENAME_REGEX = Regex("""[\\/:*?"<>|]""")
+
 internal fun inferTransferKind(mimeType: String?, fileName: String?): TransferItemKind {
-    val mime = mimeType.orEmpty().lowercase()
+    val mime = mimeType.orEmpty().lowercase(Locale.ROOT)
     if (mime.startsWith("image/")) return TransferItemKind.IMAGE
-    val name = fileName.orEmpty().lowercase()
-    val imageExt = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif")
-    if (imageExt.any { name.endsWith(it) }) return TransferItemKind.IMAGE
+    val name = fileName.orEmpty().lowercase(Locale.ROOT)
+    if (IMAGE_EXTENSIONS.any { name.endsWith(it) }) return TransferItemKind.IMAGE
     return TransferItemKind.FILE
 }
 
 internal fun shellSingleQuote(value: String): String =
-    "'" + value.replace("'", "'\\''") + "'"
+    ShellCommandSecurity.shellSingleQuote(value)
+
+internal fun isSafeExternalShareUriParts(
+    scheme: String?,
+    authority: String?,
+    pathSegments: List<String>,
+    selfPackageName: String,
+): Boolean {
+    if (!scheme.equals("content", ignoreCase = true)) return false
+    val cleanAuthority = authority?.trim().orEmpty()
+    if (cleanAuthority.isEmpty()) return false
+    if (selfPackageName.isNotBlank() &&
+        (cleanAuthority.equals(selfPackageName, ignoreCase = true) ||
+            cleanAuthority.startsWith("$selfPackageName.", ignoreCase = true))
+    ) {
+        return false
+    }
+    if (pathSegments.any { it == ".." || it.contains("..") }) return false
+    return true
+}
+
+internal fun isAllowedExternalShareUri(context: Context, uri: Uri): Boolean =
+    isSafeExternalShareUriParts(
+        scheme = uri.scheme,
+        authority = uri.authority,
+        pathSegments = uri.pathSegments.orEmpty(),
+        selfPackageName = context.packageName,
+    )
 
 internal fun buildShareToDisplayCommand(
     displayId: Int,
@@ -239,6 +275,15 @@ internal fun resolveTransferDropTarget(
 
 object OneStepTransferRepository {
     private const val MAX_ITEMS = 20
+    private const val MAX_IMPORT_ITEMS_PER_BATCH = 20
+    private const val MAX_IMPORT_FILE_BYTES = 50L * 1024L * 1024L
+    private const val MAX_IMPORT_TEXT_CHARS = 65_536
+    private const val STALE_TRANSFER_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+
+    private val fileCleanupExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "onestep-transfer-cleanup").apply { isDaemon = true }
+    }
+
     private val _items = MutableStateFlow<List<TransferShelfItem>>(emptyList())
     val items: StateFlow<List<TransferShelfItem>> = _items.asStateFlow()
 
@@ -252,7 +297,27 @@ object OneStepTransferRepository {
 
     fun notifyExternalShareReceived(count: Int) {
         if (count > 0) {
-            _externalShareEvent.value += 1
+            _externalShareEvent.update { it + 1 }
+        }
+    }
+
+    /** 后台清理超过 24 小时且未在当前中转列表中引用的孤儿缓存文件。 */
+    fun pruneStaleCacheAsync(context: Context) {
+        val appCtx = context.applicationContext
+        fileCleanupExecutor.execute {
+            runCatching {
+                val activePaths = buildSet {
+                    _items.value.forEach { it.localFilePath?.let(::add) }
+                    _clipboardItems.value.forEach { it.localFilePath?.let(::add) }
+                }
+                val cutoff = System.currentTimeMillis() - STALE_TRANSFER_CACHE_MAX_AGE_MS
+                val dir = File(appCtx.cacheDir, "onestep_transfer")
+                dir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.absolutePath !in activePaths && file.lastModified() < cutoff) {
+                        file.delete()
+                    }
+                }
+            }
         }
     }
 
@@ -267,39 +332,47 @@ object OneStepTransferRepository {
         }
     }
 
+    suspend fun importFromIntentAsync(context: Context, intent: Intent?): Int =
+        withContext(Dispatchers.IO) { importFromIntent(context, intent) }
+
     fun importFromIntent(context: Context, intent: Intent?): Int {
         if (intent == null) return 0
-        val action = intent.action ?: return 0
+        val action = runCatching { intent.action }.getOrNull() ?: return 0
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return 0
         val added = mutableListOf<TransferShelfItem>()
-        val mime = intent.type.orEmpty().ifBlank { "*/*" }
+        val mime = runCatching { intent.type }.getOrNull().orEmpty().ifBlank { "*/*" }
 
         if (action == Intent.ACTION_SEND) {
             val stream = readParcelableUri(intent, Intent.EXTRA_STREAM)
             if (stream != null) {
                 copyUriToShelfItem(context, stream, mime)?.let(added::add)
             } else {
-                val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+                val text = runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }
+                    .getOrNull()?.trim()?.take(MAX_IMPORT_TEXT_CHARS)
                 if (!text.isNullOrEmpty()) {
                     added.add(createTextItem(text))
                 }
             }
         } else {
-            val streams = readParcelableUriList(intent, Intent.EXTRA_STREAM)
+            val streams = readParcelableUriList(intent, Intent.EXTRA_STREAM).take(MAX_IMPORT_ITEMS_PER_BATCH)
             for (uri in streams) {
                 copyUriToShelfItem(context, uri, mime)?.let(added::add)
             }
             if (streams.isEmpty()) {
-                val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+                val text = runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }
+                    .getOrNull()?.trim()?.take(MAX_IMPORT_TEXT_CHARS)
                 if (!text.isNullOrEmpty()) {
                     added.add(createTextItem(text))
                 }
             }
         }
         if (added.isEmpty()) return 0
-        prependItems(context, added)
+        prependItems(added)
         return added.size
     }
+
+    suspend fun importFromClipDataAsync(context: Context, clipData: ClipData?): Int =
+        withContext(Dispatchers.IO) { importFromClipData(context, clipData) }
 
     fun importFromClipData(context: Context, clipData: ClipData?): Int {
         if (clipData == null || clipData.itemCount <= 0) return 0
@@ -307,31 +380,32 @@ object OneStepTransferRepository {
         val mime = clipData.description?.let { desc ->
             if (desc.mimeTypeCount > 0) desc.getMimeType(0) else "*/*"
         } ?: "*/*"
-        for (i in 0 until clipData.itemCount) {
+        val count = minOf(clipData.itemCount, MAX_IMPORT_ITEMS_PER_BATCH)
+        for (i in 0 until count) {
             val item = clipData.getItemAt(i)
             val uri = item.uri
             if (uri != null) {
                 copyUriToShelfItem(context, uri, mime)?.let(added::add)
             } else {
-                val text = item.coerceToText(context)?.toString()?.trim()
+                val text = item.coerceToText(context)?.toString()?.trim()?.take(MAX_IMPORT_TEXT_CHARS)
                 if (!text.isNullOrEmpty()) {
                     added.add(createTextItem(text))
                 }
             }
         }
         if (added.isEmpty()) return 0
-        prependItems(context, added)
+        prependItems(added)
         return added.size
     }
 
     suspend fun importUris(context: Context, uris: List<Uri>): Int = withContext(Dispatchers.IO) {
         if (uris.isEmpty()) return@withContext 0
-        val added = uris.mapNotNull { uri ->
+        val added = uris.take(MAX_IMPORT_ITEMS_PER_BATCH).mapNotNull { uri ->
             val mime = context.contentResolver.getType(uri) ?: "*/*"
             copyUriToShelfItem(context, uri, mime)
         }
         if (added.isEmpty()) return@withContext 0
-        prependItems(context, added)
+        prependItems(added)
         added.size
     }
 
@@ -340,9 +414,9 @@ object OneStepTransferRepository {
         bitmap: Bitmap,
         sourceLabel: String,
     ): TransferShelfItem? = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val dir = File(context.cacheDir, "onestep_transfer").apply { mkdirs() }
-            val safeLabel = sourceLabel.replace(Regex("""[\\/:*?"<>|]"""), "_").take(16).ifEmpty { "窗口" }
+            val safeLabel = sourceLabel.replace(UNSAFE_FILENAME_REGEX, "_").take(16).ifEmpty { "窗口" }
             val file = File(dir, "snap_${safeLabel}_${System.currentTimeMillis() % 100000}.png")
             file.outputStream().use { out ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 95, out)
@@ -355,29 +429,42 @@ object OneStepTransferRepository {
                 localFilePath = file.absolutePath,
                 sizeBytes = file.length(),
             )
-            prependItems(context, listOf(item))
+            prependItems(listOf(item))
             item
-        }.getOrNull()
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            HostLog.w("importBitmapSnapshot failed: ${t.javaClass.simpleName}")
+            null
+        }
     }
 
-    fun captureClipboardIfChanged(context: Context): TransferShelfItem? {
-        val cm = context.getSystemService(ClipboardManager::class.java) ?: return null
-        val clip = cm.primaryClip ?: return null
-        if (clip.itemCount <= 0) return null
-        val first = clip.getItemAt(0)
-        val uri = first.uri
+    suspend fun captureClipboardIfChangedAsync(context: Context): TransferShelfItem? {
+        val (uri, text) = withContext(Dispatchers.Main.immediate) {
+            val cm = context.getSystemService(ClipboardManager::class.java) ?: return@withContext (null to null)
+            val clip = runCatching { cm.primaryClip }.getOrNull() ?: return@withContext (null to null)
+            if (clip.itemCount <= 0) return@withContext (null to null)
+            val first = clip.getItemAt(0)
+            val clipUri = first.uri
+            val clipText = if (clipUri == null) {
+                first.coerceToText(context)?.toString()?.trim()?.take(MAX_IMPORT_TEXT_CHARS)
+            } else {
+                null
+            }
+            clipUri to clipText
+        }
         if (uri != null) {
-            val mime = context.contentResolver.getType(uri) ?: "*/*"
-            val copied = copyUriToShelfItem(context, uri, mime)
+            val copied = withContext(Dispatchers.IO) {
+                val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull() ?: "*/*"
+                copyUriToShelfItem(context, uri, mime)
+            }
             if (copied != null) {
-                _clipboardItems.value = appendClipboardHistory(_clipboardItems.value, copied, MAX_ITEMS)
+                _clipboardItems.update { current -> appendClipboardHistory(current, copied, MAX_ITEMS) }
                 return copied
             }
         }
-        val text = first.coerceToText(context)?.toString()?.trim()
         if (!text.isNullOrEmpty()) {
             val item = createTextItem(text)
-            _clipboardItems.value = appendClipboardHistory(_clipboardItems.value, item, MAX_ITEMS)
+            _clipboardItems.update { current -> appendClipboardHistory(current, item, MAX_ITEMS) }
             return item
         }
         return null
@@ -494,27 +581,58 @@ object OneStepTransferRepository {
         }
 
     fun remove(context: Context, id: String) {
-        val current = _items.value
-        val target = current.firstOrNull { it.id == id }
-        target?.localFilePath?.let { path ->
-            thumbCache.remove(path)
-            runCatching { File(path).delete() }
+        val pathsToDelete = mutableListOf<String>()
+        _items.update { current ->
+            current.firstOrNull { it.id == id }?.localFilePath?.let { path ->
+                thumbCache.remove(path)
+                pathsToDelete.add(path)
+            }
+            current.filterNot { it.id == id }
         }
-        _items.value = current.filterNot { it.id == id }
-        _clipboardItems.value = _clipboardItems.value.filterNot { it.id == id }
+        _clipboardItems.update { current ->
+            current.firstOrNull { it.id == id }?.localFilePath?.let { path ->
+                thumbCache.remove(path)
+                pathsToDelete.add(path)
+            }
+            current.filterNot { it.id == id }
+        }
+        if (pathsToDelete.isNotEmpty()) {
+            fileCleanupExecutor.execute {
+                for (path in pathsToDelete) {
+                    runCatching { File(path).delete() }
+                }
+            }
+        }
     }
 
     fun clearAll(context: Context) {
-        _items.value.forEach { item ->
-            item.localFilePath?.let { path ->
-                thumbCache.remove(path)
+        val appCtx = context.applicationContext
+        val pathsToDelete = mutableListOf<String>()
+        _items.update { current ->
+            current.forEach { item ->
+                item.localFilePath?.let { path ->
+                    thumbCache.remove(path)
+                    pathsToDelete.add(path)
+                }
+            }
+            emptyList()
+        }
+        _clipboardItems.update { current ->
+            current.forEach { item ->
+                item.localFilePath?.let { path ->
+                    thumbCache.remove(path)
+                    pathsToDelete.add(path)
+                }
+            }
+            emptyList()
+        }
+        fileCleanupExecutor.execute {
+            for (path in pathsToDelete) {
                 runCatching { File(path).delete() }
             }
-        }
-        _items.value = emptyList()
-        _clipboardItems.value = emptyList()
-        runCatching {
-            File(context.cacheDir, "onestep_transfer").listFiles()?.forEach { it.delete() }
+            runCatching {
+                File(appCtx.cacheDir, "onestep_transfer").listFiles()?.forEach { it.delete() }
+            }
         }
     }
 
@@ -524,24 +642,27 @@ object OneStepTransferRepository {
         maxPx: Int = 144,
     ): ImageBitmap? {
         if (item.kind != TransferItemKind.IMAGE) return null
-        val cacheKey = item.localFilePath ?: item.sourceUriString ?: return null
+        val localPath = item.localFilePath?.takeIf { it.isNotBlank() }
+        val sourceUri = item.sourceUriString?.takeIf { it.isNotBlank() }
+        val cacheKey = localPath ?: sourceUri ?: return null
         thumbCache.get(cacheKey)?.let { return it }
         return withContext(Dispatchers.IO) {
             thumbCache.get(cacheKey)?.let { return@withContext it }
-            runCatching {
-                val bmp = if (!item.localFilePath.isNullOrBlank()) {
+            try {
+                val bmp = if (localPath != null) {
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeFile(item.localFilePath, bounds)
+                    BitmapFactory.decodeFile(localPath, bounds)
                     var sample = 1
                     while (bounds.outWidth / sample > maxPx * 2 || bounds.outHeight / sample > maxPx * 2) {
                         sample *= 2
                     }
                     BitmapFactory.decodeFile(
-                        item.localFilePath,
+                        localPath,
                         BitmapFactory.Options().apply { inSampleSize = sample },
                     )
                 } else {
-                    val uri = Uri.parse(item.sourceUriString)
+                    val uri = Uri.parse(sourceUri)
+                    if (!isAllowedExternalShareUri(context, uri)) return@withContext null
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     context.contentResolver.openInputStream(uri)?.use {
                         BitmapFactory.decodeStream(it, null, bounds)
@@ -557,60 +678,101 @@ object OneStepTransferRepository {
                 bmp?.asImageBitmap()?.also { img ->
                     thumbCache.put(cacheKey, img)
                 }
-            }.getOrNull()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                HostLog.w("loadThumbnailForItem failed: ${t.javaClass.simpleName}")
+                null
+            }
         }
     }
 
     private fun createTextItem(text: String): TransferShelfItem {
-        val title = text.lineSequence().firstOrNull()?.trim().orEmpty().ifEmpty { "文本片段" }.take(36)
+        val bounded = if (text.length > MAX_IMPORT_TEXT_CHARS) text.take(MAX_IMPORT_TEXT_CHARS) else text
+        val title = bounded.lineSequence().firstOrNull()?.trim().orEmpty().ifEmpty { "文本片段" }.take(36)
         return TransferShelfItem(
             id = UUID.randomUUID().toString(),
             kind = TransferItemKind.TEXT,
             title = title,
             mimeType = "text/plain",
-            textContent = text,
-            sizeBytes = text.toByteArray().size.toLong(),
+            textContent = bounded,
+            sizeBytes = bounded.length.toLong(),
         )
     }
 
-    private fun prependItems(context: Context, newItems: List<TransferShelfItem>) {
-        val merged = (newItems + _items.value).distinctBy {
-            if (it.kind == TransferItemKind.TEXT) "T:${it.textContent}" else "F:${it.title}:${it.sizeBytes}"
+    private fun prependItems(newItems: List<TransferShelfItem>) {
+        val droppedPaths = mutableListOf<String>()
+        _items.update { current ->
+            val merged = (newItems + current).distinctBy {
+                if (it.kind == TransferItemKind.TEXT) "T:${it.textContent}" else "F:${it.title}:${it.sizeBytes}"
+            }
+            val kept = merged.take(MAX_ITEMS)
+            merged.drop(MAX_ITEMS).forEach { item ->
+                item.localFilePath?.let { path ->
+                    thumbCache.remove(path)
+                    droppedPaths.add(path)
+                }
+            }
+            kept
         }
-        val kept = merged.take(MAX_ITEMS)
-        val dropped = merged.drop(MAX_ITEMS)
-        dropped.forEach { item ->
-            item.localFilePath?.let { path ->
-                thumbCache.remove(path)
-                runCatching { File(path).delete() }
+        if (droppedPaths.isNotEmpty()) {
+            fileCleanupExecutor.execute {
+                for (path in droppedPaths) {
+                    runCatching { File(path).delete() }
+                }
             }
         }
-        _items.value = kept
     }
 
     private fun copyUriToShelfItem(context: Context, uri: Uri, fallbackMime: String): TransferShelfItem? {
-        return runCatching {
+        if (!isAllowedExternalShareUri(context, uri)) {
+            HostLog.w("Rejected unsafe external share URI scheme=${uri.scheme} authority=${uri.authority}")
+            return null
+        }
+        var outFile: File? = null
+        return try {
             val cr = context.contentResolver
             val resolvedMime = cr.getType(uri)?.takeIf { it.isNotBlank() } ?: fallbackMime
             val displayName = queryDisplayName(context, uri)
                 ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
                 ?: "文件_${System.currentTimeMillis() % 10000}"
-            val safeName = displayName.replace(Regex("""[\\/:*?"<>|]"""), "_")
+            val safeName = displayName.replace(UNSAFE_FILENAME_REGEX, "_").take(80).ifBlank { "file" }
             val dir = File(context.cacheDir, "onestep_transfer").apply { mkdirs() }
-            val outFile = File(dir, "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}_$safeName")
-            cr.openInputStream(uri)?.use { input ->
-                outFile.outputStream().use { output -> input.copyTo(output) }
+            val targetFile = File(dir, "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}_$safeName")
+            outFile = targetFile
+            val copiedBytes = cr.openInputStream(uri)?.use { input ->
+                targetFile.outputStream().use { output ->
+                    val buf = ByteArray(8192)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_IMPORT_FILE_BYTES) {
+                            HostLog.w("Rejected oversized transfer file (>$MAX_IMPORT_FILE_BYTES bytes)")
+                            return null
+                        }
+                        output.write(buf, 0, read)
+                    }
+                    total
+                }
             } ?: return null
             val kind = inferTransferKind(resolvedMime, safeName)
+            outFile = null
             TransferShelfItem(
                 id = UUID.randomUUID().toString(),
                 kind = kind,
                 title = displayName,
                 mimeType = resolvedMime,
-                localFilePath = outFile.absolutePath,
-                sizeBytes = outFile.length(),
+                localFilePath = targetFile.absolutePath,
+                sizeBytes = copiedBytes,
             )
-        }.getOrNull()
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            HostLog.w("copyUriToShelfItem failed: ${t.javaClass.simpleName}")
+            null
+        } finally {
+            outFile?.let { f -> runCatching { if (f.exists()) f.delete() } }
+        }
     }
 
     private fun queryDisplayName(context: Context, uri: Uri): String? {
@@ -622,22 +784,26 @@ object OneStepTransferRepository {
     }
 
     @Suppress("DEPRECATION")
-    private fun readParcelableUri(intent: Intent, key: String): Uri? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun readParcelableUri(intent: Intent, key: String): Uri? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(key, Uri::class.java)
         } else {
             intent.getParcelableExtra(key)
         }
-    }
+    }.onFailure {
+        HostLog.w("readParcelableUri failed: ${it.javaClass.simpleName}")
+    }.getOrNull()
 
     @Suppress("DEPRECATION")
-    private fun readParcelableUriList(intent: Intent, key: String): List<Uri> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun readParcelableUriList(intent: Intent, key: String): List<Uri> = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableArrayListExtra(key, Uri::class.java).orEmpty()
         } else {
             intent.getParcelableArrayListExtra<Uri>(key).orEmpty()
         }
-    }
+    }.onFailure {
+        HostLog.w("readParcelableUriList failed: ${it.javaClass.simpleName}")
+    }.getOrDefault(emptyList())
 }
 
 internal suspend fun deliverTransferItemToSlot(
@@ -653,15 +819,17 @@ internal suspend fun deliverTransferItemToSlot(
         cm?.setPrimaryClip(ClipData.newPlainText("OneStepTransfer", item.textContent))
         if (pasteTextDirectly && targetSlotId != null) {
             var pasted = false
-            kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-                vdController.pasteClipboardToSlot(
-                    slotId = targetSlotId,
-                    sendEnter = false,
-                    initialDelayMs = 60L,
-                    enterDelayMs = 80L,
-                ) { ok ->
-                    pasted = ok
-                    if (cont.isActive) cont.resume(Unit)
+            withTimeoutOrNull(3_000L) {
+                kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+                    vdController.pasteClipboardToSlot(
+                        slotId = targetSlotId,
+                        sendEnter = false,
+                        initialDelayMs = 60L,
+                        enterDelayMs = 80L,
+                    ) { ok ->
+                        pasted = ok
+                        if (cont.isActive) cont.resume(Unit)
+                    }
                 }
             }
             return if (pasted) {
@@ -675,9 +843,15 @@ internal suspend fun deliverTransferItemToSlot(
     val contentUri = if (item.kind != TransferItemKind.TEXT) {
         val file = OneStepTransferRepository.materializeLocalFile(context, item)
             ?: return false to "无法读取源文件，请检查权限或重新选择"
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.onFailure {
+            HostLog.w("FileProvider.getUriForFile failed: ${it.javaClass.simpleName}")
+        }.getOrNull() ?: return false to "分享文件初始化失败，请重试"
         runCatching {
             context.grantUriPermission(targetApp.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.onFailure {
+            HostLog.w("grantUriPermission failed for ${targetApp.packageName}: ${it.javaClass.simpleName}")
         }
         uri
     } else {
@@ -691,14 +865,18 @@ internal suspend fun deliverTransferItemToSlot(
         else -> null
     }
 
-    if (displayId != null && displayId > 0 && ShizukuGate.status(context) == ShizukuStatus.READY) {
+    val textForShellArg = item.textContent?.takeIf { it.length <= 8_192 }
+    if (displayId != null && displayId > 0 &&
+        (item.kind != TransferItemKind.TEXT || textForShellArg != null) &&
+        ShizukuGate.status(context) == ShizukuStatus.READY
+    ) {
         val cmd = buildShareToDisplayCommand(
             displayId = displayId,
             userId = targetApp.userId,
             targetPackage = targetApp.packageName,
             mimeType = item.mimeType,
             contentUri = contentUri?.toString(),
-            textContent = item.textContent,
+            textContent = textForShellArg,
         )
         val res = vdController.execShellBounded(cmd)
         if (res.isSuccess) {
@@ -836,6 +1014,13 @@ internal fun OneStepTransferOverlay(
     modifier: Modifier = Modifier,
 ) {
     var selectedItemId by remember { mutableStateOf<String?>(null) }
+    var confirmClearShelf by remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(confirmClearShelf) {
+        if (confirmClearShelf) {
+            kotlinx.coroutines.delay(3_000L)
+            confirmClearShelf = false
+        }
+    }
     val currentItems = when (activeTab) {
         TransferShelfTab.RECENT_IMAGES -> recentImages
         TransferShelfTab.RECENT_FILES -> recentFiles
@@ -852,7 +1037,7 @@ internal fun OneStepTransferOverlay(
             .navigationBarsPadding()
             .padding(horizontal = 8.dp, vertical = 8.dp),
     ) {
-        val shape = RoundedCornerShape(16.dp)
+        val shape = remember { RoundedCornerShape(16.dp) }
         DeskLiquidGlassBox(
             modifier = Modifier
                 .fillMaxWidth()
@@ -912,17 +1097,17 @@ internal fun OneStepTransferOverlay(
 
                     Box(
                         modifier = Modifier
-                            .size(26.dp)
+                            .size(34.dp)
                             .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.10f))
-                            .clickable(onClick = onClose),
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = onClose),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "收起中转匣",
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(15.dp),
+                            tint = Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -945,9 +1130,16 @@ internal fun OneStepTransferOverlay(
                     if (sharedItems.isNotEmpty() || clipboardItems.isNotEmpty()) {
                         ShelfActionChip(
                             icon = Icons.Default.DeleteSweep,
-                            label = "清空",
-                            tint = Color(0xFFFCA5A5),
-                            onClick = onClearAll,
+                            label = if (confirmClearShelf) "确认清空" else "清空",
+                            tint = if (confirmClearShelf) Color(0xFFEF4444) else Color(0xFFFCA5A5),
+                            onClick = {
+                                if (confirmClearShelf) {
+                                    confirmClearShelf = false
+                                    onClearAll()
+                                } else {
+                                    confirmClearShelf = true
+                                }
+                            },
                         )
                     }
                 }
@@ -999,7 +1191,11 @@ internal fun OneStepTransferOverlay(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        items(currentItems, key = { it.id }) { item ->
+                        items(
+                            items = currentItems,
+                            key = { it.id },
+                            contentType = { it.kind },
+                        ) { item ->
                             TransferShelfCard(
                                 item = item,
                                 selected = selectedItem?.id == item.id,
@@ -1286,16 +1482,20 @@ private fun TransferShelfCard(
 @Composable
 internal fun TransferDragGhost(
     item: TransferShelfItem,
-    position: Offset,
+    positionProvider: () -> Offset,
     targetLabel: String?,
 ) {
+    val ghostShape = remember { RoundedCornerShape(10.dp) }
     Box(
         modifier = Modifier
-            .offset { IntOffset((position.x - 56f).roundToInt(), (position.y - 44f).roundToInt()) }
-            .shadow(14.dp, RoundedCornerShape(10.dp))
-            .clip(RoundedCornerShape(10.dp))
+            .offset {
+                val pos = positionProvider()
+                IntOffset((pos.x - 56f).roundToInt(), (pos.y - 44f).roundToInt())
+            }
+            .shadow(14.dp, ghostShape)
+            .clip(ghostShape)
             .background(Color(0xE61E3A8A))
-            .border(1.2.dp, Color(0xFF93C5FD), RoundedCornerShape(10.dp))
+            .border(1.2.dp, Color(0xFF93C5FD), ghostShape)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         Text(

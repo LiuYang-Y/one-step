@@ -14,10 +14,12 @@ import kotlinx.coroutines.flow.update
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class WirelessDebugPorts(
     val pairingHost: String? = null,
@@ -50,25 +52,44 @@ internal class WirelessAdbDiscovery(context: Context) {
     private data class PendingResolve(
         val serviceInfo: NsdServiceInfo,
         val isPairing: Boolean,
+        val generation: Long,
         val attempt: Int = 0,
     )
 
     private val resolveQueue = ArrayDeque<PendingResolve>()
     private var isResolving = false
-    private val retryExecutor: ScheduledExecutorService by lazy { Executors.newSingleThreadScheduledExecutor() }
-    private val infoCallbackExecutor: ExecutorService by lazy { Executors.newSingleThreadExecutor() }
+    private val sessionGeneration = AtomicLong(0L)
+    @Volatile
+    private var closed = false
+    private var retryExecutorInstance: ScheduledExecutorService? = null
+    private var infoCallbackExecutorInstance: ExecutorService? = null
     private val activeInfoCallbacks = LinkedHashMap<String, NsdManager.ServiceInfoCallback>()
+
+    private fun ensureRetryExecutor(): ScheduledExecutorService? {
+        if (closed) return null
+        return retryExecutorInstance ?: Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "adb-nsd-retry").apply { isDaemon = true }
+        }.also { retryExecutorInstance = it }
+    }
+
+    private fun ensureInfoCallbackExecutor(): ExecutorService? {
+        if (closed) return null
+        return infoCallbackExecutorInstance ?: Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "adb-nsd-info").apply { isDaemon = true }
+        }.also { infoCallbackExecutorInstance = it }
+    }
 
     @Synchronized
     fun start() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || nsdManager == null) return
+        if (closed || Build.VERSION.SDK_INT < Build.VERSION_CODES.R || nsdManager == null) return
         if (pairingListener != null || connectListener != null) return
 
+        val gen = sessionGeneration.incrementAndGet()
         acquireMulticastLock()
         _ports.value = WirelessDebugPorts(isDiscovering = true)
 
-        val pListener = createDiscoveryListener(isPairing = true)
-        val cListener = createDiscoveryListener(isPairing = false)
+        val pListener = createDiscoveryListener(isPairing = true, generation = gen)
+        val cListener = createDiscoveryListener(isPairing = false, generation = gen)
         pairingListener = pListener
         connectListener = cListener
 
@@ -94,6 +115,7 @@ internal class WirelessAdbDiscovery(context: Context) {
 
     @Synchronized
     fun stop() {
+        sessionGeneration.incrementAndGet()
         val manager = nsdManager
         if (manager != null) {
             pairingListener?.let { listener ->
@@ -118,8 +140,20 @@ internal class WirelessAdbDiscovery(context: Context) {
 
     @Synchronized
     fun restart() {
+        if (closed) return
         stop()
         start()
+    }
+
+    @Synchronized
+    fun close() {
+        if (closed) return
+        closed = true
+        stop()
+        runCatching { retryExecutorInstance?.shutdownNow() }
+        retryExecutorInstance = null
+        runCatching { infoCallbackExecutorInstance?.shutdownNow() }
+        infoCallbackExecutorInstance = null
     }
 
     private fun acquireMulticastLock() {
@@ -142,21 +176,23 @@ internal class WirelessAdbDiscovery(context: Context) {
         multicastLock = null
     }
 
-    private fun createDiscoveryListener(isPairing: Boolean): NsdManager.DiscoveryListener {
+    private fun createDiscoveryListener(isPairing: Boolean, generation: Long): NsdManager.DiscoveryListener {
         return object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) = Unit
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (sessionGeneration.get() != generation) return
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    registerServiceInfoCallbackCompat(serviceInfo, isPairing)
+                    registerServiceInfoCallbackCompat(serviceInfo, isPairing, generation)
                 } else {
-                    enqueueLegacyResolve(PendingResolve(serviceInfo, isPairing))
+                    enqueueLegacyResolve(PendingResolve(serviceInfo, isPairing, generation))
                 }
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                 val lostName = serviceInfo.serviceName
                 synchronized(this@WirelessAdbDiscovery) {
+                    if (sessionGeneration.get() != generation) return
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                         val key = serviceKey(isPairing, lostName)
                         activeInfoCallbacks.remove(key)?.let { cb ->
@@ -186,6 +222,7 @@ internal class WirelessAdbDiscovery(context: Context) {
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 HostLog.w("NSD start failed($serviceType): code=$errorCode")
                 synchronized(this@WirelessAdbDiscovery) {
+                    if (sessionGeneration.get() != generation) return
                     if (isPairing) {
                         pairingListener = null
                     } else {
@@ -203,26 +240,33 @@ internal class WirelessAdbDiscovery(context: Context) {
     }
 
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    private fun registerServiceInfoCallbackCompat(serviceInfo: NsdServiceInfo, isPairing: Boolean) {
+    private fun registerServiceInfoCallbackCompat(
+        serviceInfo: NsdServiceInfo,
+        isPairing: Boolean,
+        generation: Long,
+    ) {
         val manager = nsdManager ?: return
         val key = serviceKey(isPairing, serviceInfo.serviceName)
-        synchronized(this) {
-            activeInfoCallbacks.remove(key)?.let { oldCb ->
-                runCatching { manager.unregisterServiceInfoCallback(oldCb) }
-            }
-        }
         val callback = object : NsdManager.ServiceInfoCallback {
             override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
                 HostLog.w("NSD registerServiceInfoCallback failed: code=$errorCode")
+                synchronized(this@WirelessAdbDiscovery) {
+                    if (activeInfoCallbacks[key] === this) {
+                        activeInfoCallbacks.remove(key)
+                    }
+                }
             }
 
             override fun onServiceUpdated(info: NsdServiceInfo) {
+                if (sessionGeneration.get() != generation) return
+                @Suppress("DEPRECATION")
                 val candidates = info.hostAddresses.ifEmpty { listOfNotNull(info.host) }
-                handleResolvedService(info.serviceName, candidates, info.port, isPairing)
+                handleResolvedService(info.serviceName, candidates, info.port, isPairing, generation)
             }
 
             override fun onServiceLost() {
                 synchronized(this@WirelessAdbDiscovery) {
+                    if (sessionGeneration.get() != generation) return
                     val activeName = if (isPairing) activePairingServiceName else activeConnectServiceName
                     if (activeName == null || activeName == serviceInfo.serviceName) {
                         if (isPairing) activePairingServiceName = null else activeConnectServiceName = null
@@ -236,14 +280,25 @@ internal class WirelessAdbDiscovery(context: Context) {
 
             override fun onServiceInfoCallbackUnregistered() = Unit
         }
-        synchronized(this) {
-            if (pairingListener == null && connectListener == null) return
+        val executor = synchronized(this) {
+            if (closed || sessionGeneration.get() != generation || (pairingListener == null && connectListener == null)) {
+                return
+            }
+            activeInfoCallbacks.remove(key)?.let { oldCb ->
+                runCatching { manager.unregisterServiceInfoCallback(oldCb) }
+            }
+            val exec = ensureInfoCallbackExecutor() ?: return
             activeInfoCallbacks[key] = callback
+            exec
         }
         runCatching {
-            manager.registerServiceInfoCallback(serviceInfo, infoCallbackExecutor, callback)
+            manager.registerServiceInfoCallback(serviceInfo, executor, callback)
         }.onFailure {
-            synchronized(this) { activeInfoCallbacks.remove(key) }
+            synchronized(this) {
+                if (activeInfoCallbacks[key] === callback) {
+                    activeInfoCallbacks.remove(key)
+                }
+            }
             HostLog.w("NSD registerServiceInfoCallback threw: ${it.message}")
         }
     }
@@ -259,7 +314,9 @@ internal class WirelessAdbDiscovery(context: Context) {
 
     @Synchronized
     private fun enqueueLegacyResolve(task: PendingResolve) {
-        if (pairingListener == null && connectListener == null) return
+        if (closed || sessionGeneration.get() != task.generation || (pairingListener == null && connectListener == null)) {
+            return
+        }
         resolveQueue.addLast(task)
         if (!isResolving) {
             drainLegacyResolveQueue()
@@ -269,29 +326,44 @@ internal class WirelessAdbDiscovery(context: Context) {
     @Suppress("DEPRECATION")
     @Synchronized
     private fun drainLegacyResolveQueue() {
+        if (closed) {
+            resolveQueue.clear()
+            isResolving = false
+            return
+        }
         val manager = nsdManager ?: run {
             resolveQueue.clear()
             isResolving = false
             return
         }
-        val next = resolveQueue.removeFirstOrNull() ?: run {
+        var next = resolveQueue.removeFirstOrNull()
+        while (next != null && next.generation != sessionGeneration.get()) {
+            next = resolveQueue.removeFirstOrNull()
+        }
+        if (next == null) {
             isResolving = false
             return
         }
         isResolving = true
+        val currentTask = next
         runCatching {
             manager.resolveService(
-                next.serviceInfo,
+                currentTask.serviceInfo,
                 object : NsdManager.ResolveListener {
                     override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                        if (next.attempt < MAX_RESOLVE_RETRIES) {
-                            retryExecutor.schedule(
-                                { enqueueLegacyResolve(next.copy(attempt = next.attempt + 1)) },
-                                RESOLVE_RETRY_DELAY_MS,
-                                TimeUnit.MILLISECONDS,
-                            )
-                        }
                         synchronized(this@WirelessAdbDiscovery) {
+                            if (!closed &&
+                                currentTask.generation == sessionGeneration.get() &&
+                                currentTask.attempt < MAX_RESOLVE_RETRIES
+                            ) {
+                                runCatching {
+                                    ensureRetryExecutor()?.schedule(
+                                        { enqueueLegacyResolve(currentTask.copy(attempt = currentTask.attempt + 1)) },
+                                        RESOLVE_RETRY_DELAY_MS,
+                                        TimeUnit.MILLISECONDS,
+                                    )
+                                }
+                            }
                             isResolving = false
                             drainLegacyResolveQueue()
                         }
@@ -302,7 +374,8 @@ internal class WirelessAdbDiscovery(context: Context) {
                             serviceName = info.serviceName,
                             candidates = listOfNotNull(info.host),
                             port = info.port,
-                            isPairing = next.isPairing,
+                            isPairing = currentTask.isPairing,
+                            generation = currentTask.generation,
                         )
                         synchronized(this@WirelessAdbDiscovery) {
                             isResolving = false
@@ -322,14 +395,16 @@ internal class WirelessAdbDiscovery(context: Context) {
         candidates: List<InetAddress>,
         port: Int,
         isPairing: Boolean,
+        generation: Long,
     ) {
-        if (port <= 0) return
+        if (port <= 0 || sessionGeneration.get() != generation) return
         val localHost = selectLocalHostAddress(candidates)
         if (localHost == null) {
             HostLog.w("NSD ignored non-local host: ${candidates.mapNotNull { it.hostAddress }}:$port")
             return
         }
         synchronized(this) {
+            if (closed || sessionGeneration.get() != generation) return
             if (isPairing) {
                 activePairingServiceName = serviceName
             } else {
@@ -357,7 +432,7 @@ internal class WirelessAdbDiscovery(context: Context) {
 }
 
 internal fun normalizeIpString(raw: String): String =
-    raw.substringBefore('%').trim().lowercase()
+    raw.substringBefore('%').trim().lowercase(Locale.ROOT)
 
 internal fun isLocalHostAddress(
     candidate: InetAddress?,
@@ -366,11 +441,17 @@ internal fun isLocalHostAddress(
     if (candidate == null) return false
     if (candidate.isLoopbackAddress) return true
     val raw = candidate.hostAddress?.let(::normalizeIpString) ?: return false
-    if (localAddresses.any { normalizeIpString(it) == raw }) return true
+    val normalizedSet = HashSet<String>(localAddresses.size)
+    for (local in localAddresses) {
+        val norm = normalizeIpString(local)
+        if (norm == raw) return true
+        normalizedSet.add(norm)
+    }
+    if (!raw.contains(':')) return false
     val candidateBytes = candidate.address
-    return localAddresses.any { local ->
-        runCatching {
-            InetAddress.getByName(normalizeIpString(local)).address.contentEquals(candidateBytes)
+    return normalizedSet.any { norm ->
+        norm.contains(':') && runCatching {
+            InetAddress.getByName(norm).address.contentEquals(candidateBytes)
         }.getOrDefault(false)
     }
 }
