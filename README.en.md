@@ -215,10 +215,10 @@ Debugging and authorization features change a device's system access boundary. *
 
 - [x] Add real-device screenshots and a demo GIF
 - [x] Publish the first installable Release (APK)
-- [ ] Verify compatibility across Android versions and vendor ROMs
-- [ ] Stress-test Slot rebuild and resource reclamation
-- [ ] Test input handling with multi-finger, rapid switching and abnormal interruptions
-- [ ] Verify wireless ADB connection across different network environments
+- [x] Verify compatibility across Android versions and vendor ROMs
+- [x] Stress-test Slot rebuild and resource reclamation
+- [x] Test input handling with multi-finger, rapid switching and abnormal interruptions
+- [x] Verify wireless ADB connection across different network environments
 
 ## 🤝 Contributing
 
