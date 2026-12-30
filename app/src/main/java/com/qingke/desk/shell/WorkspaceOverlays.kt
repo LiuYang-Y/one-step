@@ -36,15 +36,21 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -81,6 +87,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qingke.desk.core.data.CornerTriggerPosition
 import com.qingke.desk.core.data.SidebarSide
+import com.qingke.desk.core.data.WorkspaceKeyboardMode
 import com.qingke.desk.core.ui.DeskLiquidGlassBox
 import com.qingke.desk.hosting.ShizukuGate
 import com.qingke.desk.hosting.ShizukuStatus
@@ -92,6 +99,10 @@ internal data class WorkspaceOptionsUiState(
     val maxLiveSlots: Int = 0,
     val swapInPlace: Boolean,
     val autoPromoteLandscape: Boolean = true,
+    val topCastDlnaEnabled: Boolean = true,
+    val topCastIgnoreAudioFocus: Boolean = true,
+    val topCastDeviceName: String = "",
+    val topCastStatusSummary: String = "",
     val edgeIndexEnabled: Boolean,
     val edgeIndexSide: SidebarSide,
     val cornerTriggerEnabled: Boolean = false,
@@ -102,14 +113,18 @@ internal data class WorkspaceOptionsUiState(
     val gestureBarAvoidance: Boolean = true,
     val autoHideThreeButtonNav: Boolean = true,
     val keepStatusBar: Boolean = false,
-    val useSurfaceViewEngine: Boolean = false,
+    val keyboardMode: WorkspaceKeyboardMode = WorkspaceKeyboardMode.ADJUST_PAN,
     val forceHighRefreshRate: Boolean = false,
     val autoFreezeTopSlots: Boolean = true,
     val nativeDirectAppCount: Int = 0,
+    val hiddenAppCount: Int = 0,
     val shizukuStatus: ShizukuStatus,
     val diagnosticLogEnabled: Boolean = false,
     val diagnosticSnapshotCount: Int = 0,
     val diagnosticBusy: Boolean = false,
+    val appVersionName: String = "",
+    val updateState: AppUpdateUiState = AppUpdateUiState.Idle,
+    val qqGroupNumber: String = OFFICIAL_QQ_GROUP_NUMBER,
 )
 
 @Stable
@@ -118,6 +133,8 @@ internal class WorkspaceOptionsCallbacks(
     val onMaxLiveSlotsChange: (Int) -> Unit = {},
     val onSwapInPlaceChange: (Boolean) -> Unit,
     val onAutoPromoteLandscapeChange: (Boolean) -> Unit = {},
+    val onTopCastDlnaEnabledChange: (Boolean) -> Unit = {},
+    val onTopCastIgnoreAudioFocusChange: (Boolean) -> Unit = {},
     val onEdgeIndexEnabledChange: (Boolean) -> Unit,
     val onEdgeIndexSideChange: (SidebarSide) -> Unit,
     val onCornerTriggerEnabledChange: (Boolean) -> Unit = {},
@@ -128,19 +145,25 @@ internal class WorkspaceOptionsCallbacks(
     val onGestureBarAvoidanceChange: (Boolean) -> Unit = {},
     val onAutoHideThreeButtonNavChange: (Boolean) -> Unit = {},
     val onKeepStatusBarChange: (Boolean) -> Unit = {},
-    val onUseSurfaceViewEngineChange: (Boolean) -> Unit = {},
+    val onKeyboardModeChange: (WorkspaceKeyboardMode) -> Unit = {},
     val onForceHighRefreshRateChange: (Boolean) -> Unit = {},
     val onAutoFreezeTopSlotsChange: (Boolean) -> Unit = {},
     val onRequestShizuku: () -> Unit,
     val onFlipLayout: () -> Unit,
     val onCustomizePinnedApps: () -> Unit,
     val onCustomizeNativeDirectApps: () -> Unit = {},
+    val onCustomizeHiddenApps: () -> Unit = {},
     val onClearAllSlots: () -> Unit,
     val onDiagnosticLogEnabledChange: (Boolean) -> Unit = {},
     val onExportAndShareLogs: () -> Unit = {},
     val onSaveLogsToDevice: () -> Unit = {},
     val onCopyDiagnosticSummary: () -> Unit = {},
     val onClearDiagnosticLogs: () -> Unit = {},
+    val onCheckAppUpdate: () -> Unit = {},
+    val onOpenReleaseUrl: (String) -> Unit = {},
+    val onJoinQqGroup: () -> Unit = {},
+    val onCopyQqGroupNumber: () -> Unit = {},
+    val onOpenModeHub: (() -> Unit)? = null,
     val onDismiss: () -> Unit,
 )
 
@@ -151,6 +174,7 @@ private enum class SettingsCategory(val label: String) {
     PERFORMANCE("性能与兼容"),
     GESTURE("侧滑与手势"),
     TOOLS("管理与诊断"),
+    ABOUT("更新与社群"),
 }
 
 @Composable
@@ -302,6 +326,41 @@ internal fun OneStepWorkspaceOptionsSheet(
                     )
                 }
 
+                callbacks.onOpenModeHub?.let { openHub ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, top = 8.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF1E3A8A).copy(alpha = 0.28f))
+                            .border(0.8.dp, Color(0xFF60A5FA).copy(alpha = 0.42f), RoundedCornerShape(12.dp))
+                            .clickable(role = Role.Button, onClick = openHub)
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = "切换工作区模式（模式一 / 模式二）",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "打开模式选择控制中心，可体验渐进式平铺多窗",
+                                color = Color(0xFFBFDBFE).copy(alpha = 0.8f),
+                                fontSize = 10.sp,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = Color(0xFF93C5FD),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
                 // ---- 分类快速筛选条 ----
                 Row(
                     modifier = Modifier
@@ -401,6 +460,55 @@ internal fun OneStepWorkspaceOptionsSheet(
                                     modifier = Modifier.weight(1f),
                                 )
                             }
+                            SettingsItemDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF8B5CF6).copy(alpha = 0.14f))
+                                    .border(0.7.dp, Color(0xFFA78BFA).copy(alpha = 0.36f), RoundedCornerShape(10.dp))
+                                    .clickable(role = Role.Button, onClick = callbacks.onCustomizeHiddenApps)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.VisibilityOff,
+                                    contentDescription = null,
+                                    tint = Color(0xFFC4B5FD),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "隐私应用隐藏 · 已隐藏 ${state.hiddenAppCount} 项",
+                                        color = Color(0xFFEDE9FE),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "隐藏的应用及其分身不会出现在模式一/二应用列表、搜索与侧滑索引中",
+                                        color = Color(0xFFDDD6FE).copy(alpha = 0.74f),
+                                        fontSize = 10.sp,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = Color(0xFFC4B5FD),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+
+                        SettingsGroupCard(
+                            title = "主屏键盘与输入适配",
+                            icon = Icons.Default.Keyboard,
+                            accentColor = Color(0xFF60A5FA),
+                        ) {
+                            KeyboardModeSettingSection(
+                                selectedMode = state.keyboardMode,
+                                onSelectMode = callbacks.onKeyboardModeChange,
+                            )
                         }
                     }
 
@@ -455,6 +563,25 @@ internal fun OneStepWorkspaceOptionsSheet(
                                 checked = state.autoPromoteLandscape,
                                 onCheckedChange = callbacks.onAutoPromoteLandscapeChange,
                             )
+                            SettingsItemDivider()
+                            WorkspaceSwitchRow(
+                                title = "顶屏接收 TV 投屏 (DLNA)",
+                                subtitle = state.topCastStatusSummary.ifBlank {
+                                    val devName = state.topCastDeviceName.ifBlank { "One Step 顶屏" }
+                                    "连 Wi-Fi 时主屏视频 App 点「TV 投屏」选择「$devName」即可直接投放到顶屏硬解播放"
+                                },
+                                checked = state.topCastDlnaEnabled,
+                                onCheckedChange = callbacks.onTopCastDlnaEnabledChange,
+                            )
+                            if (state.topCastDlnaEnabled) {
+                                SettingsItemDivider()
+                                WorkspaceSwitchRow(
+                                    title = "投屏声音不被主屏打断",
+                                    subtitle = "顶屏投屏播放时忽略音频焦点抢占，主屏刷动态或听语音时不自动暂停顶屏视频",
+                                    checked = state.topCastIgnoreAudioFocus,
+                                    onCheckedChange = callbacks.onTopCastIgnoreAudioFocusChange,
+                                )
+                            }
                         }
                     }
 
@@ -464,33 +591,6 @@ internal fun OneStepWorkspaceOptionsSheet(
                             icon = Icons.Default.Speed,
                             accentColor = Color(0xFF34D399),
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = "主舞台渲染引擎",
-                                    color = Color.White,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = if (!state.useSurfaceViewEngine) {
-                                        "TextureView 满帧模式（默认推荐：保持 120Hz 系统高刷，切换主屏零闪屏）"
-                                    } else {
-                                        "SurfaceView 硬件直出（实验：独立合成图层，部分 ColorOS/国产 ROM 可能降频至 60Hz）"
-                                    },
-                                    color = Color.White.copy(alpha = 0.68f),
-                                    fontSize = 10.5.sp,
-                                    lineHeight = 14.sp,
-                                )
-                                SettingsSegmentedControl(
-                                    options = listOf(
-                                        false to "TextureView 满帧",
-                                        true to "SurfaceView 直出",
-                                    ),
-                                    selected = state.useSurfaceViewEngine,
-                                    onSelect = callbacks.onUseSurfaceViewEngineChange,
-                                )
-                            }
-                            SettingsItemDivider()
                             WorkspaceSwitchRow(
                                 title = "顶部闲置小窗自动冻结",
                                 subtitle = "副窗无交互满 10 秒后切静态图断流省电，点击秒醒；支持单窗右上角锁定常亮",
@@ -777,6 +877,286 @@ internal fun OneStepWorkspaceOptionsSheet(
                             }
                         }
                     }
+
+                    if (showSection(SettingsCategory.ABOUT)) {
+                        SettingsGroupCard(
+                            title = "软件更新与交流群",
+                            icon = Icons.Default.SystemUpdateAlt,
+                            accentColor = Color(0xFF38BDF8),
+                        ) {
+                            // ---- GitHub 最新版本检测 ----
+                            val versionLabel = state.appVersionName.trim().let {
+                                if (it.isEmpty()) "" else if (it.startsWith("v", ignoreCase = true)) it else "v$it"
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = "检测 GitHub 最新版本",
+                                            color = Color.White,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        if (versionLabel.isNotEmpty()) {
+                                            Text(
+                                                text = versionLabel,
+                                                color = Color(0xFF7DD3FC),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(Color(0xFF38BDF8).copy(alpha = 0.16f))
+                                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                    }
+                                    val statusText = when (val u = state.updateState) {
+                                        AppUpdateUiState.Idle -> "从 GitHub Releases 检查 One Step 正式更新"
+                                        AppUpdateUiState.Checking -> "正在连接 GitHub 获取最新版本信息…"
+                                        is AppUpdateUiState.UpToDate -> "当前已是最新版本（${u.latestVersion}）"
+                                        is AppUpdateUiState.UpdateAvailable -> {
+                                            val datePart = u.release.publishedDate.takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+                                            val sizePart = formatApkFileSize(u.release.apkSizeBytes).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+                                            "发现新版本 ${u.release.tagName}$datePart$sizePart"
+                                        }
+                                        is AppUpdateUiState.Error -> u.message
+                                    }
+                                    val statusColor = when (state.updateState) {
+                                        is AppUpdateUiState.UpToDate -> Color(0xFF6EE7B7)
+                                        is AppUpdateUiState.UpdateAvailable -> Color(0xFF7DD3FC)
+                                        is AppUpdateUiState.Error -> Color(0xFFFCA5A5)
+                                        else -> Color.White.copy(alpha = 0.65f)
+                                    }
+                                    Text(
+                                        text = statusText,
+                                        color = statusColor,
+                                        fontSize = 10.5.sp,
+                                    )
+                                }
+                            }
+
+                            when (val u = state.updateState) {
+                                is AppUpdateUiState.UpdateAvailable -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0xFF0EA5E9).copy(alpha = 0.12f))
+                                            .border(0.7.dp, Color(0xFF38BDF8).copy(alpha = 0.34f), RoundedCornerShape(10.dp))
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        if (u.release.notes.isNotBlank()) {
+                                            Text(
+                                                text = u.release.notes,
+                                                color = Color.White.copy(alpha = 0.86f),
+                                                fontSize = 11.sp,
+                                                lineHeight = 16.sp,
+                                                maxLines = 7,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            val primaryUrl = u.release.apkDownloadUrl ?: u.release.htmlUrl
+                                            val primaryLabel = if (u.release.apkDownloadUrl != null) "浏览器下载 APK" else "前往下载更新"
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 38.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color(0xFF0284C7))
+                                                    .clickable(role = Role.Button) { callbacks.onOpenReleaseUrl(primaryUrl) }
+                                                    .padding(vertical = 7.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = primaryLabel,
+                                                    color = Color.White,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                            SettingsActionChipButton(
+                                                label = "GitHub 项目主页",
+                                                onClick = { callbacks.onOpenReleaseUrl(GITHUB_REPO_HOME_URL) },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    val checking = state.updateState == AppUpdateUiState.Checking
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 38.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(Color(0xFF0284C7).copy(alpha = if (checking) 0.42f else 0.88f))
+                                                .clickable(enabled = !checking, role = Role.Button, onClick = callbacks.onCheckAppUpdate)
+                                                .padding(vertical = 7.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                if (checking) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(13.dp),
+                                                        color = Color.White,
+                                                        strokeWidth = 1.8.dp,
+                                                    )
+                                                }
+                                                Text(
+                                                    text = when (state.updateState) {
+                                                        AppUpdateUiState.Checking -> "正在检测…"
+                                                        is AppUpdateUiState.Error -> "重试检测"
+                                                        is AppUpdateUiState.UpToDate -> "重新检测"
+                                                        else -> "检查更新"
+                                                    },
+                                                    color = Color.White,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                        }
+                                        SettingsActionChipButton(
+                                            label = "GitHub 项目主页",
+                                            onClick = { callbacks.onOpenReleaseUrl(GITHUB_REPO_HOME_URL) },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
+
+                            SettingsItemDivider()
+
+                            // ---- QQ 交流群引导（1139672822） ----
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF3B82F6).copy(alpha = 0.14f))
+                                    .border(0.7.dp, Color(0xFF60A5FA).copy(alpha = 0.36f), RoundedCornerShape(12.dp))
+                                    .padding(11.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(role = Role.Button, onClick = callbacks.onJoinQqGroup),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(Color(0xFF3B82F6).copy(alpha = 0.24f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Groups,
+                                            contentDescription = null,
+                                            tint = Color(0xFF93C5FD),
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = "加入 One Step 交流 QQ 群",
+                                            color = Color.White,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = "群号 ${state.qqGroupNumber} · 反馈问题、交流多窗玩法与尝鲜测试",
+                                            color = Color(0xFFBFDBFE).copy(alpha = 0.85f),
+                                            fontSize = 10.5.sp,
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                        contentDescription = null,
+                                        tint = Color(0xFF93C5FD),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 36.dp)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(Color(0xFF2563EB))
+                                            .clickable(role = Role.Button, onClick = callbacks.onJoinQqGroup)
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "打开 QQ 群界面",
+                                            color = Color.White,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 36.dp)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(Color.White.copy(alpha = 0.10f))
+                                            .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(9.dp))
+                                            .clickable(role = Role.Button, onClick = callbacks.onCopyQqGroupNumber)
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.ContentCopy,
+                                                contentDescription = null,
+                                                tint = Color.White.copy(alpha = 0.88f),
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                            Text(
+                                                text = "复制群号",
+                                                color = Color.White.copy(alpha = 0.94f),
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -865,7 +1245,7 @@ private fun SettingsActionChipButton(
 }
 
 @Composable
-private fun <T> SettingsSegmentedControl(
+internal fun <T> SettingsSegmentedControl(
     options: List<Pair<T, String>>,
     selected: T,
     onSelect: (T) -> Unit,
@@ -959,6 +1339,9 @@ internal fun OneStepPinAppsDialog(
     titlePrefix: String = "自定义固定应用",
     subtitle: String? = null,
     usePackageNameKey: Boolean = false,
+    headerIcon: ImageVector = Icons.Default.PushPin,
+    accentColor: Color = Color(0xFF60A5FA),
+    sortSelectedFirst: Boolean = false,
 ) {
     val selectedMap = remember(initialPinned) {
         mutableStateMapOf<String, Int>().apply {
@@ -967,9 +1350,10 @@ internal fun OneStepPinAppsDialog(
     }
     var nextOrderSeq by remember(initialPinned) { mutableIntStateOf(initialPinned.size) }
     var filter by rememberSaveable { mutableStateOf("") }
-    val shown = remember(allApps, filter) {
+    val initialSelectedSet = remember(initialPinned) { initialPinned.toSet() }
+    val shown = remember(allApps, filter, sortSelectedFirst, initialSelectedSet, usePackageNameKey) {
         val q = filter.trim()
-        if (q.isEmpty()) {
+        val filtered = if (q.isEmpty()) {
             allApps
         } else {
             allApps.filter {
@@ -978,6 +1362,14 @@ internal fun OneStepPinAppsDialog(
                     it.pinyinInitials.contains(q, ignoreCase = true) ||
                     it.packageName.contains(q, ignoreCase = true)
             }
+        }
+        if (sortSelectedFirst && initialSelectedSet.isNotEmpty()) {
+            filtered.sortedByDescending { app ->
+                val k = if (usePackageNameKey) app.packageName else app.appKey
+                k in initialSelectedSet
+            }
+        } else {
+            filtered
         }
     }
 
@@ -1033,9 +1425,9 @@ internal fun OneStepPinAppsDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.PushPin,
+                            imageVector = headerIcon,
                             contentDescription = null,
-                            tint = Color(0xFF60A5FA),
+                            tint = accentColor,
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
@@ -1048,6 +1440,19 @@ internal fun OneStepPinAppsDialog(
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (sortSelectedFirst && selectedMap.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 38.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .clickable(role = Role.Button) { selectedMap.clear() }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("清空", color = Color.White.copy(alpha = 0.84f), fontSize = 11.5.sp)
+                            }
+                        }
                         Box(
                             modifier = Modifier
                                 .heightIn(min = 38.dp)
@@ -1125,12 +1530,12 @@ internal fun OneStepPinAppsDialog(
                                 .heightIn(min = 44.dp)
                                 .clip(cardShape)
                                 .background(
-                                    if (checked) Color(0xFF3B82F6).copy(alpha = 0.28f)
+                                    if (checked) accentColor.copy(alpha = 0.24f)
                                     else Color.White.copy(alpha = 0.06f),
                                 )
                                 .border(
                                     width = 1.dp,
-                                    color = if (checked) Color(0xFF60A5FA) else Color.White.copy(alpha = 0.12f),
+                                    color = if (checked) accentColor else Color.White.copy(alpha = 0.12f),
                                     shape = cardShape,
                                 )
                                 .toggleable(
@@ -1170,7 +1575,7 @@ internal fun OneStepPinAppsDialog(
                                 Icon(
                                     imageVector = Icons.Default.Check,
                                     contentDescription = null,
-                                    tint = Color(0xFF60A5FA),
+                                    tint = accentColor,
                                     modifier = Modifier.size(14.dp),
                                 )
                             }

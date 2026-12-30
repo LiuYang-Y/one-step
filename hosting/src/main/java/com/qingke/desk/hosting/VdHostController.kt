@@ -49,6 +49,7 @@ class VdHostController(
     private var forwardJob: Job? = null
     private var slotsForwardJob: Job? = null
     private var rootExitForwardJob: Job? = null
+    private var anomalyForwardJob: Job? = null
     private var pendingTarget: HostTarget? = null
 
     private data class AttachRequest(
@@ -69,6 +70,9 @@ class VdHostController(
     private val cachedViewportSpecs = mutableMapOf<SlotAspect, SlotViewportSpec>()
     private var orientationMonitorEnabled: Boolean = false
     private var maxLiveSlotsLimit: Int = 0
+    private var protectedLiveSlotIds: Set<String> = emptySet()
+    private var defaultImePolicyLocal: Boolean = false
+    private var hostImeVisible: Boolean = false
 
     private val _state = MutableStateFlow<HostState>(HostState.Idle)
     val state: StateFlow<HostState> = _state.asStateFlow()
@@ -81,6 +85,12 @@ class VdHostController(
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
     val slotRootExited: SharedFlow<String> = _slotRootExited.asSharedFlow()
+
+    private val _hostAnomalies = MutableSharedFlow<HostAnomalyEvent>(
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val hostAnomalies: SharedFlow<HostAnomalyEvent> = _hostAnomalies.asSharedFlow()
 
     private val _target = MutableStateFlow(HostTargets.AMAP)
     val target: StateFlow<HostTarget> = _target.asStateFlow()
@@ -115,6 +125,10 @@ class VdHostController(
                 rootExitForwardJob = scope.launch {
                     svc.slotRootExited.collect { _slotRootExited.tryEmit(it) }
                 }
+                anomalyForwardJob?.cancel()
+                anomalyForwardJob = scope.launch {
+                    svc.hostAnomalies.collect { _hostAnomalies.tryEmit(it) }
+                }
                 pendingTarget?.let { t ->
                     pendingTarget = null
                     svc.switchTarget(t)
@@ -128,6 +142,9 @@ class VdHostController(
                 }
                 svc.setOrientationMonitorEnabled(orientationMonitorEnabled)
                 svc.setMaxLiveSlots(maxLiveSlotsLimit)
+                svc.setProtectedLiveSlots(protectedLiveSlotIds)
+                svc.setDefaultImePolicy(defaultImePolicyLocal)
+                svc.setHostImeVisible(hostImeVisible)
                 while (pendingSlotActions.isNotEmpty()) {
                     val pending = pendingSlotActions.removeFirst()
                     pending.action(svc)
@@ -141,6 +158,7 @@ class VdHostController(
                 forwardJob?.cancel()
                 slotsForwardJob?.cancel()
                 rootExitForwardJob?.cancel()
+                anomalyForwardJob?.cancel()
             }
         }
         connection = conn
@@ -156,6 +174,8 @@ class VdHostController(
         slotsForwardJob = null
         rootExitForwardJob?.cancel()
         rootExitForwardJob = null
+        anomalyForwardJob?.cancel()
+        anomalyForwardJob = null
         service = null
         runCatching { appContext.unbindService(conn) }
             .onFailure { HostLog.w("unbind failed: ${it.javaClass.simpleName}") }
@@ -195,8 +215,19 @@ class VdHostController(
         targetApp: HostTarget,
         aspect: SlotAspect,
         fixedViewport: SlotViewportSpec? = null,
+        initialViewportOverride: SlotViewportSpec? = null,
+        preferAdoptDisplay0Task: Boolean = false,
     ) {
-        withService(slotId = slotId) { it.openOrUpdateSlot(slotId, targetApp, aspect, fixedViewport) }
+        withService(slotId = slotId) {
+            it.openOrUpdateSlot(
+                slotId = slotId,
+                targetApp = targetApp,
+                aspect = aspect,
+                fixedViewport = fixedViewport,
+                initialViewportOverride = initialViewportOverride,
+                preferAdoptDisplay0Task = preferAdoptDisplay0Task,
+            )
+        }
     }
 
     fun attachSlotSurface(slotId: String, token: Long, surface: Surface) {
@@ -216,12 +247,28 @@ class VdHostController(
         withService(slotId = slotId) { it.setSlotAspect(slotId, aspect) }
     }
 
-    fun switchSlotAspectWithSpec(slotId: String, aspect: SlotAspect, spec: SlotViewportSpec? = null) {
-        withService(slotId = slotId) { it.switchSlotAspectWithSpec(slotId, aspect, spec) }
+    fun switchSlotAspectWithSpec(
+        slotId: String,
+        aspect: SlotAspect,
+        spec: SlotViewportSpec? = null,
+        slotScoped: Boolean = false,
+    ) {
+        withService(slotId = slotId) { it.switchSlotAspectWithSpec(slotId, aspect, spec, slotScoped) }
+    }
+
+    fun setDefaultImePolicy(local: Boolean) {
+        defaultImePolicyLocal = local
+        service?.setDefaultImePolicy(local)
     }
 
     fun setSlotImePolicy(slotId: String, local: Boolean) {
         withService(slotId = slotId) { it.setSlotImePolicy(slotId, local) }
+    }
+
+    fun setHostImeVisible(visible: Boolean) {
+        if (hostImeVisible == visible) return
+        hostImeVisible = visible
+        service?.setHostImeVisible(visible)
     }
 
     fun setOrientationMonitorEnabled(enabled: Boolean) {
@@ -232,6 +279,12 @@ class VdHostController(
     fun setMaxLiveSlots(limit: Int) {
         maxLiveSlotsLimit = if (limit <= 0) 0 else limit.coerceIn(4, 64)
         service?.setMaxLiveSlots(maxLiveSlotsLimit)
+    }
+
+    fun setProtectedLiveSlots(slotIds: Set<String>) {
+        if (protectedLiveSlotIds == slotIds) return
+        protectedLiveSlotIds = slotIds.toSet()
+        service?.setProtectedLiveSlots(protectedLiveSlotIds)
     }
 
     fun updateSlotViewport(slotId: String, spec: SlotViewportSpec) {
@@ -253,6 +306,10 @@ class VdHostController(
 
     fun focusSlot(slotId: String) {
         service?.focusSlot(slotId)
+    }
+
+    fun clearFocusCache() {
+        service?.clearFocusCache()
     }
 
     fun checkHostedHomeHijack() {
@@ -366,7 +423,11 @@ class VdHostController(
         service?.injectSlotBackOrDetectExit(slotId, onAppExited)
     }
 
-    internal fun execShellAction(command: String, onResult: (ShellResult) -> Unit = {}) {
+    fun execShellAction(command: String, onResult: (ShellResult) -> Unit = {}) {
+        if (isDestroyed) {
+            onResult(ShellResult(-1, "", "controller destroyed"))
+            return
+        }
         withService { it.execShellAction(command, onResult) }
     }
 

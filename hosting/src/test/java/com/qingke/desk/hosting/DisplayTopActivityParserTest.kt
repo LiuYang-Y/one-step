@@ -139,9 +139,20 @@ class DisplayTopActivityParserTest {
 
     @Test
     fun extraWindowingModeFlagForPackageAppliesMultiWindowToWeChatOnAndroid11Plus() {
-        assertEquals(" --windowingMode 6", extraWindowingModeFlagForPackage("com.tencent.mm", 35))
-        assertEquals(" --windowingMode 6", extraWindowingModeFlagForPackage("com.tencent.mm", 30))
-        assertEquals("", extraWindowingModeFlagForPackage("com.tencent.mm", 29))
-        assertEquals("", extraWindowingModeFlagForPackage("com.ss.android.ugc.aweme", 35))
+        assertEquals(" --windowingMode 6", extraWindowingModeFlagForPackage("com.tencent.mm", 35, manufacturer = "OnePlus", brand = "OnePlus"))
+        assertEquals(" --windowingMode 6", extraWindowingModeFlagForPackage("com.tencent.mm", 30, manufacturer = "Xiaomi", brand = "Redmi"))
+        assertEquals("", extraWindowingModeFlagForPackage("com.tencent.mm", 29, manufacturer = "OnePlus", brand = "OnePlus"))
+        assertEquals("", extraWindowingModeFlagForPackage("com.ss.android.ugc.aweme", 35, manufacturer = "OnePlus", brand = "OnePlus"))
+        assertTrue(needsFullscreenResetOnEject("com.tencent.mm", 35, manufacturer = "OnePlus", brand = "OnePlus"))
+    }
+
+    @Test
+    fun extraWindowingModeFlagForPackageUsesFullscreenForWeChatOnSamsungToPreventPostBackJitter() {
+        assertEquals(" --windowingMode 1", extraWindowingModeFlagForPackage("com.tencent.mm", 36, manufacturer = "samsung", brand = "samsung"))
+        assertEquals(" --windowingMode 1", extraWindowingModeFlagForPackage("com.tencent.mm", 35, manufacturer = "Samsung", brand = "Galaxy"))
+        assertEquals(" --windowingMode 1", extraWindowingModeFlagForPackage("com.tencent.mm", 36, manufacturer = "unknown", brand = "SAMSUNG"))
+        assertEquals("", extraWindowingModeFlagForPackage("com.tencent.mm", 29, manufacturer = "samsung", brand = "samsung"))
+        assertEquals("", extraWindowingModeFlagForPackage("com.ss.android.ugc.aweme", 36, manufacturer = "samsung", brand = "samsung"))
+        assertFalse(needsFullscreenResetOnEject("com.tencent.mm", 36, manufacturer = "samsung", brand = "samsung"))
     }
 }

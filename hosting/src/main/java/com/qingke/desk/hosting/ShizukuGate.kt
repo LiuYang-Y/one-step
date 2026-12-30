@@ -84,6 +84,24 @@ object ShizukuGate {
         runCatching { Shizuku.shouldShowRequestPermissionRationale() }.getOrDefault(false)
 
     /**
+     * 订阅 Shizuku Binder 连接/断开事件，返回一个 [AutoCloseable] 句柄用于在生命周期结束时取消监听。
+     */
+    fun registerBinderLifecycleListener(onChanged: () -> Unit): AutoCloseable {
+        val received = Shizuku.OnBinderReceivedListener { onChanged() }
+        val dead = Shizuku.OnBinderDeadListener { onChanged() }
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky(received)
+            Shizuku.addBinderDeadListener(dead)
+        }
+        return AutoCloseable {
+            runCatching {
+                Shizuku.removeBinderReceivedListener(received)
+                Shizuku.removeBinderDeadListener(dead)
+            }
+        }
+    }
+
+    /**
      * 发起授权请求。**只负责把弹窗推出来**，结果由调用方通过
      * [Shizuku.addRequestPermissionResultListener] 收到 —— 弹窗里的按钮用户自己点。
      *

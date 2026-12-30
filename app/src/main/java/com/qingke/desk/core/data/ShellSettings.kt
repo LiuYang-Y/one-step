@@ -17,6 +17,37 @@ enum class CornerTriggerPosition {
     BOTH,
 }
 
+enum class OneStepWorkspaceMode(val storageValue: String) {
+    /** 模式一：经典一步工作台（图 1：左侧/顶部收纳主区 + 顶屏播放 + 主窗口）。 */
+    CLASSIC_WORKBENCH("classic"),
+
+    /** 模式二：渐进式平铺多窗（图 2→3→4：后台侧滑待命，按需 1→2→3→4 窗生长与自动回缩）。 */
+    PROGRESSIVE_TILING("tiling"),
+    ;
+
+    companion object {
+        fun fromStorage(raw: String?): OneStepWorkspaceMode =
+            entries.firstOrNull { it.storageValue == raw } ?: CLASSIC_WORKBENCH
+    }
+}
+
+enum class WorkspaceKeyboardMode(val storageValue: String) {
+    /** 方案 1：底部锚定抬升（adjustPan）— 物理屏全宽键盘 + 主屏视觉平滑抬升，零闪烁全机兼容 */
+    ADJUST_PAN("adjust_pan"),
+
+    /** 方案 2：虚拟屏高度缩放（adjustResize）— 物理屏全宽键盘 + 主屏逻辑高度动态重排，保留顶栏 */
+    ADJUST_RESIZE("adjust_resize"),
+
+    /** 方案 3：虚拟屏内原生键盘（IME_POLICY_LOCAL）— 键盘挂载在虚拟屏内，宽度贴合主屏不挡副窗 */
+    LOCAL_IME("local_ime"),
+    ;
+
+    companion object {
+        fun fromStorage(raw: String?): WorkspaceKeyboardMode =
+            entries.firstOrNull { it.storageValue == raw } ?: ADJUST_PAN
+    }
+}
+
 /**
  * One Step 工作区轻量本地偏好持久化。
  */
@@ -27,6 +58,7 @@ object ShellSettings {
     private const val KEY_ONESTEP_INFINITE_WINDOWS = "onestep_infinite_windows"
     private const val KEY_ONESTEP_SWAP_IN_PLACE = "onestep_swap_in_place"
     private const val KEY_ONESTEP_PINNED_APPS = "onestep_pinned_apps"
+    private const val KEY_ONESTEP_HIDDEN_APPS = "onestep_hidden_apps_v1"
     private const val KEY_ONESTEP_SUB_SLOTS = "onestep_sub_slots"
     private const val KEY_ONESTEP_SIDE_SLOT = "onestep_side_slot"
     private const val KEY_ONESTEP_EDGE_INDEX_ENABLED = "onestep_edge_index_enabled"
@@ -34,6 +66,8 @@ object ShellSettings {
     private const val KEY_ONESTEP_LANDSCAPE_SIDE_RATIO = "onestep_landscape_side_ratio"
     private const val KEY_ONESTEP_PORTRAIT_MAIN_RATIO = "onestep_portrait_main_ratio"
     private const val KEY_ONESTEP_AUTO_PROMOTE_LANDSCAPE = "onestep_auto_promote_landscape"
+    private const val KEY_ONESTEP_TOP_CAST_DLNA_ENABLED = "onestep_top_cast_dlna_enabled"
+    private const val KEY_ONESTEP_TOP_CAST_IGNORE_AUDIO_FOCUS = "onestep_top_cast_ignore_audio_focus"
     private const val KEY_ONESTEP_CORNER_TRIGGER_ENABLED = "onestep_corner_trigger_enabled"
     private const val KEY_ONESTEP_CORNER_TRIGGER_POSITION = "onestep_corner_trigger_position"
     private const val KEY_ONESTEP_CORNER_TRIGGER_CAPTURE_APP = "onestep_corner_trigger_capture_app"
@@ -42,14 +76,25 @@ object ShellSettings {
     private const val KEY_ONESTEP_WALLPAPER_BACKGROUND = "onestep_wallpaper_background"
     private const val KEY_ONESTEP_NATIVE_DIRECT_APPS = "onestep_native_direct_apps"
     private const val KEY_ONESTEP_NATIVE_DIRECT_INIT = "onestep_native_direct_init"
-    private const val KEY_ONESTEP_SURFACE_VIEW_ENGINE = "onestep_surface_view_engine_v3"
     private const val KEY_ONESTEP_AUTO_FREEZE_TOP_SLOTS = "onestep_auto_freeze_top_slots"
     private const val KEY_ONESTEP_GESTURE_BAR_AVOIDANCE = "onestep_gesture_bar_avoidance"
     private const val KEY_ONESTEP_AUTO_HIDE_THREE_BUTTON_NAV = "onestep_auto_hide_three_button_nav"
     private const val KEY_ONESTEP_KEEP_STATUS_BAR = "onestep_keep_status_bar"
+    private const val KEY_ONESTEP_KEYBOARD_MODE = "onestep_keyboard_mode"
     private const val KEY_ONESTEP_MAX_LIVE_SLOTS = "onestep_max_live_slots"
     private const val KEY_ONESTEP_FORCE_HIGH_REFRESH_RATE = "onestep_force_high_refresh_rate"
     private const val KEY_SAVED_ORIGINAL_MIN_REFRESH_RATE = "onestep_saved_orig_min_refresh_rate"
+    private const val KEY_ONESTEP_COMBO_PRESETS = "onestep_combo_presets_v1"
+    private const val KEY_ONESTEP_PROXY_INPUT_HINT_DISMISSED = "onestep_proxy_input_hint_dismissed"
+    private const val KEY_ONESTEP_WORKSPACE_MODE = "onestep_workspace_mode_v1"
+    private const val KEY_ONESTEP_HAS_PICKED_MODE = "onestep_has_picked_mode_v1"
+    private const val KEY_ONESTEP_MODE1_SKIP_HUB = "onestep_mode1_skip_hub_v1"
+    private const val KEY_ONESTEP_MODE2_MAX_PANES = "onestep_mode2_max_panes_v1"
+    private const val KEY_ONESTEP_MODE2_AUTO_REPLACE_OLDEST = "onestep_mode2_auto_replace_oldest_v1"
+    private const val KEY_ONESTEP_MODE2_RECENT_APPS = "onestep_mode2_recent_apps_v1"
+    private const val KEY_ONESTEP_MODE2_COMBO_PRESETS = "onestep_mode2_combo_presets_v1"
+    private const val KEY_ONESTEP_MODE2_DESKTOP_INTERCEPT_ENABLED = "onestep_mode2_desktop_intercept_enabled_v1"
+    private const val KEY_ONESTEP_MODE2_DESKTOP_INTERCEPT_WHITELIST = "onestep_mode2_desktop_intercept_whitelist_v1"
     const val SENTINEL_DELETE_REFRESH_RATE = "__DELETE__"
 
     /**
@@ -155,6 +200,22 @@ object ShellSettings {
         return clean
     }
 
+    /** 隐私隐藏应用 key 列表（保存 `packageName` 或分身 `packageName@userId`；模式一与模式二共用）。 */
+    fun oneStepHiddenApps(context: Context): List<String> {
+        val raw = prefs(context).getString(KEY_ONESTEP_HIDDEN_APPS, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+    }
+
+    fun setOneStepHiddenApps(context: Context, appKeys: List<String>): List<String> {
+        val clean = appKeys
+            .map { it.replace("\r", "").replace("\n", "").trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        prefs(context).edit { putString(KEY_ONESTEP_HIDDEN_APPS, clean.joinToString("\n")) }
+        return clean
+    }
+
     fun oneStepSavedSubSlots(context: Context): List<String> {
         val raw = prefs(context).getString(KEY_ONESTEP_SUB_SLOTS, null).orEmpty()
         if (raw.isBlank()) return emptyList()
@@ -218,6 +279,24 @@ object ShellSettings {
     fun setOneStepAutoPromoteLandscape(context: Context, enabled: Boolean): Boolean {
         prefs(context).edit { putBoolean(KEY_ONESTEP_AUTO_PROMOTE_LANDSCAPE, enabled) }
         return enabled
+    }
+
+    /** 顶屏接收局域网/同机 DLNA TV 投屏（默认开启，可随时一键关闭）。 */
+    fun oneStepTopCastDlnaEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONESTEP_TOP_CAST_DLNA_ENABLED, true)
+
+    fun setOneStepTopCastDlnaEnabled(context: Context, enabled: Boolean): Boolean {
+        prefs(context).edit { putBoolean(KEY_ONESTEP_TOP_CAST_DLNA_ENABLED, enabled) }
+        return enabled
+    }
+
+    /** 顶屏投屏播放时忽略音频焦点抢占，避免主屏刷短视频/微信语音打断顶屏播放。 */
+    fun oneStepTopCastIgnoreAudioFocus(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONESTEP_TOP_CAST_IGNORE_AUDIO_FOCUS, true)
+
+    fun setOneStepTopCastIgnoreAudioFocus(context: Context, ignore: Boolean): Boolean {
+        prefs(context).edit { putBoolean(KEY_ONESTEP_TOP_CAST_IGNORE_AUDIO_FOCUS, ignore) }
+        return ignore
     }
 
     fun oneStepPortraitMainRatio(context: Context): Float =
@@ -330,14 +409,6 @@ object ShellSettings {
         return setOneStepNativeDirectApps(context, matched)
     }
 
-    fun oneStepSurfaceViewEngine(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_ONESTEP_SURFACE_VIEW_ENGINE, false)
-
-    fun setOneStepSurfaceViewEngine(context: Context, enabled: Boolean): Boolean {
-        prefs(context).edit { putBoolean(KEY_ONESTEP_SURFACE_VIEW_ENGINE, enabled) }
-        return enabled
-    }
-
     fun oneStepAutoFreezeTopSlots(context: Context): Boolean =
         prefs(context).getBoolean(KEY_ONESTEP_AUTO_FREEZE_TOP_SLOTS, true)
 
@@ -368,6 +439,16 @@ object ShellSettings {
     fun setOneStepKeepStatusBar(context: Context, enabled: Boolean): Boolean {
         prefs(context).edit { putBoolean(KEY_ONESTEP_KEEP_STATUS_BAR, enabled) }
         return enabled
+    }
+
+    /** 主屏软键盘适配方案：默认采用最稳零闪烁的「方案 1：底部锚定抬升 (adjustPan)」。 */
+    fun oneStepKeyboardMode(context: Context): WorkspaceKeyboardMode =
+        WorkspaceKeyboardMode.fromStorage(prefs(context).getString(KEY_ONESTEP_KEYBOARD_MODE, null))
+
+    fun setOneStepKeyboardMode(context: Context, mode: WorkspaceKeyboardMode): WorkspaceKeyboardMode {
+        // 同步 commit 落盘，确保切换键盘方案后立即冷重启进程时不丢失最新配置
+        prefs(context).edit(commit = true) { putString(KEY_ONESTEP_KEYBOARD_MODE, mode.storageValue) }
+        return mode
     }
 
     /** 最大同时保活虚拟屏上限：0 表示不限制（默认），可选 8 / 12 / 16 / 0。 */
@@ -401,6 +482,127 @@ object ShellSettings {
 
     fun clearSavedOriginalMinRefreshRate(context: Context) {
         prefs(context).edit { remove(KEY_SAVED_ORIGINAL_MIN_REFRESH_RATE) }
+    }
+
+    /** 已保存的多窗应用组合预设列表（逐行序列化）。 */
+    fun oneStepSavedComboPresets(context: Context): List<String> {
+        val raw = prefs(context).getString(KEY_ONESTEP_COMBO_PRESETS, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    }
+
+    fun setOneStepSavedComboPresets(context: Context, serializedPresets: List<String>): List<String> {
+        val clean = serializedPresets
+            .map { it.replace("\r", "").replace("\n", "").trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        prefs(context).edit { putString(KEY_ONESTEP_COMBO_PRESETS, clean.joinToString("\n")) }
+        return clean
+    }
+
+    /** 虚拟代理输入框中的“搭配输入法悬浮键盘”轻提示是否已关闭。 */
+    fun oneStepProxyInputFloatHintDismissed(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONESTEP_PROXY_INPUT_HINT_DISMISSED, false)
+
+    fun setOneStepProxyInputFloatHintDismissed(context: Context, dismissed: Boolean): Boolean {
+        prefs(context).edit { putBoolean(KEY_ONESTEP_PROXY_INPUT_HINT_DISMISSED, dismissed) }
+        return dismissed
+    }
+
+    /** 当前生效的一步工作区模式（模式一经典工作台 vs 模式二渐进平铺多窗）。 */
+    fun oneStepWorkspaceMode(context: Context): OneStepWorkspaceMode =
+        OneStepWorkspaceMode.fromStorage(prefs(context).getString(KEY_ONESTEP_WORKSPACE_MODE, null))
+
+    fun setOneStepWorkspaceMode(context: Context, mode: OneStepWorkspaceMode): OneStepWorkspaceMode {
+        prefs(context).edit {
+            putString(KEY_ONESTEP_WORKSPACE_MODE, mode.storageValue)
+            putBoolean(KEY_ONESTEP_HAS_PICKED_MODE, true)
+        }
+        return mode
+    }
+
+    fun oneStepHasPickedMode(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONESTEP_HAS_PICKED_MODE, false)
+
+    /** 选择模式一后，下次点击桌面图标是否跳过控制中心直接进入工作台（默认开启）。 */
+    fun oneStepMode1SkipHub(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONESTEP_MODE1_SKIP_HUB, true)
+
+    fun setOneStepMode1SkipHub(context: Context, skip: Boolean): Boolean {
+        prefs(context).edit { putBoolean(KEY_ONESTEP_MODE1_SKIP_HUB, skip) }
+        return skip
+    }
+
+    /** 模式二同屏窗口上限：0 表示不限制（默认），可选 4 / 8 / 0。 */
+    fun oneStepMode2MaxPanes(context: Context): Int =
+        prefs(context).getInt(KEY_ONESTEP_MODE2_MAX_PANES, 0)
+
+    fun setOneStepMode2MaxPanes(context: Context, maxPanes: Int): Int {
+        val normalized = if (maxPanes <= 0) 0 else maxPanes.coerceIn(2, 64)
+        prefs(context).edit { putInt(KEY_ONESTEP_MODE2_MAX_PANES, normalized) }
+        return normalized
+    }
+
+    /** 模式二满窗后继续侧滑是否自动替换最久未触摸窗口（false 表示提示选择要替换的格）。 */
+    fun oneStepMode2AutoReplaceOldest(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONESTEP_MODE2_AUTO_REPLACE_OLDEST, false)
+
+    fun setOneStepMode2AutoReplaceOldest(context: Context, enabled: Boolean): Boolean {
+        prefs(context).edit { putBoolean(KEY_ONESTEP_MODE2_AUTO_REPLACE_OLDEST, enabled) }
+        return enabled
+    }
+
+    /** 模式二侧滑抽屉记录的最近常用应用 key 列表（最多保留 12 条）。 */
+    fun oneStepMode2RecentApps(context: Context): List<String> {
+        val raw = prefs(context).getString(KEY_ONESTEP_MODE2_RECENT_APPS, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+    }
+
+    fun recordOneStepMode2RecentApp(context: Context, appKey: String): List<String> {
+        val cleanKey = appKey.replace("\r", "").replace("\n", "").trim()
+        if (cleanKey.isEmpty()) return oneStepMode2RecentApps(context)
+        val updated = (listOf(cleanKey) + oneStepMode2RecentApps(context).filterNot { it == cleanKey }).take(12)
+        prefs(context).edit { putString(KEY_ONESTEP_MODE2_RECENT_APPS, updated.joinToString("\n")) }
+        return updated
+    }
+
+    /** 模式二已保存的 BSP 多窗组合预设（逐行序列化）。 */
+    fun oneStepMode2ComboPresets(context: Context): List<String> {
+        val raw = prefs(context).getString(KEY_ONESTEP_MODE2_COMBO_PRESETS, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    }
+
+    fun setOneStepMode2ComboPresets(context: Context, serializedPresets: List<String>): List<String> {
+        val clean = serializedPresets
+            .map { it.replace("\r", "").replace("\n", "").trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        prefs(context).edit { putString(KEY_ONESTEP_MODE2_COMBO_PRESETS, clean.joinToString("\n")) }
+        return clean
+    }
+
+    /** 实验性：在系统桌面点击白名单应用图标时，自动将其接管进模式二多窗会话（默认关闭）。 */
+    fun oneStepMode2DesktopInterceptEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONESTEP_MODE2_DESKTOP_INTERCEPT_ENABLED, false)
+
+    fun setOneStepMode2DesktopInterceptEnabled(context: Context, enabled: Boolean): Boolean {
+        prefs(context).edit { putBoolean(KEY_ONESTEP_MODE2_DESKTOP_INTERCEPT_ENABLED, enabled) }
+        return enabled
+    }
+
+    /** 实验性桌面点击接管白名单（保存包名或 `packageName@userId`，默认空；生效时强制跳过原生直出名单）。 */
+    fun oneStepMode2DesktopInterceptWhitelist(context: Context): List<String> {
+        val raw = prefs(context).getString(KEY_ONESTEP_MODE2_DESKTOP_INTERCEPT_WHITELIST, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+    }
+
+    fun setOneStepMode2DesktopInterceptWhitelist(context: Context, keys: List<String>): List<String> {
+        val clean = keys.map { it.replace("\r", "").replace("\n", "").trim() }.filter { it.isNotEmpty() }.distinct()
+        prefs(context).edit { putString(KEY_ONESTEP_MODE2_DESKTOP_INTERCEPT_WHITELIST, clean.joinToString("\n")) }
+        return clean
     }
 }
 

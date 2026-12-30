@@ -56,17 +56,34 @@ class ShellPort(
         .daemon(false)
         // 进程名后缀，方便 `ps` 里一眼认出来是哪个服务
         .processNameSuffix("host-shell")
-        // 升级：修复同方向 resizeVirtualDisplay 误触发 surface=null 瞬断导致 Android 15 副屏根图层卡 hidden 黑屏
-        .version(23)
+        // 升级：v32 清理已移除的桌面视图 AIDL 接口并保持与 v29 一致的精简通道
+        .version(32)
 
     @Volatile
     var onDisplayRootExited: ((displayId: Int, reason: String) -> Unit)? = null
+
+    @Volatile
+    var onShellUnexpectedDisconnect: (() -> Unit)? = null
 
     private val eventCallback = object : IHostShellEventCallback.Stub() {
         override fun onDisplayRootExited(displayId: Int, reason: String?) {
             onDisplayRootExited?.invoke(displayId, reason.orEmpty())
         }
+
+        override fun onDesktopWhitelistAppLaunched(
+            packageName: String?,
+            activityName: String?,
+            userId: Int,
+            taskId: Int,
+        ) {
+            val pkg = packageName?.trim().orEmpty()
+            if (pkg.isEmpty()) return
+            globalDesktopInterceptListener?.invoke(pkg, activityName?.trim().orEmpty(), userId, taskId)
+        }
     }
+
+    @Volatile
+    private var cachedHostImeVisible: Boolean = false
 
     @Volatile
     private var shell: IHostShell? = null
@@ -117,6 +134,8 @@ class ShellPort(
         runCatching { target.bindClientToken(clientAliveToken) }
         runCatching { target.setEventCallback(eventCallback) }
         runCatching { target.setDiagnosticLoggingEnabled(HostLog.isFileLoggingEnabled) }
+        runCatching { target.setHostImeVisible(cachedHostImeVisible) }
+        runCatching { target.setDesktopInterceptPackages(cachedDesktopInterceptPackages.toTypedArray()) }
     }
 
     private fun configureRemoteShellAsync(target: IHostShell) {
@@ -204,13 +223,46 @@ class ShellPort(
         height: Int,
         densityDpi: Int,
         surface: Surface,
+    ): Int = createVirtualDisplayWithPolicy(
+        name = name,
+        width = width,
+        height = height,
+        densityDpi = densityDpi,
+        surface = surface,
+        imePolicy = HOST_IME_POLICY_FALLBACK_DISPLAY,
+    )
+
+    suspend fun createVirtualDisplayWithPolicy(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        surface: Surface?,
+        imePolicy: Int,
     ): Int = withContext(Dispatchers.IO) {
         val target = runCatchingNonCancellation { ensureBound() }.getOrNull() ?: return@withContext Display.INVALID_DISPLAY
         runCatchingNonCancellation {
-            target.createVirtualDisplay(name, width, height, densityDpi, surface)
+            target.createVirtualDisplayWithPolicy(name, width, height, densityDpi, surface, imePolicy)
         }.onFailure { t ->
-            HostLog.w("shell createVirtualDisplay($name) failed: ${t.javaClass.simpleName}: ${t.message}")
+            HostLog.w("shell createVirtualDisplayWithPolicy($name, policy=$imePolicy) failed: ${t.javaClass.simpleName}: ${t.message}")
         }.getOrDefault(Display.INVALID_DISPLAY)
+    }
+
+    suspend fun migrateDisplayTasks(
+        fromDisplayId: Int,
+        toDisplayId: Int,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (fromDisplayId <= Display.DEFAULT_DISPLAY || toDisplayId <= Display.DEFAULT_DISPLAY) {
+            return@withContext false
+        }
+        val target = shell?.takeIf { it.asBinder().isBinderAlive }
+            ?: runCatchingNonCancellation { ensureBound() }.getOrNull()
+            ?: return@withContext false
+        runCatchingNonCancellation {
+            target.migrateDisplayTasks(fromDisplayId, toDisplayId)
+        }.onFailure { t ->
+            HostLog.w("shell migrateDisplayTasks($fromDisplayId -> $toDisplayId) failed: ${t.javaClass.simpleName}")
+        }.getOrDefault(false)
     }
 
     suspend fun resizeVirtualDisplay(
@@ -409,6 +461,23 @@ class ShellPort(
         }.getOrDefault(false)
     }
 
+    fun resetVirtualDisplayFocusCacheFast(): Boolean {
+        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return false
+        return runCatching {
+            target.focusVirtualDisplay(Display.INVALID_DISPLAY)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun setHostImeVisibleFast(visible: Boolean): Boolean {
+        cachedHostImeVisible = visible
+        val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return false
+        return runCatching {
+            target.setHostImeVisible(visible)
+            true
+        }.getOrDefault(false)
+    }
+
     fun checkHostedHomeHijackFast(): Boolean {
         val target = shell?.takeIf { it.asBinder().isBinderAlive } ?: return false
         return runCatching {
@@ -489,10 +558,14 @@ class ShellPort(
 
                 override fun onServiceDisconnected(name: ComponentName?) {
                     HostLog.w("host shell disconnected")
+                    val wasExpectedClose = connection == null
                     if (latestBoundShell === shell) {
                         latestBoundShell = null
                     }
                     shell = null
+                    if (!wasExpectedClose) {
+                        onShellUnexpectedDisconnect?.invoke()
+                    }
                 }
             }
             connection?.let { oldConn ->
@@ -520,6 +593,7 @@ class ShellPort(
         hostedPackages: Collection<String>,
     ) {
         onDisplayRootExited = null
+        onShellUnexpectedDisconnect = null
         touchDispatchQueue.shutdown()
         val conn = connection
         val target = shell
@@ -568,12 +642,27 @@ class ShellPort(
         @Volatile
         private var latestBoundShell: IHostShell? = null
 
+        @Volatile
+        private var cachedDesktopInterceptPackages: Set<String> = emptySet()
+
+        @Volatile
+        var globalDesktopInterceptListener: ((packageName: String, activityName: String, userId: Int, taskId: Int) -> Unit)? = null
+
         /** 获取进程内任意存活的 [IHostShell]（兼容内置无线调试、Root 与标准 Shizuku UserService）。 */
         fun getActiveShell(): IHostShell? {
             EmbeddedShellBridge.getShell()?.let { return it }
             return latestBoundShell?.takeIf {
                 runCatching { it.asBinder().isBinderAlive && it.asBinder().pingBinder() }.getOrDefault(false)
             }
+        }
+
+        /** 进程内同步实验性桌面白名单包名到远端 HostShellService（空集合即关闭）。 */
+        fun syncDesktopInterceptPackages(packages: Set<String>) {
+            val clean = packages.map { it.trim().substringBefore('@') }.filter { it.isNotEmpty() }.toSet()
+            cachedDesktopInterceptPackages = clean
+            val active = getActiveShell() ?: return
+            runCatching { active.setDesktopInterceptPackages(clean.toTypedArray()) }
+                .onFailure { HostLog.w("syncDesktopInterceptPackages failed: ${it.javaClass.simpleName}") }
         }
     }
 }

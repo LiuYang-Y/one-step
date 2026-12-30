@@ -47,6 +47,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -56,10 +58,18 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VerticalAlignTop
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -99,6 +109,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -106,6 +117,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.qingke.desk.cast.TopCastPlayerActions
+import com.qingke.desk.cast.TopCastPlayerStage
+import com.qingke.desk.cast.TopCastState
 import com.qingke.desk.core.ui.DeskLiquidGlassBox
 import com.qingke.desk.core.ui.rememberReduceMotionEnabled
 import com.qingke.desk.hosting.ShizukuStatus
@@ -301,6 +315,8 @@ internal fun OneStepMainStage(
     hasOverlay: Boolean = false,
     apps: List<InstalledLauncherApp>,
     pinnedPackages: List<String>,
+    nativeDirectPackages: Set<String> = emptySet(),
+    hiddenAppCount: Int = 0,
     activePackages: Set<String>,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
@@ -308,7 +324,12 @@ internal fun OneStepMainStage(
     vdController: VdHostController,
     onOpenShizukuGuide: () -> Unit,
     onAppClick: (InstalledLauncherApp) -> Unit,
-    onAppLongClick: () -> Unit,
+    onOpenAppInSide: (InstalledLauncherApp) -> Unit = {},
+    onTogglePinApp: (InstalledLauncherApp) -> Unit = {},
+    onHidePrivacyApp: (InstalledLauncherApp) -> Unit = {},
+    onToggleNativeDirectApp: (InstalledLauncherApp) -> Unit = {},
+    onOpenPinAppsManager: () -> Unit = {},
+    onOpenHiddenAppsManager: () -> Unit = {},
     onResumeMainApp: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
@@ -320,8 +341,12 @@ internal fun OneStepMainStage(
     onOpenLandscapeSide: (() -> Unit)? = null,
     bottomNavAvoidDp: Dp = 0.dp,
     launcherBottomPadding: Dp = 0.dp,
+    onSearchExpandedChange: (Boolean) -> Unit = {},
 ) {
     if (!showingLauncher && mainSlot != null) {
+        LaunchedEffect(Unit) {
+            onSearchExpandedChange(false)
+        }
         Box(modifier = modifier) {
             Box(
                 modifier = Modifier
@@ -340,8 +365,20 @@ internal fun OneStepMainStage(
         }
         var searchExpanded by remember { mutableStateOf(false) }
         var showAllApps by remember { mutableStateOf(false) }
+        LaunchedEffect(searchExpanded) {
+            onSearchExpandedChange(searchExpanded)
+        }
         var selectedLetter by remember { mutableStateOf<Char?>(null) }
         var orbTransition by remember { mutableStateOf<GraceOrbTransition?>(null) }
+        var contextMenuAppKey by remember { mutableStateOf<String?>(null) }
+
+        fun launchAppAndCleanSearch(app: InstalledLauncherApp) {
+            if (searchExpanded || searchQuery.isNotBlank()) {
+                searchExpanded = false
+                onSearchQueryChange("")
+            }
+            onAppClick(app)
+        }
 
         val drawerOpen = showAllApps || (selectedLetter != null && selectedLetter != '★')
         val homeListMotion = remember { GraceHomeDrawerMotion(drawerOpen) }
@@ -371,8 +408,9 @@ internal fun OneStepMainStage(
         }
         val pageLiftDistance = with(LocalDensity.current) { 24.dp.toPx() }
 
-        BackHandler(enabled = !hasOverlay && (selectedLetter != null || searchExpanded || showAllApps)) {
+        BackHandler(enabled = !hasOverlay && (contextMenuAppKey != null || selectedLetter != null || searchExpanded || showAllApps)) {
             when {
+                contextMenuAppKey != null -> contextMenuAppKey = null
                 searchExpanded -> {
                     searchExpanded = false
                     onSearchQueryChange("")
@@ -691,6 +729,15 @@ internal fun OneStepMainStage(
                             singleLine = true,
                             textStyle = TextStyle(color = Color.White, fontSize = 12.sp),
                             cursorBrush = SolidColor(Color.White),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    val firstHit = apps.firstOrNull()
+                                    if (firstHit != null) {
+                                        launchAppAndCleanSearch(firstHit)
+                                    }
+                                },
+                            ),
                             modifier = Modifier
                                 .weight(1f)
                                 .focusRequester(searchFocusRequester),
@@ -777,27 +824,126 @@ internal fun OneStepMainStage(
                         .weight(1f),
                 ) {
                     if (searchQuery.isNotBlank()) {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    alpha = searchTransition?.searchResultsAlpha ?: 1f
-                                },
-                            contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp + launcherBottomPadding),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            items(
-                                items = apps,
-                                key = { "search-${it.uniqueUiKey}" },
-                                contentType = { "app-row" },
-                            ) { app ->
-                                NiagaraAppRow(
-                                    app = app,
-                                    isRunning = app.appKey in activePackages,
-                                    onClick = { onAppClick(app) },
-                                    onLongClick = onAppLongClick,
-                                    modifier = Modifier.animateItem(),
+                        if (apps.isEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 42.dp, start = 12.dp, end = 12.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color(0xFF0F172A).copy(alpha = 0.72f))
+                                    .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
+                                    .padding(horizontal = 16.dp, vertical = 18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.56f),
+                                    modifier = Modifier.size(24.dp),
                                 )
+                                Text(
+                                    text = "未找到与「${searchQuery.trim()}」匹配的应用",
+                                    color = Color.White.copy(alpha = 0.90f),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                if (hiddenAppCount > 0) {
+                                    Text(
+                                        text = "当前已隐藏 $hiddenAppCount 个隐私应用，隐藏应用不会出现在搜索结果中",
+                                        color = Color(0xFFDDD6FE).copy(alpha = 0.76f),
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color(0xFF3B82F6).copy(alpha = 0.85f))
+                                            .clickable(role = Role.Button) { onSearchQueryChange("") }
+                                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = "清空搜索",
+                                            color = Color.White,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                    if (hiddenAppCount > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(Color(0xFF8B5CF6).copy(alpha = 0.28f))
+                                                .border(0.7.dp, Color(0xFFA78BFA).copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                                .clickable(role = Role.Button) {
+                                                    searchExpanded = false
+                                                    onSearchQueryChange("")
+                                                    onOpenHiddenAppsManager()
+                                                }
+                                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        ) {
+                                            Text(
+                                                text = "管理隐私隐藏",
+                                                color = Color(0xFFEDE9FE),
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        alpha = searchTransition?.searchResultsAlpha ?: 1f
+                                    },
+                                contentPadding = PaddingValues(top = 4.dp, bottom = 72.dp + launcherBottomPadding),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                items(
+                                    items = apps,
+                                    key = { "search-${it.uniqueUiKey}" },
+                                    contentType = { "app-row" },
+                                ) { app ->
+                                    val menuKey = "search-${app.uniqueUiKey}"
+                                    NiagaraAppRowWithMenu(
+                                        app = app,
+                                        isRunning = app.appKey in activePackages,
+                                        isPortraitLayout = isPortraitLayout,
+                                        isPinned = app.appKey in pinnedSet,
+                                        isNativeDirect = app.packageName in nativeDirectPackages || app.appKey in nativeDirectPackages,
+                                        menuExpanded = contextMenuAppKey == menuKey,
+                                        onClick = { launchAppAndCleanSearch(app) },
+                                        onLongClick = { contextMenuAppKey = menuKey },
+                                        onDismissMenu = { if (contextMenuAppKey == menuKey) contextMenuAppKey = null },
+                                        onOpenInSide = {
+                                            contextMenuAppKey = null
+                                            searchExpanded = false
+                                            onSearchQueryChange("")
+                                            onOpenAppInSide(app)
+                                        },
+                                        onTogglePin = {
+                                            contextMenuAppKey = null
+                                            onTogglePinApp(app)
+                                        },
+                                        onToggleNativeDirect = {
+                                            contextMenuAppKey = null
+                                            onToggleNativeDirectApp(app)
+                                        },
+                                        onHidePrivacy = {
+                                            contextMenuAppKey = null
+                                            onHidePrivacyApp(app)
+                                        },
+                                        onOpenPinManager = {
+                                            contextMenuAppKey = null
+                                            onOpenPinAppsManager()
+                                        },
+                                        modifier = Modifier.animateItem(),
+                                    )
+                                }
                             }
                         }
                     } else {
@@ -817,16 +963,104 @@ internal fun OneStepMainStage(
                                 item(key = "niagara-spacer", contentType = "spacer") {
                                     Spacer(modifier = Modifier.height(if (isPortraitLayout) 28.dp else 6.dp))
                                 }
+                                if (favoriteApps.isEmpty()) {
+                                    item(key = "niagara-empty-fav", contentType = "empty-fav") {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 12.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(Color(0xFF0F172A).copy(alpha = 0.65f))
+                                                .border(0.7.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+                                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text(
+                                                text = if (apps.isEmpty() && hiddenAppCount > 0) {
+                                                    "已隐藏全部应用（共 $hiddenAppCount 项）"
+                                                } else if (hiddenAppCount > 0) {
+                                                    "常用收藏均在隐私隐藏中（已隐藏 $hiddenAppCount 项）"
+                                                } else {
+                                                    "暂无常用收藏应用"
+                                                },
+                                                color = Color.White.copy(alpha = 0.88f),
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                if (hiddenAppCount > 0) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(Color(0xFF8B5CF6).copy(alpha = 0.30f))
+                                                            .border(0.7.dp, Color(0xFFA78BFA).copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                                            .clickable(role = Role.Button, onClick = onOpenHiddenAppsManager)
+                                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "管理隐私隐藏",
+                                                            color = Color(0xFFEDE9FE),
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        )
+                                                    }
+                                                }
+                                                if (apps.isNotEmpty()) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(Color.White.copy(alpha = 0.12f))
+                                                            .clickable(role = Role.Button, onClick = onOpenPinAppsManager)
+                                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "管理固定应用",
+                                                            color = Color.White.copy(alpha = 0.90f),
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 items(
                                     items = favoriteApps,
                                     key = { "fav-${it.uniqueUiKey}" },
                                     contentType = { "app-row" },
                                 ) { app ->
-                                    NiagaraAppRow(
+                                    val menuKey = "fav-${app.uniqueUiKey}"
+                                    NiagaraAppRowWithMenu(
                                         app = app,
                                         isRunning = app.appKey in activePackages,
-                                        onClick = { onAppClick(app) },
-                                        onLongClick = onAppLongClick,
+                                        isPortraitLayout = isPortraitLayout,
+                                        isPinned = app.appKey in pinnedSet,
+                                        isNativeDirect = app.packageName in nativeDirectPackages || app.appKey in nativeDirectPackages,
+                                        menuExpanded = contextMenuAppKey == menuKey,
+                                        onClick = { launchAppAndCleanSearch(app) },
+                                        onLongClick = { contextMenuAppKey = menuKey },
+                                        onDismissMenu = { if (contextMenuAppKey == menuKey) contextMenuAppKey = null },
+                                        onOpenInSide = {
+                                            contextMenuAppKey = null
+                                            onOpenAppInSide(app)
+                                        },
+                                        onTogglePin = {
+                                            contextMenuAppKey = null
+                                            onTogglePinApp(app)
+                                        },
+                                        onToggleNativeDirect = {
+                                            contextMenuAppKey = null
+                                            onToggleNativeDirectApp(app)
+                                        },
+                                        onHidePrivacy = {
+                                            contextMenuAppKey = null
+                                            onHidePrivacyApp(app)
+                                        },
+                                        onOpenPinManager = {
+                                            contextMenuAppKey = null
+                                            onOpenPinAppsManager()
+                                        },
                                         modifier = Modifier.animateItem(),
                                     )
                                 }
@@ -871,11 +1105,37 @@ internal fun OneStepMainStage(
                                     key = { "drawer-${it.uniqueUiKey}" },
                                     contentType = { "app-row" },
                                 ) { app ->
-                                    NiagaraAppRow(
+                                    val menuKey = "drawer-${app.uniqueUiKey}"
+                                    NiagaraAppRowWithMenu(
                                         app = app,
                                         isRunning = app.appKey in activePackages,
-                                        onClick = { onAppClick(app) },
-                                        onLongClick = onAppLongClick,
+                                        isPortraitLayout = isPortraitLayout,
+                                        isPinned = app.appKey in pinnedSet,
+                                        isNativeDirect = app.packageName in nativeDirectPackages || app.appKey in nativeDirectPackages,
+                                        menuExpanded = contextMenuAppKey == menuKey,
+                                        onClick = { launchAppAndCleanSearch(app) },
+                                        onLongClick = { contextMenuAppKey = menuKey },
+                                        onDismissMenu = { if (contextMenuAppKey == menuKey) contextMenuAppKey = null },
+                                        onOpenInSide = {
+                                            contextMenuAppKey = null
+                                            onOpenAppInSide(app)
+                                        },
+                                        onTogglePin = {
+                                            contextMenuAppKey = null
+                                            onTogglePinApp(app)
+                                        },
+                                        onToggleNativeDirect = {
+                                            contextMenuAppKey = null
+                                            onToggleNativeDirectApp(app)
+                                        },
+                                        onHidePrivacy = {
+                                            contextMenuAppKey = null
+                                            onHidePrivacyApp(app)
+                                        },
+                                        onOpenPinManager = {
+                                            contextMenuAppKey = null
+                                            onOpenPinAppsManager()
+                                        },
                                         modifier = Modifier.animateItem(),
                                     )
                                 }
@@ -933,6 +1193,131 @@ private val NiagaraRowTextShadow = Shadow(
     offset = Offset(0f, 1f),
     blurRadius = 3f,
 )
+
+@Composable
+private fun NiagaraAppRowWithMenu(
+    app: InstalledLauncherApp,
+    isRunning: Boolean,
+    isPortraitLayout: Boolean,
+    isPinned: Boolean,
+    isNativeDirect: Boolean,
+    menuExpanded: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onDismissMenu: () -> Unit,
+    onOpenInSide: () -> Unit,
+    onTogglePin: () -> Unit,
+    onToggleNativeDirect: () -> Unit,
+    onHidePrivacy: () -> Unit,
+    onOpenPinManager: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.fillMaxWidth()) {
+        NiagaraAppRow(
+            app = app,
+            isRunning = isRunning,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        )
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = onDismissMenu,
+            containerColor = Color(0xFF162033),
+        ) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (isPortraitLayout) "在顶部播放区打开" else "在竖屏侧窗打开",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (isPortraitLayout) Icons.Default.PlayArrow else Icons.Default.Smartphone,
+                        contentDescription = null,
+                        tint = Color(0xFF6EE7B7),
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                onClick = onOpenInSide,
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (isPinned) "取消固定收藏" else "固定到常用收藏",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.PushPin,
+                        contentDescription = null,
+                        tint = Color(0xFF60A5FA),
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                onClick = onTogglePin,
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (isNativeDirect) "移出原生屏直出" else "设为原生屏直出",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = null,
+                        tint = Color(0xFFFBBF24),
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                onClick = onToggleNativeDirect,
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "加入隐私隐藏",
+                        color = Color(0xFFEDE9FE),
+                        fontSize = 13.sp,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.VisibilityOff,
+                        contentDescription = null,
+                        tint = Color(0xFFC4B5FD),
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                onClick = onHidePrivacy,
+            )
+            HorizontalDivider(color = Color.White.copy(alpha = 0.08f), thickness = 0.6.dp)
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "批量管理固定应用",
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 12.5.sp,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.72f),
+                        modifier = Modifier.size(17.dp),
+                    )
+                },
+                onClick = onOpenPinManager,
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1038,8 +1423,30 @@ internal fun OneStepPortraitSidePane(
     modifier: Modifier = Modifier,
     transitionBounds: WorkspaceSlotBounds? = null,
     bottomNavAvoidDp: Dp = 0.dp,
+    topCastState: TopCastState? = null,
+    topCastActions: TopCastPlayerActions? = null,
 ) {
-    if (slot != null) {
+    if (topCastState?.hasActiveMedia == true && topCastActions != null) {
+        Box(modifier = modifier) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = bottomNavAvoidDp)
+                    .onGloballyPositioned {
+                        transitionBounds?.update(SideZone, it.boundsInRoot())
+                    }
+                    .clipToBounds()
+                    .background(Color.Black),
+            ) {
+                TopCastPlayerStage(
+                    state = topCastState,
+                    actions = topCastActions,
+                    onCollapse = null,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+    } else if (slot != null) {
         Box(modifier = modifier) {
             Box(
                 modifier = Modifier
@@ -1273,13 +1680,22 @@ internal fun OneStepTopMediaStage(
     onToggleCollapsed: () -> Unit,
     modifier: Modifier = Modifier,
     transitionBounds: WorkspaceSlotBounds? = null,
+    topCastState: TopCastState? = null,
+    topCastEnabled: Boolean = false,
+    onToggleTopCastEnabled: () -> Unit = {},
+    topCastActions: TopCastPlayerActions? = null,
 ) {
+    val castActive = topCastState?.hasActiveMedia == true
     if (collapsed) {
         val density = LocalDensity.current
         val expandDragThresholdPx = with(density) { 10.dp.toPx() }
         val maxCancelHorizontalPx = with(density) { 42.dp.toPx() }
         val currentToggle by androidx.compose.runtime.rememberUpdatedState(onToggleCollapsed)
-        val desc = if (slot != null) "展开 ${slot.app.label}" else "展开顶部播放区"
+        val desc = when {
+            castActive -> "展开投屏 ${topCastState.mediaTitle}"
+            slot != null -> "展开 ${slot.app.label}"
+            else -> "展开顶部播放区"
+        }
         Box(
             modifier = modifier
                 .height(totalHeight)
@@ -1325,29 +1741,46 @@ internal fun OneStepTopMediaStage(
                 .padding(horizontal = 12.dp, vertical = 2.dp),
             contentAlignment = Alignment.Center,
         ) {
-            val slotIconBmp = slot?.let { rememberAppIcon(it.app.packageName, it.app.activityName, it.app.userId) }
+            val slotIconBmp = if (!castActive) {
+                slot?.let { rememberAppIcon(it.app.packageName, it.app.activityName, it.app.userId) }
+            } else {
+                null
+            }
             Row(
                 modifier = Modifier
                     .heightIn(min = 20.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(
-                        if (slot != null) Color(0xFF3B82F6).copy(alpha = 0.28f)
-                        else Color.White.copy(alpha = 0.08f),
+                        when {
+                            castActive -> Color(0xFF10B981).copy(alpha = 0.28f)
+                            slot != null -> Color(0xFF3B82F6).copy(alpha = 0.28f)
+                            else -> Color.White.copy(alpha = 0.08f)
+                        },
                     )
                     .border(
                         0.7.dp,
-                        if (slot != null) Color(0xFF60A5FA).copy(alpha = 0.50f)
-                        else Color.White.copy(alpha = 0.16f),
+                        when {
+                            castActive -> Color(0xFF34D399).copy(alpha = 0.56f)
+                            slot != null -> Color(0xFF60A5FA).copy(alpha = 0.50f)
+                            else -> Color.White.copy(alpha = 0.16f)
+                        },
                         RoundedCornerShape(999.dp),
                     )
                     .padding(horizontal = 10.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                if (slotIconBmp != null) {
+                if (castActive) {
+                    Icon(
+                        imageVector = Icons.Default.Tv,
+                        contentDescription = null,
+                        tint = Color(0xFF34D399),
+                        modifier = Modifier.size(12.dp),
+                    )
+                } else if (slotIconBmp != null) {
                     Image(
                         bitmap = slotIconBmp,
-                        contentDescription = slot.app.label,
+                        contentDescription = slot?.app?.label,
                         modifier = Modifier
                             .size(13.dp)
                             .clip(RoundedCornerShape(3.dp)),
@@ -1361,8 +1794,17 @@ internal fun OneStepTopMediaStage(
                     )
                 }
                 Text(
-                    text = "展开",
-                    color = if (slot != null) Color(0xFFEFF6FF) else Color.White.copy(alpha = 0.85f),
+                    text = if (castActive) {
+                        val title = topCastState.mediaTitle.ifBlank { "投屏中" }
+                        if (topCastState.isPlaying) "投屏 · $title" else "已暂停 · $title"
+                    } else {
+                        "展开"
+                    },
+                    color = when {
+                        castActive -> Color(0xFFD1FAE5)
+                        slot != null -> Color(0xFFEFF6FF)
+                        else -> Color.White.copy(alpha = 0.85f)
+                    },
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -1371,7 +1813,7 @@ internal fun OneStepTopMediaStage(
                 Icon(
                     imageVector = Icons.Default.KeyboardArrowDown,
                     contentDescription = "展开横屏播放区",
-                    tint = Color(0xFF93C5FD),
+                    tint = if (castActive) Color(0xFF6EE7B7) else Color(0xFF93C5FD),
                     modifier = Modifier.size(16.dp),
                 )
             }
@@ -1384,7 +1826,16 @@ internal fun OneStepTopMediaStage(
         .clipToBounds()
         .onGloballyPositioned { transitionBounds?.update(SideZone, it.boundsInRoot()) }
 
-    if (slot != null) {
+    if (castActive && topCastActions != null) {
+        Box(modifier = mediaZoneModifier.background(Color.Black)) {
+            TopCastPlayerStage(
+                state = topCastState,
+                actions = topCastActions,
+                onCollapse = onToggleCollapsed,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    } else if (slot != null) {
         Box(modifier = mediaZoneModifier.background(Color(0xFF0A0F1A)))
     } else {
         DeskLiquidGlassBox(
@@ -1423,28 +1874,83 @@ internal fun OneStepTopMediaStage(
                             maxLines = 1,
                         )
                     }
-                    if (mainHasApp) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val castOnline = topCastEnabled && topCastState?.running == true && topCastState.localIp != null
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(Color(0xFF3B82F6).copy(alpha = 0.24f))
-                                .clickable(role = Role.Button, onClick = onMoveMainToMedia)
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                .background(
+                                    when {
+                                        castOnline -> Color(0xFF10B981).copy(alpha = 0.24f)
+                                        topCastEnabled -> Color(0xFFF59E0B).copy(alpha = 0.22f)
+                                        else -> Color.White.copy(alpha = 0.08f)
+                                    },
+                                )
+                                .border(
+                                    0.6.dp,
+                                    when {
+                                        castOnline -> Color(0xFF34D399).copy(alpha = 0.50f)
+                                        topCastEnabled -> Color(0xFFFBBF24).copy(alpha = 0.45f)
+                                        else -> Color.White.copy(alpha = 0.14f)
+                                    },
+                                    RoundedCornerShape(999.dp),
+                                )
+                                .clickable(role = Role.Button, onClick = onToggleTopCastEnabled)
+                                .padding(horizontal = 7.dp, vertical = 2.5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Default.VerticalAlignTop,
-                                contentDescription = "移入主应用",
-                                tint = Color(0xFF93C5FD),
-                                modifier = Modifier.size(13.dp),
+                                imageVector = Icons.Default.Tv,
+                                contentDescription = "切换顶屏 TV 投屏接收",
+                                tint = when {
+                                    castOnline -> Color(0xFF6EE7B7)
+                                    topCastEnabled -> Color(0xFFFCD34D)
+                                    else -> Color.White.copy(alpha = 0.58f)
+                                },
+                                modifier = Modifier.size(12.dp),
                             )
                             Text(
-                                text = "移入主应用",
-                                color = Color(0xFF93C5FD),
-                                fontSize = 10.sp,
+                                text = when {
+                                    castOnline -> "TV投屏就绪"
+                                    topCastEnabled -> "待连Wi-Fi"
+                                    else -> "TV投屏关"
+                                },
+                                color = when {
+                                    castOnline -> Color(0xFFA7F3D0)
+                                    topCastEnabled -> Color(0xFFFDE68A)
+                                    else -> Color.White.copy(alpha = 0.66f)
+                                },
+                                fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Medium,
                             )
+                        }
+                        if (mainHasApp) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0xFF3B82F6).copy(alpha = 0.24f))
+                                    .clickable(role = Role.Button, onClick = onMoveMainToMedia)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.VerticalAlignTop,
+                                    contentDescription = "移入主应用",
+                                    tint = Color(0xFF93C5FD),
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "移入主应用",
+                                    color = Color(0xFF93C5FD),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                         }
                     }
                 }
@@ -1454,8 +1960,27 @@ internal fun OneStepTopMediaStage(
                         .weight(1f)
                         .fillMaxWidth()
                         .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
+                    if (topCastEnabled) {
+                        val hintText = when {
+                            topCastState?.networkWarning != null -> topCastState.networkWarning
+                            topCastState?.running == true ->
+                                "主屏视频 App 点「TV 投屏」选「${topCastState.deviceName}」直投此区域"
+                            else -> "正在启动顶屏 DLNA 投屏接收服务…"
+                        }
+                        Text(
+                            text = hintText,
+                            color = if (topCastState?.networkWarning != null) {
+                                Color(0xFFFDE68A).copy(alpha = 0.9f)
+                            } else {
+                                Color(0xFF93C5FD).copy(alpha = 0.85f)
+                            },
+                            fontSize = 9.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(4),
                         modifier = Modifier

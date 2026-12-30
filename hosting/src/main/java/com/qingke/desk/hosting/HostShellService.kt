@@ -5,6 +5,7 @@ import android.app.ActivityManager
 import android.content.AttributionSource
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.hardware.display.VirtualDisplayConfig
@@ -105,12 +106,34 @@ class HostShellService : IHostShell.Stub {
         val userId: Int = 0,
         val topActivityName: String = "",
         val activityType: Int = 0,
+        val windowingMode: Int = 0,
+    )
+
+    private data class LocalImeTaskShrinkState(
+        val taskId: Int,
+        val appliedBottom: Int,
+        val fullWidth: Int,
+        val fullHeight: Int,
     )
 
     private val virtualDisplays = ConcurrentHashMap<Int, HeldDisplay>()
     private val hostedPackages = ConcurrentHashMap<String, Int>()
     private val hostedUids = ConcurrentHashMap<Int, Int>()
     private val recentPullBackMs = ConcurrentHashMap<Int, Long>()
+    private val desktopInterceptPackages = ConcurrentHashMap.newKeySet<String>()
+    private val recentlyEjectedPackagesMs = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var lastDisplay0HomeAtMs: Long = 0L
+
+    @Volatile
+    private var lastDesktopInterceptTaskId: Int = -1
+
+    @Volatile
+    private var lastDesktopInterceptAtMs: Long = 0L
+
+    @Volatile
+    private var pendingDesktopInterceptCheck: ScheduledFuture<*>? = null
 
     @Volatile
     private var hostAppPackage: String = "com.qingke.onestep"
@@ -204,9 +227,20 @@ class HostShellService : IHostShell.Stub {
     @Volatile
     private var atmSetFocusedTaskMethod: Method? = null
 
+    @Volatile
+    private var atmResizeTaskMethod: Method? = null
+
+    @Volatile
+    private var hostImeVisible: Boolean = false
+
     private val appliedImePolicyByDisplay = ConcurrentHashMap<Int, Int>()
 
     private val desiredImePolicyByDisplay = ConcurrentHashMap<Int, Int>()
+
+    private val localImeShrunkTaskByDisplay = ConcurrentHashMap<Int, LocalImeTaskShrinkState>()
+    private val localImeProbeFuturesByDisplay = ConcurrentHashMap<Int, MutableList<ScheduledFuture<*>>>()
+    private val localImeGuardByDisplay = ConcurrentHashMap<Int, ScheduledFuture<*>>()
+    private val localImeLock = Any()
 
     @Volatile
     private var lastFocusEnsureDisplayId: Int = Display.INVALID_DISPLAY
@@ -225,6 +259,7 @@ class HostShellService : IHostShell.Stub {
     private val displayHostedEpochMs = ConcurrentHashMap<Int, Long>()
     private val displayByTaskId = ConcurrentHashMap<Int, Int>()
     private val focusedTaskIdByDisplay = ConcurrentHashMap<Int, Int>()
+    private val lastFocusVerifyMsByDisplay = ConcurrentHashMap<Int, Long>()
     private val lastExitNotifyMsByDisplay = ConcurrentHashMap<Int, Long>()
 
     private val clientDeathRecipient = IBinder.DeathRecipient {
@@ -506,6 +541,22 @@ class HostShellService : IHostShell.Stub {
         height: Int,
         densityDpi: Int,
         surface: Surface?,
+    ): Int = createVirtualDisplayWithPolicy(
+        name = name,
+        width = width,
+        height = height,
+        densityDpi = densityDpi,
+        surface = surface,
+        imePolicy = DISPLAY_IME_POLICY_FALLBACK_DISPLAY,
+    )
+
+    override fun createVirtualDisplayWithPolicy(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        surface: Surface?,
+        imePolicy: Int,
     ): Int {
         if (width <= 0 || height <= 0 || densityDpi <= 0) {
             runCatching { surface?.release() }
@@ -514,58 +565,19 @@ class HostShellService : IHostShell.Stub {
         val ctx = resolveShellContext()
         val dm = ctx?.let(::createShellDisplayManager)
         if (dm == null) {
-            Log.w(TAG, "createVirtualDisplay: DisplayManager unavailable (ctx=$ctx)")
+            Log.w(TAG, "createVirtualDisplayWithPolicy: DisplayManager unavailable (ctx=$ctx)")
             System.err.println("HostShellService: DisplayManager unavailable (ctx=$ctx)")
             System.err.flush()
             runCatching { surface?.release() }
             return Display.INVALID_DISPLAY
         }
 
-        // 严格禁止添加 VIRTUAL_DISPLAY_FLAG_PRESENTATION：
-        // 1. 携带 PRESENTATION 会让系统 MediaRouter 把虚拟屏广播成“无线投屏/电视演示屏”，
-        //    导致抖音直播/视频类 App 自动把新开的虚拟屏劫持为投屏画面；
-        // 2. 携带 PUBLIC + OWN_CONTENT_ONLY（不带 PRESENTATION）既不会镜像主屏也不会被识别为投屏，
-        //    同时解除 FLAG_PRIVATE 限制，允许系统/第三方输入法（如百度/搜狗/Gboard）在 LOCAL_IME 模式下挂载屏内键盘；
-        // 3. 保留 TRUSTED + OWN_FOCUS + OWN_CONTENT_ONLY + SUPPORTS_TOUCH，确保小窗内二级页面
-        //    （朋友圈/B站视频/抖音设置）仍具备完整受信任权限与独立焦点，不跳回主屏。
-        val flagTiers = intArrayOf(
-            // Tier 0: 优先尝试携带 VIRTUAL_DISPLAY_FLAG_SECURE，支持网约车弹单/支付等 FLAG_SECURE 窗口不黑屏（系统拒绝时自动降级 Tier 1）
-            VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                VIRTUAL_DISPLAY_FLAG_SECURE or
-                VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
-                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                VIRTUAL_DISPLAY_FLAG_TRUSTED or
-                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED or
-                VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED or
-                VIRTUAL_DISPLAY_FLAG_OWN_FOCUS,
-            // Tier 1: PUBLIC(无PRESENTATION) + OWN_CONTENT_ONLY + 受信任 + 独立焦点（支持屏内键盘挂载且防投屏）
-            VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
-                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                VIRTUAL_DISPLAY_FLAG_TRUSTED or
-                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED or
-                VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED or
-                VIRTUAL_DISPLAY_FLAG_OWN_FOCUS,
-            // Tier 2: Android 13/14 兼容集（PUBLIC + TRUSTED，不含 OWN_FOCUS / TOUCH_FEEDBACK_DISABLED）
-            VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
-                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                VIRTUAL_DISPLAY_FLAG_TRUSTED or
-                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED,
-            // Tier 3: 无 PUBLIC 私有受信任兜底
-            VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
-                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
-                VIRTUAL_DISPLAY_FLAG_TRUSTED or
-                VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED,
-            // Tier 4: 精简 Trusted 集
-            VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
-                VIRTUAL_DISPLAY_FLAG_TRUSTED,
-        )
+        val normalizedPolicy = if (imePolicy == DISPLAY_IME_POLICY_LOCAL) {
+            DISPLAY_IME_POLICY_LOCAL
+        } else {
+            DISPLAY_IME_POLICY_FALLBACK_DISPLAY
+        }
+        val flagTiers = buildVirtualDisplayFlagTiers(normalizedPolicy)
 
         val targetRefreshRate = runCatching {
             val defaultDisp = dm.getDisplay(Display.DEFAULT_DISPLAY)
@@ -582,7 +594,7 @@ class HostShellService : IHostShell.Stub {
                 val id = created.display?.displayId ?: Display.INVALID_DISPLAY
                 recordDiag(
                     "I",
-                    "createVirtualDisplay($name) succeeded on tier=${idx + 1} flags=0x${flags.toString(16)} secure=${(flags and VIRTUAL_DISPLAY_FLAG_SECURE) != 0} displayId=$id ${width}x${height}@${densityDpi} ${targetRefreshRate}Hz",
+                    "createVirtualDisplayWithPolicy($name, policy=$normalizedPolicy) succeeded on tier=${idx + 1} flags=0x${flags.toString(16)} ownFocus=${(flags and VIRTUAL_DISPLAY_FLAG_OWN_FOCUS) != 0} secure=${(flags and VIRTUAL_DISPLAY_FLAG_SECURE) != 0} displayId=$id ${width}x${height}@${densityDpi} ${targetRefreshRate}Hz",
                 )
                 break
             }
@@ -608,12 +620,12 @@ class HostShellService : IHostShell.Stub {
             densityDpi = densityDpi,
             isSecure = (createdFlags and VIRTUAL_DISPLAY_FLAG_SECURE) != 0,
         )
-        // 默认采用 DISPLAY_IME_POLICY_LOCAL (0)，并显式关闭 SystemDecors 防止虚拟屏下发幽灵状态栏 Insets
+        // 一步完成关闭 SystemDecors（防微信双标题栏）与下发目标 IME 策略，消除建屏后策略翻转
         val imeOk = runCatching {
             ensureClearSystemDecors(displayId)
-            setDisplayImePolicy(displayId, DISPLAY_IME_POLICY_LOCAL)
+            setDisplayImePolicy(displayId, normalizedPolicy)
         }.getOrDefault(false)
-        System.err.println("HostShellService: createVirtualDisplay($name) -> id=$displayId imePolicyOk=$imeOk")
+        System.err.println("HostShellService: createVirtualDisplayWithPolicy($name, policy=$normalizedPolicy) -> id=$displayId imeOk=$imeOk")
         System.err.flush()
         return displayId
     }
@@ -677,6 +689,14 @@ class HostShellService : IHostShell.Stub {
             held.width = width
             held.height = height
             held.densityDpi = densityDpi
+            if (localImeShrunkTaskByDisplay.containsKey(displayId)) {
+                containmentExecutor.execute {
+                    restoreLocalImeShrunkTask(displayId, width, height)
+                    if (desiredImePolicyByDisplay[displayId] == DISPLAY_IME_POLICY_LOCAL) {
+                        scheduleLocalImeProbeBurst(displayId)
+                    }
+                }
+            }
             true
         }.getOrElse { t ->
             Log.w(TAG, "resizeVirtualDisplay($displayId) failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -728,6 +748,7 @@ class HostShellService : IHostShell.Stub {
 
     override fun releaseVirtualDisplay(displayId: Int) {
         touchSanitizer.clearDisplay(displayId)
+        cancelLocalImeMonitoring(displayId, restoreTaskBounds = false)
         desiredImePolicyByDisplay.remove(displayId)
         appliedImePolicyByDisplay.remove(displayId)
         if (lastFocusEnsureDisplayId == displayId) {
@@ -745,6 +766,7 @@ class HostShellService : IHostShell.Stub {
         displayHostedEpochMs.remove(displayId)
         lastExitNotifyMsByDisplay.remove(displayId)
         focusedTaskIdByDisplay.remove(displayId)
+        lastFocusVerifyMsByDisplay.remove(displayId)
         displayByTaskId.entries.removeIf { it.value == displayId }
         runCatching { held.virtualDisplay.release() }
         runCatching { held.surface?.release() }
@@ -789,12 +811,20 @@ class HostShellService : IHostShell.Stub {
     }
 
     override fun focusVirtualDisplay(displayId: Int) {
-        if (displayId <= Display.DEFAULT_DISPLAY) return
+        if (displayId <= Display.DEFAULT_DISPLAY) {
+            lastFocusEnsureDisplayId = Display.INVALID_DISPLAY
+            lastFocusEnsureMs = 0L
+            return
+        }
         lastFocusEnsureDisplayId = displayId
         lastFocusEnsureMs = SystemClock.uptimeMillis()
         containmentExecutor.execute {
             runCatching { ensureVirtualDisplayFocusedNow(displayId) }
         }
+    }
+
+    override fun setHostImeVisible(visible: Boolean) {
+        hostImeVisible = visible
     }
 
     override fun checkHostedHomeHijack() {
@@ -903,10 +933,58 @@ class HostShellService : IHostShell.Stub {
         return RECLAIM_MOVED_FROM_DEFAULT
     }
 
+    override fun getTopDefaultDisplayTask(): Array<String>? {
+        if (atmService == null || atmGetTasksMethod == null) {
+            initActivityTaskManagerAndListener()
+        }
+        val service = atmService ?: return null
+        val getTasks = atmGetTasksMethod ?: return null
+        val allTasks = queryRunningTasks(service, getTasks, 16)
+        val top = allTasks.firstOrNull { it.displayId == Display.DEFAULT_DISPLAY } ?: return null
+        val isHome = top.activityType == 2 // WindowConfiguration.ACTIVITY_TYPE_HOME
+        return arrayOf(
+            top.packageName,
+            top.topActivityName,
+            top.userId.toString(),
+            top.taskId.toString(),
+            isHome.toString(),
+        )
+    }
+
+    override fun hideDefaultDisplayIme(): Boolean {
+        // 仅在明确确认 Display #0 软键盘处于可见态（mInputShown=true）时才发送 BACK 收键盘，绝不误退应用页面
+        val imeShown = runCatching {
+            val res = execBounded("dumpsys input_method | grep -E 'mInputShown|mShowRequested'", 8_192)
+            val out = res.getOrNull(1).orEmpty()
+            out.contains("mInputShown=true", ignoreCase = true)
+        }.getOrDefault(false)
+        if (!imeShown) return false
+        runCatching {
+            injectKeyEvent(Display.DEFAULT_DISPLAY, KeyEvent.KEYCODE_BACK)
+            recordDiag("I", "hideDefaultDisplayIme dismissed visible Display#0 IME")
+        }
+        return true
+    }
+
+    override fun setDesktopInterceptPackages(packages: Array<String>?) {
+        desktopInterceptPackages.clear()
+        packages?.forEach { raw ->
+            val pkg = raw.trim().substringBefore('@')
+            if (pkg.isNotEmpty() && pkg != hostAppPackage && pkg != "com.android.systemui") {
+                desktopInterceptPackages.add(pkg)
+            }
+        }
+        if (desktopInterceptPackages.isNotEmpty()) {
+            ensureContainmentActive()
+        }
+        recordDiag("I", "setDesktopInterceptPackages count=${desktopInterceptPackages.size}")
+    }
+
     override fun ejectDisplayTasksToDefault(sourceDisplayId: Int, packageName: String?, userId: Int): Boolean {
         if (sourceDisplayId <= Display.DEFAULT_DISPLAY) return false
         val cleanPkg = packageName?.trim().orEmpty()
         if (cleanPkg.isNotEmpty()) {
+            recentlyEjectedPackagesMs[cleanPkg] = SystemClock.uptimeMillis()
             hostedPackages.remove(cleanPkg, sourceDisplayId)
             if (hostedPackages[cleanPkg] == sourceDisplayId) {
                 hostedPackages.remove(cleanPkg)
@@ -979,6 +1057,68 @@ class HostShellService : IHostShell.Stub {
         return true
     }
 
+    override fun migrateDisplayTasks(fromDisplayId: Int, toDisplayId: Int): Boolean {
+        if (fromDisplayId <= Display.DEFAULT_DISPLAY ||
+            toDisplayId <= Display.DEFAULT_DISPLAY ||
+            fromDisplayId == toDisplayId
+        ) {
+            return false
+        }
+        if (!virtualDisplays.containsKey(toDisplayId)) return false
+        if (atmService == null || atmGetTasksMethod == null || atmMoveTaskMethod == null) {
+            initActivityTaskManagerAndListener()
+        }
+        val service = atmService ?: return false
+        val getTasks = atmGetTasksMethod ?: return false
+        val moveTask = atmMoveTaskMethod ?: return false
+
+        val matched = queryRunningTasks(service, getTasks, 32)
+            .filter { it.displayId == fromDisplayId }
+        if (matched.isEmpty()) {
+            recordDiag("I", "migrateDisplayTasks(d=$fromDisplayId -> $toDisplayId) no tasks to migrate")
+            return false
+        }
+
+        var movedAny = false
+        var topMovedTaskId = -1
+        for (task in matched.asReversed()) {
+            val ok = runCatching {
+                moveTask.invoke(service, task.taskId, toDisplayId)
+                true
+            }.onFailure { t ->
+                recordDiag(
+                    "W",
+                    "migrateDisplayTasks(task=${task.taskId}, d=$fromDisplayId -> $toDisplayId) failed: ${t.cause ?: t}",
+                )
+            }.getOrDefault(false)
+            if (ok) {
+                movedAny = true
+                topMovedTaskId = task.taskId
+                displayByTaskId[task.taskId] = toDisplayId
+            }
+        }
+        if (!movedAny) return false
+
+        displaysWithObservedTask.remove(fromDisplayId)
+        focusedTaskIdByDisplay.remove(fromDisplayId)
+        lastFocusVerifyMsByDisplay.remove(fromDisplayId)
+        displaysWithObservedTask.add(toDisplayId)
+        displayHostedAtMs[toDisplayId] = SystemClock.uptimeMillis()
+        displayHostedEpochMs[toDisplayId] = System.currentTimeMillis()
+        if (topMovedTaskId > 0) {
+            focusedTaskIdByDisplay[toDisplayId] = topMovedTaskId
+            lastFocusVerifyMsByDisplay[toDisplayId] = SystemClock.uptimeMillis()
+            runCatching { atmSetFocusedTaskMethod?.invoke(service, topMovedTaskId) }
+        }
+        lastFocusEnsureDisplayId = Display.INVALID_DISPLAY
+        lastFocusEnsureMs = 0L
+        recordDiag(
+            "I",
+            "migrateDisplayTasks moved ${matched.size} task(s) from Display#$fromDisplayId -> Display#$toDisplayId (topTask=$topMovedTaskId)",
+        )
+        return true
+    }
+
     private fun ensureContainmentActive() {
         containmentExecutor.execute {
             if (!taskListenerRegistered) {
@@ -1017,6 +1157,14 @@ class HostShellService : IHostShell.Stub {
                         m.parameterTypes[0] == Int::class.javaPrimitiveType
                 }
 
+                val resizeTaskMethod = atmResizeTaskMethod ?: service.javaClass.methods.firstOrNull { m ->
+                    m.name == "resizeTask" &&
+                        m.parameterTypes.size == 3 &&
+                        m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                        m.parameterTypes[1] == Rect::class.java &&
+                        m.parameterTypes[2] == Int::class.javaPrimitiveType
+                }
+
                 val getTasksMethod = atmGetTasksMethod ?: service.javaClass.methods
                     .filter { it.name == "getTasks" && it.parameterTypes.firstOrNull() == Int::class.javaPrimitiveType }
                     .sortedBy { it.parameterTypes.size }
@@ -1024,6 +1172,7 @@ class HostShellService : IHostShell.Stub {
 
                 atmMoveTaskMethod = moveMethod
                 atmSetFocusedTaskMethod = setFocusedMethod
+                atmResizeTaskMethod = resizeTaskMethod
                 atmGetTasksMethod = getTasksMethod
                 atmService = service
 
@@ -1106,6 +1255,9 @@ class HostShellService : IHostShell.Stub {
                                 if (hostedPackages.isNotEmpty()) {
                                     scheduleContainmentCheck(delayMs = 20L)
                                 }
+                                if (desktopInterceptPackages.isNotEmpty()) {
+                                    scheduleDesktopInterceptCheck(delayMs = 35L)
+                                }
                             }
                         }
                         // ITaskStackListener 全部回调均为 oneway，统一返回 true 防止系统端报异常
@@ -1160,6 +1312,52 @@ class HostShellService : IHostShell.Stub {
                 delayMs,
                 TimeUnit.MILLISECONDS,
             )
+        }
+    }
+
+    private fun scheduleDesktopInterceptCheck(delayMs: Long) {
+        if (desktopInterceptPackages.isEmpty()) return
+        synchronized(checkLock) {
+            pendingDesktopInterceptCheck?.cancel(false)
+            pendingDesktopInterceptCheck = containmentExecutor.schedule(
+                { runCatching { checkDesktopWhitelistLaunch() } },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    private fun checkDesktopWhitelistLaunch() {
+        if (desktopInterceptPackages.isEmpty()) return
+        val service = atmService ?: return
+        val getTasks = atmGetTasksMethod ?: return
+        val top = queryRunningTasks(service, getTasks, 12)
+            .firstOrNull { it.displayId == Display.DEFAULT_DISPLAY } ?: return
+        val now = SystemClock.uptimeMillis()
+        val isHome = top.activityType == 2 || top.packageName.contains("launcher", ignoreCase = true)
+        if (isHome) {
+            lastDisplay0HomeAtMs = now
+            lastDesktopInterceptTaskId = -1
+            return
+        }
+        if (top.packageName == hostAppPackage || top.packageName == "com.android.systemui") return
+        if (top.packageName !in desktopInterceptPackages) return
+        // 仅接管刚从系统桌面启动进前台的任务（3 秒窗口）
+        if (now - lastDisplay0HomeAtMs > 3_000L) return
+        // 跳过刚从 One Step 弹射回原生的应用（4 秒冷却防回吸死循环）
+        val ejectedAt = recentlyEjectedPackagesMs[top.packageName] ?: 0L
+        if (now - ejectedAt < 4_000L) return
+        if (top.taskId == lastDesktopInterceptTaskId && now - lastDesktopInterceptAtMs < 2_000L) return
+
+        lastDesktopInterceptTaskId = top.taskId
+        lastDesktopInterceptAtMs = now
+        lastDisplay0HomeAtMs = 0L
+        val cb = eventCallback ?: return
+        recordDiag("I", "desktopWhitelistLaunch matched ${top.packageName}@u${top.userId} task=${top.taskId}")
+        runCatching {
+            cb.onDesktopWhitelistAppLaunched(top.packageName, top.topActivityName, top.userId, top.taskId)
+        }.onFailure { t ->
+            recordDiag("W", "onDesktopWhitelistAppLaunched callback failed: ${t.javaClass.simpleName}")
         }
     }
 
@@ -1735,6 +1933,7 @@ class HostShellService : IHostShell.Stub {
             val displayId = extractTaskDisplayId(info)
             val userId = extractTaskUserId(info)
             val activityType = extractTaskActivityType(info)
+            val windowingMode = extractTaskWindowingMode(info)
             result.add(
                 SimpleTaskInfo(
                     taskId = taskId,
@@ -1743,10 +1942,22 @@ class HostShellService : IHostShell.Stub {
                     userId = userId,
                     topActivityName = topAct,
                     activityType = activityType,
+                    windowingMode = windowingMode,
                 ),
             )
         }
         return result
+    }
+
+    private fun extractTaskWindowingMode(info: ActivityManager.RunningTaskInfo): Int {
+        return runCatching {
+            val configField = info.javaClass.getField("configuration")
+            val config = configField.get(info) ?: return 0
+            val winConfigField = config.javaClass.getField("windowConfiguration")
+            val winConfig = winConfigField.get(config) ?: return 0
+            val getWindowingMode = winConfig.javaClass.getMethod("getWindowingMode")
+            (getWindowingMode.invoke(winConfig) as? Int) ?: 0
+        }.getOrDefault(0)
     }
 
     private fun extractTaskActivityType(info: ActivityManager.RunningTaskInfo): Int {
@@ -1833,8 +2044,9 @@ class HostShellService : IHostShell.Stub {
         eventTimeMs: Long,
     ) {
         if (displayId <= Display.DEFAULT_DISPLAY) return
-        if ((action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_DOWN) {
-            ensureVirtualDisplayFocusedForTouch(displayId)
+        val masked = action and MotionEvent.ACTION_MASK
+        if (masked == MotionEvent.ACTION_DOWN || masked == MotionEvent.ACTION_UP) {
+            ensureVirtualDisplayFocusedForTouch(displayId, masked, (eventTimeMs - downTimeMs).coerceAtLeast(0L))
         }
         ensureInputInjectorReady()
         val im = inputManagerObj ?: return
@@ -1863,10 +2075,8 @@ class HostShellService : IHostShell.Stub {
                 logInjectedTouch(displayId, action, sanitized, trace.note, res)
             }
         }
-        if ((action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_UP) {
-            containmentExecutor.execute {
-                runCatching { ensureVirtualDisplayFocusedNow(displayId) }
-            }
+        if (masked == MotionEvent.ACTION_UP) {
+            maybeScheduleLocalImeProbeOnTap(displayId, y, (eventTimeMs - downTimeMs).coerceAtLeast(0L))
         }
     }
 
@@ -1883,8 +2093,9 @@ class HostShellService : IHostShell.Stub {
         if (displayId <= Display.DEFAULT_DISPLAY || pointerCount <= 0) return
         if (pointerIds == null || xs == null || ys == null) return
         if (pointerIds.size < pointerCount || xs.size < pointerCount || ys.size < pointerCount) return
-        if ((action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_DOWN) {
-            ensureVirtualDisplayFocusedForTouch(displayId)
+        val masked = action and MotionEvent.ACTION_MASK
+        if (masked == MotionEvent.ACTION_DOWN || masked == MotionEvent.ACTION_UP) {
+            ensureVirtualDisplayFocusedForTouch(displayId, masked, (eventTimeMs - downTimeMs).coerceAtLeast(0L))
         }
 
         ensureInputInjectorReady()
@@ -1920,10 +2131,8 @@ class HostShellService : IHostShell.Stub {
                 logInjectedTouch(displayId, action, sanitized, trace.note, res)
             }
         }
-        if ((action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_UP) {
-            containmentExecutor.execute {
-                runCatching { ensureVirtualDisplayFocusedNow(displayId) }
-            }
+        if (masked == MotionEvent.ACTION_UP) {
+            maybeScheduleLocalImeProbeOnTap(displayId, ys.firstOrNull() ?: 0f, (eventTimeMs - downTimeMs).coerceAtLeast(0L))
         }
     }
 
@@ -2038,7 +2247,10 @@ class HostShellService : IHostShell.Stub {
         }
     }
 
-    private fun ensureVirtualDisplayFocusedNow(displayId: Int) {
+    private fun ensureVirtualDisplayFocusedNow(
+        displayId: Int,
+        forceInvoke: Boolean = true,
+    ) {
         if (displayId <= Display.DEFAULT_DISPLAY) return
         runCatching {
             if (atmService == null) {
@@ -2050,9 +2262,14 @@ class HostShellService : IHostShell.Stub {
             if (service != null && getTasks != null && setFocused != null) {
                 val targetTask = queryRunningTasks(service, getTasks, 16)
                     .firstOrNull { it.displayId == displayId }
+                lastFocusVerifyMsByDisplay[displayId] = SystemClock.uptimeMillis()
                 if (targetTask != null) {
-                    focusedTaskIdByDisplay[displayId] = targetTask.taskId
-                    setFocused.invoke(service, targetTask.taskId)
+                    val prevTaskId = focusedTaskIdByDisplay.put(displayId, targetTask.taskId)
+                    if (forceInvoke || prevTaskId != targetTask.taskId) {
+                        setFocused.invoke(service, targetTask.taskId)
+                        lastFocusEnsureDisplayId = displayId
+                        lastFocusEnsureMs = SystemClock.uptimeMillis()
+                    }
                 } else {
                     focusedTaskIdByDisplay.remove(displayId)
                 }
@@ -2060,32 +2277,66 @@ class HostShellService : IHostShell.Stub {
         }
     }
 
-    private fun ensureVirtualDisplayFocusedForTouch(displayId: Int) {
+    private fun ensureVirtualDisplayFocusedForTouch(
+        displayId: Int,
+        actionMasked: Int,
+        gestureDurationMs: Long,
+    ) {
         if (displayId <= Display.DEFAULT_DISPLAY) return
         val now = SystemClock.uptimeMillis()
+        val imePolicy = desiredImePolicyByDisplay[displayId]
+            ?: appliedImePolicyByDisplay[displayId]
+            ?: DISPLAY_IME_POLICY_FALLBACK_DISPLAY
         val displayChanged = lastFocusEnsureDisplayId != displayId
-        if (!displayChanged && now - lastFocusEnsureMs < 1200L) return
-        lastFocusEnsureDisplayId = displayId
-        lastFocusEnsureMs = now
         val cachedTaskId = focusedTaskIdByDisplay[displayId]
+        val elapsedSinceLastFocusMs = if (lastFocusEnsureMs > 0L) (now - lastFocusEnsureMs).coerceAtLeast(0L) else Long.MAX_VALUE
+        val lastVerifyMs = lastFocusVerifyMsByDisplay[displayId] ?: 0L
+        val elapsedSinceLastVerifyMs = if (lastVerifyMs > 0L) (now - lastVerifyMs).coerceAtLeast(0L) else Long.MAX_VALUE
+
+        val syncAction = resolveTouchFocusSyncAction(
+            imePolicy = imePolicy,
+            actionMasked = actionMasked,
+            displayChanged = displayChanged,
+            elapsedSinceLastFocusMs = elapsedSinceLastFocusMs,
+            elapsedSinceLastVerifyMs = elapsedSinceLastVerifyMs,
+            hasCachedTaskId = cachedTaskId != null,
+            gestureDurationMs = gestureDurationMs,
+            hostImeVisible = hostImeVisible,
+        )
+        if (syncAction == TouchFocusSyncAction.NONE) return
+
         val service = atmService
         val setFocused = atmSetFocusedTaskMethod
-        if (displayChanged && cachedTaskId != null && service != null && setFocused != null) {
-            // 命中任务缓存时走 O(1) 单次聚焦，避免首帧 ACTION_DOWN 同步拉取全量任务栈造成尾延迟
+        if (cachedTaskId != null && service != null && setFocused != null) {
+            // 命中任务缓存时在事件注入前同步执行 O(1) 单次聚焦，确保 Display #0 物理触摸抢焦后立即归还虚拟屏；
+            // 若需要校验 taskId 变更，则仅在发现 taskId 确实变化时才二次聚焦，杜绝冗余 setFocusedTask 引发键盘闪烁。
             val fastOk = runCatching {
                 setFocused.invoke(service, cachedTaskId)
                 true
             }.getOrDefault(false)
             if (fastOk) {
-                containmentExecutor.execute {
-                    runCatching { ensureVirtualDisplayFocusedNow(displayId) }
+                lastFocusEnsureDisplayId = displayId
+                lastFocusEnsureMs = now
+                if (syncAction == TouchFocusSyncAction.FAST_AND_VERIFY) {
+                    containmentExecutor.execute {
+                        runCatching { ensureVirtualDisplayFocusedNow(displayId, forceInvoke = false) }
+                    }
                 }
                 return
             }
         }
-        // 未命中缓存时异步聚焦，确保首帧触控注入零同步阻塞
-        containmentExecutor.execute {
-            runCatching { ensureVirtualDisplayFocusedNow(displayId) }
+
+        // 未命中缓存（如槽位首次点击）：
+        // FALLBACK_DISPLAY 下同步完成一次解析并聚焦，保证首次点击微信输入框即可弹出物理屏键盘；
+        // LOCAL_IME 下走异步聚焦避免阻塞首帧触摸。
+        lastFocusEnsureDisplayId = displayId
+        lastFocusEnsureMs = now
+        if (imePolicy != DISPLAY_IME_POLICY_LOCAL) {
+            ensureVirtualDisplayFocusedNow(displayId, forceInvoke = true)
+        } else {
+            containmentExecutor.execute {
+                runCatching { ensureVirtualDisplayFocusedNow(displayId, forceInvoke = true) }
+            }
         }
     }
 
@@ -2152,11 +2403,13 @@ class HostShellService : IHostShell.Stub {
         val setShouldShowIme = wmSetShouldShowImeMethod
         if (setPolicy == null && setShouldShowIme == null) return false
         val wantLocal = imePolicy == DISPLAY_IME_POLICY_LOCAL
+        val prevPolicy = appliedImePolicyByDisplay[displayId]
         return try {
             var decorOk: Boolean? = null
-            // API 30+ 直接使用 setDisplayImePolicy + setShouldShowIme 控制屏内输入法，
+            // API 30+ 直接使用 setDisplayImePolicy 控制输入法策略，
             // 显式关闭 setShouldShowSystemDecors(false) 避免 SystemUI 向虚拟屏下发幽灵状态栏 Decor Insets
-            // 导致微信等自绘沉浸顶栏应用出现双层重复标题栏。
+            // 导致微信等自绘沉浸顶栏应用出现双层重复标题栏；仅在无 setDisplayImePolicy 的旧版回退 setShouldShowIme，
+            // 避免 Android 12+ 连续调用两个 API 触发重复 WMS IME 策略重算。
             if (setDecors != null) {
                 val wantDecors = setPolicy == null && wantLocal
                 decorOk = runCatching {
@@ -2166,14 +2419,21 @@ class HostShellService : IHostShell.Stub {
                     Log.w(TAG, "setShouldShowSystemDecors(d=$displayId, $wantDecors) failed: ${t.cause ?: t}")
                 }.getOrDefault(false)
             }
-            if (setShouldShowIme != null) {
-                runCatching { setShouldShowIme.invoke(wmService, displayId, wantLocal) }
-            }
             if (setPolicy != null) {
                 setPolicy.invoke(wmService, displayId, imePolicy)
+            } else if (setShouldShowIme != null) {
+                runCatching { setShouldShowIme.invoke(wmService, displayId, wantLocal) }
             }
             appliedImePolicyByDisplay[displayId] = imePolicy
-            recordDiag("I", "setDisplayImePolicy(d=$displayId, policy=$imePolicy, decorOk=$decorOk) succeeded")
+            if (!wantLocal) {
+                cancelLocalImeMonitoring(displayId, restoreTaskBounds = true)
+            }
+            if (prevPolicy != null && prevPolicy != imePolicy && lastFocusEnsureDisplayId == displayId) {
+                // 热切换键盘策略后重置该屏焦点缓存，确保回到应用首次点击即按新策略重建 IMMS 绑定
+                lastFocusEnsureDisplayId = Display.INVALID_DISPLAY
+                lastFocusEnsureMs = 0L
+            }
+            recordDiag("I", "setDisplayImePolicy(d=$displayId, policy=$imePolicy, prev=$prevPolicy, decorOk=$decorOk) succeeded")
             true
         } catch (t: Throwable) {
             Log.w(TAG, "setDisplayImePolicy(d=$displayId, policy=$imePolicy) failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -2228,6 +2488,245 @@ class HostShellService : IHostShell.Stub {
             inject.invoke(im, upEvent, INJECT_INPUT_EVENT_MODE_ASYNC)
         }.onFailure { t ->
             Log.w(TAG, "injectKeyEvent UP(d=$displayId, key=$keyCode) failed: ${t.javaClass.simpleName}")
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK &&
+            (desiredImePolicyByDisplay[displayId] ?: appliedImePolicyByDisplay[displayId]) == DISPLAY_IME_POLICY_LOCAL
+        ) {
+            scheduleLocalImeProbeBurst(displayId, delaysMs = longArrayOf(160L, 420L))
+        }
+    }
+
+    // ================================================================ 4.5 方案 3（LOCAL_IME）多窗任务自适应缩高
+
+    private fun maybeScheduleLocalImeProbeOnTap(displayId: Int, tapY: Float, gestureDurationMs: Long) {
+        val imePolicy = desiredImePolicyByDisplay[displayId]
+            ?: appliedImePolicyByDisplay[displayId]
+            ?: return
+        if (imePolicy != DISPLAY_IME_POLICY_LOCAL) return
+        if (gestureDurationMs > 800L) return
+        val shrunk = localImeShrunkTaskByDisplay[displayId]
+        // 键盘已处于缩高态且点击落在底部键盘键位热区内时，避免连打每个字母重复探测（交由低频收起守护兜底）
+        if (shrunk != null && tapY >= shrunk.appliedBottom.toFloat()) return
+        scheduleLocalImeProbeBurst(displayId)
+    }
+
+    private fun scheduleLocalImeProbeBurst(
+        displayId: Int,
+        delaysMs: LongArray = longArrayOf(200L, 440L),
+    ) {
+        if (displayId <= Display.DEFAULT_DISPLAY) return
+        if (!virtualDisplays.containsKey(displayId)) return
+        synchronized(localImeLock) {
+            localImeProbeFuturesByDisplay.remove(displayId)?.forEach { it.cancel(false) }
+            val scheduled = ArrayList<ScheduledFuture<*>>(delaysMs.size)
+            for (delayMs in delaysMs) {
+                runCatching {
+                    containmentExecutor.schedule(
+                        { runCatching { syncLocalImeTaskBounds(displayId) } },
+                        delayMs,
+                        TimeUnit.MILLISECONDS,
+                    )
+                }.getOrNull()?.let(scheduled::add)
+            }
+            if (scheduled.isNotEmpty()) {
+                localImeProbeFuturesByDisplay[displayId] = scheduled
+            }
+        }
+    }
+
+    private fun ensureLocalImeDismissGuard(displayId: Int) {
+        synchronized(localImeLock) {
+            val existing = localImeGuardByDisplay[displayId]
+            if (existing != null && !existing.isCancelled && !existing.isDone) return
+            val guard = runCatching {
+                containmentExecutor.scheduleWithFixedDelay(
+                    {
+                        runCatching {
+                            if (!localImeShrunkTaskByDisplay.containsKey(displayId) ||
+                                !virtualDisplays.containsKey(displayId) ||
+                                (desiredImePolicyByDisplay[displayId] ?: appliedImePolicyByDisplay[displayId]) != DISPLAY_IME_POLICY_LOCAL
+                            ) {
+                                stopLocalImeDismissGuard(displayId)
+                                return@runCatching
+                            }
+                            syncLocalImeTaskBounds(displayId)
+                        }
+                    },
+                    LOCAL_IME_GUARD_INTERVAL_MS,
+                    LOCAL_IME_GUARD_INTERVAL_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+            }.getOrNull()
+            if (guard != null) {
+                localImeGuardByDisplay[displayId] = guard
+            }
+        }
+    }
+
+    private fun stopLocalImeDismissGuard(displayId: Int) {
+        synchronized(localImeLock) {
+            localImeGuardByDisplay.remove(displayId)?.cancel(false)
+        }
+    }
+
+    private fun cancelLocalImeMonitoring(displayId: Int, restoreTaskBounds: Boolean) {
+        synchronized(localImeLock) {
+            localImeProbeFuturesByDisplay.remove(displayId)?.forEach { it.cancel(false) }
+            localImeGuardByDisplay.remove(displayId)?.cancel(false)
+        }
+        if (restoreTaskBounds) {
+            val held = virtualDisplays[displayId]
+            if (held != null && held.width > 0 && held.height > 0) {
+                containmentExecutor.execute {
+                    restoreLocalImeShrunkTask(displayId, held.width, held.height)
+                }
+            } else {
+                localImeShrunkTaskByDisplay.remove(displayId)
+            }
+        } else {
+            localImeShrunkTaskByDisplay.remove(displayId)
+        }
+    }
+
+    private fun restoreLocalImeShrunkTask(displayId: Int, fullWidth: Int, fullHeight: Int) {
+        val prev = localImeShrunkTaskByDisplay.remove(displayId) ?: return
+        stopLocalImeDismissGuard(displayId)
+        if (fullWidth <= 0 || fullHeight <= 0) return
+        invokeResizeTask(prev.taskId, Rect(0, 0, fullWidth, fullHeight), "restore(d=$displayId)")
+    }
+
+    private fun syncLocalImeTaskBounds(displayId: Int) {
+        val held = virtualDisplays[displayId] ?: run {
+            cancelLocalImeMonitoring(displayId, restoreTaskBounds = false)
+            return
+        }
+        val imePolicy = desiredImePolicyByDisplay[displayId] ?: appliedImePolicyByDisplay[displayId]
+        if (imePolicy != DISPLAY_IME_POLICY_LOCAL) {
+            cancelLocalImeMonitoring(displayId, restoreTaskBounds = true)
+            return
+        }
+        val fullW = held.width
+        val fullH = held.height
+        if (fullW <= 0 || fullH <= 0) return
+
+        val dump = dumpWindowInputMethodViaBinder() ?: return
+        val imeTop = parseLocalImeContentTopFromWindowDump(dump, displayId, fullH)
+        if (imeTop == null) {
+            if (localImeShrunkTaskByDisplay.containsKey(displayId)) {
+                restoreLocalImeShrunkTask(displayId, fullW, fullH)
+            }
+            return
+        }
+
+        val targetBottom = computeLocalImeResizedTaskBottomPx(fullW, fullH, imeTop)
+        if (targetBottom == null) {
+            if (localImeShrunkTaskByDisplay.containsKey(displayId)) {
+                restoreLocalImeShrunkTask(displayId, fullW, fullH)
+            }
+            return
+        }
+
+        if (atmService == null || atmGetTasksMethod == null || atmResizeTaskMethod == null) {
+            initActivityTaskManagerAndListener()
+        }
+        val service = atmService ?: return
+        val getTasks = atmGetTasksMethod ?: return
+        val topTask = queryRunningTasks(service, getTasks, 16)
+            .firstOrNull { it.displayId == displayId }
+        if (topTask == null) {
+            localImeShrunkTaskByDisplay.remove(displayId)
+            stopLocalImeDismissGuard(displayId)
+            return
+        }
+        // 仅调整本身已处于 MULTI_WINDOW (6) 或 FREEFORM (5) 的根任务（如微信），不篡改普通全屏 App/游戏的窗口模式
+        if (topTask.windowingMode != WINDOWING_MODE_MULTI_WINDOW &&
+            topTask.windowingMode != WINDOWING_MODE_FREEFORM
+        ) {
+            return
+        }
+
+        val prev = localImeShrunkTaskByDisplay[displayId]
+        if (prev != null && prev.taskId == topTask.taskId && prev.fullWidth == fullW && prev.fullHeight == fullH) {
+            if (kotlin.math.abs(prev.appliedBottom - targetBottom) < LOCAL_IME_RESIZE_HYSTERESIS_PX) {
+                ensureLocalImeDismissGuard(displayId)
+                return
+            }
+        }
+
+        val targetBounds = Rect(0, 0, fullW, targetBottom)
+        if (invokeResizeTask(topTask.taskId, targetBounds, "shrink(d=$displayId, imeTop=$imeTop)")) {
+            localImeShrunkTaskByDisplay[displayId] = LocalImeTaskShrinkState(
+                taskId = topTask.taskId,
+                appliedBottom = targetBottom,
+                fullWidth = fullW,
+                fullHeight = fullH,
+            )
+            ensureLocalImeDismissGuard(displayId)
+        }
+    }
+
+    private fun invokeResizeTask(taskId: Int, bounds: Rect, tag: String): Boolean {
+        if (taskId <= 0) return false
+        if (atmService == null || atmResizeTaskMethod == null) {
+            initActivityTaskManagerAndListener()
+        }
+        val service = atmService ?: return false
+        val resizeMethod = atmResizeTaskMethod ?: return false
+        return runCatching {
+            resizeMethod.invoke(service, taskId, bounds, 0)
+            recordDiag("I", "localIme resizeTask $tag task=$taskId -> ${bounds.width()}x${bounds.height()}")
+            true
+        }.onFailure { t ->
+            recordDiag("W", "localIme resizeTask $tag task=$taskId failed: ${t.cause ?: t}")
+        }.getOrDefault(false)
+    }
+
+    private fun dumpWindowInputMethodViaBinder(): String? {
+        ensureWindowManagerResolved()
+        val wm = wmServiceObj ?: return null
+        val binder = runCatching {
+            (wm as? android.os.IInterface)?.asBinder()
+                ?: wm.javaClass.getMethod("asBinder").invoke(wm) as? IBinder
+        }.getOrNull() ?: return null
+
+        val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull() ?: return null
+        val readPfd = pipe[0]
+        val writePfd = pipe[1]
+        val dumpFuture = runCatching {
+            execStreamPool.submit {
+                try {
+                    binder.dump(writePfd.fileDescriptor, arrayOf("InputMethod"))
+                } catch (t: Throwable) {
+                    recordDiag("W", "dumpWindowInputMethodViaBinder failed: ${t.javaClass.simpleName}: ${t.message}")
+                } finally {
+                    runCatching { writePfd.close() }
+                }
+            }
+        }.getOrNull()
+        if (dumpFuture == null) {
+            runCatching { readPfd.close() }
+            runCatching { writePfd.close() }
+            return null
+        }
+
+        return try {
+            val sb = StringBuilder(16 * 1024)
+            ParcelFileDescriptor.AutoCloseInputStream(readPfd).bufferedReader(Charsets.UTF_8).use { reader ->
+                val buf = CharArray(4096)
+                while (sb.length < LOCAL_IME_DUMP_MAX_CHARS) {
+                    val n = reader.read(buf)
+                    if (n < 0) break
+                    sb.append(buf, 0, n.coerceAtMost(LOCAL_IME_DUMP_MAX_CHARS - sb.length))
+                }
+            }
+            runCatching { dumpFuture.get(400L, TimeUnit.MILLISECONDS) }
+            sb.toString()
+        } catch (_: Throwable) {
+            dumpFuture.cancel(true)
+            null
+        } finally {
+            runCatching { readPfd.close() }
+            runCatching { writePfd.close() }
         }
     }
 
@@ -2790,6 +3289,8 @@ class HostShellService : IHostShell.Stub {
         displayHostedAtMs.clear()
         displayHostedEpochMs.clear()
         displayByTaskId.clear()
+        focusedTaskIdByDisplay.clear()
+        lastFocusVerifyMsByDisplay.clear()
         lastExitNotifyMsByDisplay.clear()
         boundClientToken?.let { token ->
             runCatching { token.unlinkToDeath(clientDeathRecipient, 0) }
@@ -2802,11 +3303,23 @@ class HostShellService : IHostShell.Stub {
         stopAudioCapture()
         hostedPackages.clear()
         hostedUids.clear()
+        desktopInterceptPackages.clear()
+        recentlyEjectedPackagesMs.clear()
+        hostImeVisible = false
+        synchronized(localImeLock) {
+            localImeProbeFuturesByDisplay.values.forEach { list -> list.forEach { it.cancel(false) } }
+            localImeProbeFuturesByDisplay.clear()
+            localImeGuardByDisplay.values.forEach { it.cancel(false) }
+            localImeGuardByDisplay.clear()
+            localImeShrunkTaskByDisplay.clear()
+        }
         stopFallbackPoller()
         stopHomeHijackMonitor()
         synchronized(checkLock) {
             pendingCheck?.cancel(false)
             pendingCheck = null
+            pendingDesktopInterceptCheck?.cancel(false)
+            pendingDesktopInterceptCheck = null
             pendingHomeHijackRetry?.cancel(false)
             pendingHomeHijackRetry = null
         }
@@ -2848,6 +3361,11 @@ class HostShellService : IHostShell.Stub {
         const val MAX_POINTERS = 10
         const val DISPLAY_IME_POLICY_LOCAL = 0
         const val DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1
+        const val WINDOWING_MODE_FREEFORM = 5
+        const val WINDOWING_MODE_MULTI_WINDOW = 6
+        const val LOCAL_IME_GUARD_INTERVAL_MS = 450L
+        const val LOCAL_IME_RESIZE_HYSTERESIS_PX = 180
+        const val LOCAL_IME_DUMP_MAX_CHARS = 65_536
         const val AUDIO_MIXING_RULE_MATCH_ATTRIBUTE_USAGE = 0x1
         const val AUDIO_MIXING_RULE_MATCH_UID = 0x4
         const val AUDIO_MIX_ROUTE_FLAG_LOOP_BACK = 0x2
@@ -2857,18 +3375,255 @@ class HostShellService : IHostShell.Stub {
         val SAFE_PKG_REGEX = Regex("^[A-Za-z0-9._]+$")
 
         // DisplayManager 隐藏与公开虚拟屏标志位（与 AOSP DisplayManager.java 完全对齐）
-        const val VIRTUAL_DISPLAY_FLAG_PUBLIC = 1 shl 0
-        const val VIRTUAL_DISPLAY_FLAG_PRESENTATION = 1 shl 1
-        const val VIRTUAL_DISPLAY_FLAG_SECURE = 1 shl 2
-        const val VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY = 1 shl 3
-        const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 1 shl 6
-        const val VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT = 1 shl 7
-        const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
-        const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 shl 10
-        const val VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = 1 shl 12
-        const val VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
-        const val VIRTUAL_DISPLAY_FLAG_OWN_FOCUS = 1 shl 14
+        const val VIRTUAL_DISPLAY_FLAG_PUBLIC = VD_FLAG_PUBLIC
+        const val VIRTUAL_DISPLAY_FLAG_PRESENTATION = VD_FLAG_PRESENTATION
+        const val VIRTUAL_DISPLAY_FLAG_SECURE = VD_FLAG_SECURE
+        const val VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY = VD_FLAG_OWN_CONTENT_ONLY
+        const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = VD_FLAG_SUPPORTS_TOUCH
+        const val VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT = VD_FLAG_ROTATES_WITH_CONTENT
+        const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = VD_FLAG_DESTROY_CONTENT_ON_REMOVAL
+        const val VIRTUAL_DISPLAY_FLAG_TRUSTED = VD_FLAG_TRUSTED
+        const val VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED = VD_FLAG_ALWAYS_UNLOCKED
+        const val VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED = VD_FLAG_TOUCH_FEEDBACK_DISABLED
+        const val VIRTUAL_DISPLAY_FLAG_OWN_FOCUS = VD_FLAG_OWN_FOCUS
     }
+}
+
+internal const val VD_FLAG_PUBLIC = 1 shl 0
+internal const val VD_FLAG_PRESENTATION = 1 shl 1
+internal const val VD_FLAG_SECURE = 1 shl 2
+internal const val VD_FLAG_OWN_CONTENT_ONLY = 1 shl 3
+internal const val VD_FLAG_SUPPORTS_TOUCH = 1 shl 6
+internal const val VD_FLAG_ROTATES_WITH_CONTENT = 1 shl 7
+internal const val VD_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
+internal const val VD_FLAG_TRUSTED = 1 shl 10
+internal const val VD_FLAG_ALWAYS_UNLOCKED = 1 shl 12
+internal const val VD_FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
+internal const val VD_FLAG_OWN_FOCUS = 1 shl 14
+
+/**
+ * 构建受信任独立焦点虚拟屏分级 Flag 集合（严禁添加 PRESENTATION 防止被识别为无线投屏）：
+ * - 无论 `LOCAL_IME (0)` 还是 `FALLBACK_DISPLAY (1)`（方案 1/2），Tier 0/1 均必须携带 `OWN_FOCUS`：
+ *   1. `LOCAL_IME (0)`：保证点击屏内键盘键位时虚拟屏保持独立焦点、不重开键盘；
+ *   2. `FALLBACK_DISPLAY (1)`：在 Android 15 / ColorOS 15 上，若省略 `OWN_FOCUS`，点击宿主屏并归还
+ *      虚拟屏焦点会把 `Display #0` 的 `mCurrentFocus` 清为 `null`，导致 `Display #0` 的
+ *      `RemoteInsetsControlTarget` 在 5~8ms 内触发 `IME_REQUESTED_CHANGED_LISTENER` 下发 `TYPE_HIDE`，
+ *      将虚拟屏刚排队的 `SHOW_SOFT_INPUT` 直接中止（`PHASE_SERVER_ABORT_SHOW_IME_POST_LAYOUT`），
+ *      同时每次触屏都会引发全系统 `Transition TO_FRONT` 与 `AppSwitch` 焦点乒乓风暴。
+ */
+internal fun buildVirtualDisplayFlagTiers(@Suppress("UNUSED_PARAMETER") imePolicy: Int): IntArray {
+    return intArrayOf(
+        // Tier 0: 优先尝试携带 SECURE（支持网约车弹单/支付防黑屏）+ OWN_FOCUS
+        VD_FLAG_PUBLIC or
+            VD_FLAG_SECURE or
+            VD_FLAG_OWN_CONTENT_ONLY or
+            VD_FLAG_SUPPORTS_TOUCH or
+            VD_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+            VD_FLAG_TRUSTED or
+            VD_FLAG_ALWAYS_UNLOCKED or
+            VD_FLAG_TOUCH_FEEDBACK_DISABLED or
+            VD_FLAG_OWN_FOCUS,
+        // Tier 1: 无 SECURE 降级（PUBLIC + TRUSTED + OWN_FOCUS）
+        VD_FLAG_PUBLIC or
+            VD_FLAG_OWN_CONTENT_ONLY or
+            VD_FLAG_SUPPORTS_TOUCH or
+            VD_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+            VD_FLAG_TRUSTED or
+            VD_FLAG_ALWAYS_UNLOCKED or
+            VD_FLAG_TOUCH_FEEDBACK_DISABLED or
+            VD_FLAG_OWN_FOCUS,
+        // Tier 2: Android 13/14 兼容集（PUBLIC + TRUSTED，不含 OWN_FOCUS / TOUCH_FEEDBACK_DISABLED）
+        VD_FLAG_PUBLIC or
+            VD_FLAG_OWN_CONTENT_ONLY or
+            VD_FLAG_SUPPORTS_TOUCH or
+            VD_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+            VD_FLAG_TRUSTED or
+            VD_FLAG_ALWAYS_UNLOCKED,
+        // Tier 3: 无 PUBLIC 私有受信任兜底
+        VD_FLAG_OWN_CONTENT_ONLY or
+            VD_FLAG_SUPPORTS_TOUCH or
+            VD_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+            VD_FLAG_TRUSTED or
+            VD_FLAG_ALWAYS_UNLOCKED,
+        // Tier 4: 精简 Trusted 集
+        VD_FLAG_OWN_CONTENT_ONLY or
+            VD_FLAG_SUPPORTS_TOUCH or
+            VD_FLAG_TRUSTED,
+    )
+}
+
+internal enum class TouchFocusSyncAction {
+    NONE,
+    FAST_ONLY,
+    FAST_AND_VERIFY,
+}
+
+/**
+ * 按虚拟屏 IME 策略与物理屏键盘状态分流触摸焦点同步动作：
+ * - `LOCAL_IME (0)`：仅在切换目标虚拟屏或宿主显式重置焦点缓存后的首次 `ACTION_DOWN` 同步聚焦，
+ *   屏内键盘连续打字零重复 `setFocusedRootTask`，杜绝软键盘闪退重开；
+ * - `FALLBACK_DISPLAY (1)`（方案 1/2）：
+ *   1. 当物理屏键盘当前**未弹出**（`hostImeVisible == false`）时：`ACTION_DOWN` 不抢焦，放行 `Display #0`
+ *      的 `MainActivity` 用 ~2ms 完成 `WINDOW_FOCUS_GAIN` 将 `Display #0` 的 `mImeControlTarget` 锚定回
+ *      宿主窗口（消除微信等应用冷启动后留下的 `RemoteInsetsControlTarget(503)` 拦截首次 `SHOW_SOFT_INPUT`），
+ *      再在短按 `ACTION_UP` 注入前同步将顶层焦点切回虚拟屏，使 `EditText` 首次点击即触发 `ATTACH_NEW_INPUT` 弹出键盘；
+ *   2. 当物理屏键盘当前**已弹出**（`hostImeVisible == true`）时：在 `ACTION_DOWN` 立即同步归还虚拟屏焦点，
+ *      防止打字期间点击发送按钮或滚动消息列表时 `MainActivity` 抢焦导致键盘误收起。
+ */
+internal fun resolveTouchFocusSyncAction(
+    imePolicy: Int,
+    actionMasked: Int,
+    displayChanged: Boolean,
+    elapsedSinceLastFocusMs: Long,
+    elapsedSinceLastVerifyMs: Long,
+    hasCachedTaskId: Boolean,
+    gestureDurationMs: Long = 0L,
+    hostImeVisible: Boolean = false,
+): TouchFocusSyncAction {
+    if (imePolicy == 0) {
+        if (actionMasked != MotionEvent.ACTION_DOWN) return TouchFocusSyncAction.NONE
+        if (!displayChanged) return TouchFocusSyncAction.NONE
+        return if (!hasCachedTaskId || elapsedSinceLastVerifyMs >= 3_000L) {
+            TouchFocusSyncAction.FAST_AND_VERIFY
+        } else {
+            TouchFocusSyncAction.FAST_ONLY
+        }
+    }
+    return when (actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+            if (!hostImeVisible) {
+                TouchFocusSyncAction.NONE
+            } else if (displayChanged || !hasCachedTaskId || elapsedSinceLastVerifyMs >= 3_000L) {
+                TouchFocusSyncAction.FAST_AND_VERIFY
+            } else {
+                TouchFocusSyncAction.FAST_ONLY
+            }
+        }
+        MotionEvent.ACTION_UP -> {
+            val needVerify = displayChanged || !hasCachedTaskId || elapsedSinceLastVerifyMs >= 3_000L
+            if (!hostImeVisible) {
+                if (displayChanged || !hasCachedTaskId || gestureDurationMs in 0L..800L) {
+                    if (needVerify) TouchFocusSyncAction.FAST_AND_VERIFY else TouchFocusSyncAction.FAST_ONLY
+                } else {
+                    TouchFocusSyncAction.NONE
+                }
+            } else {
+                if (displayChanged ||
+                    !hasCachedTaskId ||
+                    (gestureDurationMs in 0L..800L && elapsedSinceLastFocusMs >= 25L)
+                ) {
+                    if (!hasCachedTaskId) TouchFocusSyncAction.FAST_AND_VERIFY else TouchFocusSyncAction.FAST_ONLY
+                } else {
+                    TouchFocusSyncAction.NONE
+                }
+            }
+        }
+        else -> TouchFocusSyncAction.NONE
+    }
+}
+
+private val IME_WINDOW_HEADER_REGEX = Regex("""^\s*Window #\d+\s+Window\{[^\n]*InputMethod[^\n]*\}:""")
+private val ANY_WINDOW_HEADER_REGEX = Regex("""^\s*Window #\d+\s+Window\{""")
+private val IME_DISPLAY_ID_REGEX = Regex("""\bmDisplayId=(\d+)\b""")
+private val IME_FRAME_REGEX = Regex("""\bframe=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]""")
+private val IME_CONTENT_INSETS_REGEX = Regex("""\bmGivenContentInsets=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]""")
+private val IME_VISIBLE_INSETS_REGEX = Regex("""\bmGivenVisibleInsets=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]""")
+private val IME_TOUCHABLE_RECT_REGEX = Regex("""\((-?\d+),(-?\d+),(-?\d+),(-?\d+)\)""")
+
+/**
+ * 从 `dumpsys window InputMethod` 文本中精准解析指定虚拟屏 `displayId` 上本地软键盘内容区顶边 Y（像素）。
+ * 仅在窗口确已可见、在屏、且 `mDrawState=HAS_DRAWN` 时返回有效顶边；隐藏或无效时返回 `null`。
+ */
+internal fun parseLocalImeContentTopFromWindowDump(
+    dump: String,
+    displayId: Int,
+    displayHeight: Int,
+): Int? {
+    if (dump.isBlank() || displayId <= Display.DEFAULT_DISPLAY || displayHeight <= 0) return null
+    val lines = dump.lineSequence().toList()
+    var i = 0
+    while (i < lines.size) {
+        if (!IME_WINDOW_HEADER_REGEX.containsMatchIn(lines[i])) {
+            i++
+            continue
+        }
+        val block = StringBuilder()
+        block.append(lines[i]).append('\n')
+        i++
+        while (i < lines.size && !ANY_WINDOW_HEADER_REGEX.containsMatchIn(lines[i])) {
+            val line = lines[i]
+            if (line.isNotEmpty() && !line[0].isWhitespace()) break
+            block.append(line).append('\n')
+            i++
+        }
+        val text = block.toString()
+        val parsedDisplayId = IME_DISPLAY_ID_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+        if (parsedDisplayId != displayId) continue
+
+        val isVisible = text.contains("isVisible=true")
+        val isOnScreen = text.contains("isOnScreen=true")
+        val isDrawn = text.contains("mDrawState=HAS_DRAWN")
+        val isRequestedHidden = text.contains("isVisibleRequested() =false") || text.contains("isVisibleRequested()=false")
+        if (!isVisible || !isOnScreen || !isDrawn || isRequestedHidden) return null
+
+        val frameMatch = IME_FRAME_REGEX.find(text) ?: return null
+        val frameTop = frameMatch.groupValues[2].toIntOrNull() ?: return null
+        val frameBottom = frameMatch.groupValues[4].toIntOrNull() ?: return null
+        if (frameBottom <= frameTop) return null
+
+        val contentInsetTop = IME_CONTENT_INSETS_REGEX.find(text)?.groupValues?.get(2)?.toIntOrNull() ?: 0
+        val visibleInsetTop = IME_VISIBLE_INSETS_REGEX.find(text)?.groupValues?.get(2)?.toIntOrNull() ?: 0
+        val minImeHeight = 120
+        val maxImeHeight = (displayHeight * 0.78f).toInt().coerceAtLeast(minImeHeight)
+
+        fun validTop(candidateTop: Int): Int? {
+            if (candidateTop !in 1 until displayHeight) return null
+            val h = displayHeight - candidateTop
+            return candidateTop.takeIf { h in minImeHeight..maxImeHeight }
+        }
+
+        validTop(frameTop + contentInsetTop)?.let { return it }
+        validTop(frameTop + visibleInsetTop)?.let { return it }
+
+        // 兜底：部分输入法使用全屏透明壳且不填 contentInsets，此时从 touchable region 取真实键盘顶边
+        val touchLine = text.lineSequence().firstOrNull { it.contains("touchable region=SkRegion(") }
+        if (touchLine != null) {
+            val minTouchTop = IME_TOUCHABLE_RECT_REGEX.findAll(touchLine)
+                .mapNotNull { m ->
+                    val t = m.groupValues[2].toIntOrNull() ?: return@mapNotNull null
+                    val b = m.groupValues[4].toIntOrNull() ?: return@mapNotNull null
+                    t.takeIf { b > t }
+                }
+                .minOrNull()
+            if (minTouchTop != null) {
+                validTop(minTouchTop)?.let { return it }
+            }
+        }
+        return null
+    }
+    return null
+}
+
+/**
+ * 计算方案 3（屏内键盘）下多窗 Task 应收缩到的目标底边 Y（像素）：
+ * - 虚拟屏本身保持满高让本地 IME 稳稳停靠底部，仅将上方多窗 Task 边界压到键盘顶边；
+ * - 竖屏虚拟屏额外保底 `bottom >= displayWidth + 4`，避免顶屏展开时任务高度略小于宽度触发竖屏应用误翻横屏。
+ */
+internal fun computeLocalImeResizedTaskBottomPx(
+    displayWidth: Int,
+    displayHeight: Int,
+    imeTop: Int,
+): Int? {
+    if (displayWidth <= 0 || displayHeight <= 0 || imeTop <= 0 || imeTop >= displayHeight) return null
+    val isPortraitDisplay = displayHeight > displayWidth
+    val minBottom = if (isPortraitDisplay) {
+        (displayWidth + 4).coerceAtMost(displayHeight)
+    } else {
+        (displayHeight * 0.35f).toInt().coerceAtLeast(320).coerceAtMost(displayHeight)
+    }
+    val targetBottom = imeTop.coerceIn(minBottom, displayHeight)
+    if (displayHeight - targetBottom < 32) return null
+    return targetBottom
 }
 
 internal fun shouldAllowTaskStayOnDefaultDisplay(

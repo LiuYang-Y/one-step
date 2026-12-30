@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -29,10 +28,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
@@ -161,64 +157,6 @@ fun HostingNotice(
                     }
                 }
             }
-        }
-    }
-}
-
-/**
- * 轻量的一行状态条（正在启动 / 正在重建）。
- * 它盖在画面上方但**不挡触摸** —— 只是短暂出现，用户不需要点它。
- */
-@Composable
-fun HostingStatusBar(
-    text: String,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(Color.Black.copy(alpha = 0.45f))
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Text(text = text, fontSize = 14.sp, color = Color.White)
-    }
-}
-
-/**
- * 托管进行中时右上角的操作按钮。
- *
- * 「返回」发的是**虚拟屏里的返回键**，让被托管的应用自己回退一步；
- * 「退出」才是把托管整个收掉回首页。两者不是一回事，别合并。
- */
-@Composable
-fun HostingControls(
-    onBack: () -> Unit,
-    onExit: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        HostingChip(text = "返回", onClick = onBack)
-        HostingChip(text = "退出", onClick = onExit)
-    }
-}
-
-@Composable
-private fun HostingChip(text: String, onClick: () -> Unit) {
-    Surface(
-        modifier = Modifier
-            .widthIn(min = 64.dp)
-            .heightIn(min = 44.dp)
-            .semantics { role = Role.Button },
-        shape = RoundedCornerShape(12.dp),
-        color = Color.Black.copy(alpha = 0.55f),
-        onClick = onClick,
-    ) {
-        Box(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(text = text, fontSize = 14.sp, color = Color.White)
         }
     }
 }

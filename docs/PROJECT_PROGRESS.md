@@ -1,8 +1,8 @@
 # One Step 项目开发与优化进度归档
 
-> **归档时间**：2026-12-14  
+> **归档时间**：2026-12-31（`v2.0.0` / `versionCode = 6`）  
 > **实测验证机型**：OnePlus Ace 5 Pro（`PKR110 - 17`，ColorOS / Android 15+）  
-> **构建与测试基线**：`:app:assembleDebug`、`:hosting:testDebugUnitTest`、`:app:testDebugUnitTest` 全量通过（18 个测试套件全绿，0 编译警告）
+> **构建与测试基线**：`:app:assembleDebug`、`:hosting:testDebugUnitTest`、`:app:testDebugUnitTest` 全量通过
 
 ---
 
@@ -14,13 +14,12 @@
 
 1. **不替换系统默认桌面**：保持普通独立 App + `CornerQuickTriggerService` 侧边浮条向内滑动呼出的轻量形态。
 2. **免 Root（Shizuku）一等公民**：所有多窗、输入注入、任务移动能力均在 Shizuku（UID 2000）权限下闭环运行；Root 仅作为可选静默激活增强，不依赖 `system_server` 注入或 Xposed/LSPosed。
-3. **软键盘采用「方案三：屏内键盘（`DISPLAY_IME_POLICY_LOCAL`）」**：
-   - 所有托管虚拟屏统一启用 `DISPLAY_IME_POLICY_LOCAL (0)` + `VIRTUAL_DISPLAY_FLAG_PUBLIC`（无 `PRESENTATION` 防投屏误触发）+ `VIRTUAL_DISPLAY_FLAG_TRUSTED` + `VIRTUAL_DISPLAY_FLAG_OWN_FOCUS`；
+3. **主屏软键盘三方案可选 + 防重开加固**：
+   - 设置页「主屏键盘与输入适配」提供三种方案切换与实时交互动画预览，默认采用最稳零闪烁的 **方案 1：底部锚定抬升（`adjustPan`，`DISPLAY_IME_POLICY_FALLBACK_DISPLAY` + 矩阵底锚与触控逆映射）**，同时支持 **方案 2：虚拟屏高度缩放（`adjustResize`，防抖缩高 + 竖屏防横屏翻转 + 游戏自动降级）** 与 **方案 3：虚拟屏内原生键盘（`DISPLAY_IME_POLICY_LOCAL`）**；
    - 建屏时强制下发 `setShouldShowSystemDecors(displayId, false)`，杜绝 SystemUI 向虚拟屏注入幽灵状态栏与底部导航条；
-   - 宿主 `MainActivity` 始终保持窗口可获焦（**严禁设置 `FLAG_NOT_FOCUSABLE`**），在虚拟屏收到 `MotionEvent.ACTION_UP` 后由 `HostShellService` 异步调用 `setFocusedTask` 聚焦虚拟屏任务，兼顾屏内键盘弹出与主屏返回键零 ANR。
-4. **主舞台默认采用 `TextureView` 满帧引擎**：
-   - 针对 ColorOS 等国产 ROM 对前台挂载 `SurfaceView` / `CHANGE_FRAME_RATE_ALWAYS` 自动识别为视频层并锁 60Hz 的硬件策略，默认使用 **`TextureView` 满帧模式**（全程 120Hz UI 高刷 + 主副切换零换绑、零打洞闪屏）；
-   - 工作区设置中保留 `SurfaceView 直出` 实验切换开关（含稳态延迟升格与 `PixelCopy` 首帧确认垫帧保护）。
+   - 宿主 `MainActivity` 始终保持窗口可获焦（**严禁设置 `FLAG_NOT_FOCUSABLE`**，零返回键 ANR）；全策略虚拟屏均保留 `VIRTUAL_DISPLAY_FLAG_OWN_FOCUS`（防 Android 15 / ColorOS 15 下方案 1/2 因 `Display #0` 瞬时失焦触发 `PHASE_SERVER_ABORT_SHOW_IME_POST_LAYOUT` 导致无法弹键盘及全局 `AppSwitch` 焦点乒乓风暴）；按 `imePolicy` 分流触摸焦点同步：方案 1/2（`FALLBACK_DISPLAY`）在每次 `ACTION_DOWN` 与短按 `ACTION_UP` 注入前同步归还虚拟屏焦点，并在宿主 `onWindowFocusChanged(true)` 时失效旧缓存；方案 3（`LOCAL_IME`）附加 `FLAG_ALT_FOCUSABLE_IM` 并跳过打字期冗余 `setFocusedTask` 与 `dumpsys` 探测。
+4. **主舞台统一采用 `TextureView` 满帧引擎**：
+   - 针对 ColorOS 等国产 ROM 对前台挂载 `SurfaceView` / `CHANGE_FRAME_RATE_ALWAYS` 自动识别为视频层并锁 60Hz 的硬件策略，以及透明壁纸模式下切屏打洞闪屏问题，工作区统一使用 **`TextureView` 满帧模式**（全程 120Hz UI 高刷 + 主副切换零换绑、零打洞闪屏），已移除实验性 `SurfaceView` 分支与过渡截帧补丁。
 5. **保留全场景自适应布局与动效**：横屏平板多窗（顶部副窗栏 + 主舞台 + 9:16 独立侧窗）与竖屏手机影院布局（顶部可收起 16:9 播放区 + 侧边副窗轨 + 主舞台）、0ms 主副互换及 Grace 弹性动效完整保留。
 6. **无感降级与高风控兜底**：Shizuku 未授权时不阻塞主页使用（自动降级为原生全屏启动）；支付、银行、相机及防截屏网约车应用支持「原生屏直出名单」与窗口标题栏一键「弹射回原生屏」。
 
@@ -111,9 +110,9 @@
 - [IHostShell.aidl](../hosting/src/main/aidl/com/qingke/desk/hosting/IHostShell.aidl) / [IHostShellEventCallback.aidl](../hosting/src/main/aidl/com/qingke/desk/hosting/IHostShellEventCallback.aidl)：`oneway` 高频输入注入接口、虚拟屏管理与事件回调契约。
 - [HostShellService.kt](../hosting/src/main/java/com/qingke/desk/hosting/HostShellService.kt)：Shizuku `UserService` 核心实现（分级 Flags 建屏、`ensureClearSystemDecors`、`DISPLAY_IME_POLICY_LOCAL`、异步触控/按键注入、`ACTION_UP` 后焦点同步、精准 Home 劫持拦截、原生屏任务弹射）。
 - [TouchDispatchQueue.kt](../hosting/src/main/java/com/qingke/desk/hosting/TouchDispatchQueue.kt) / [TouchStreamSanitizer.kt](../hosting/src/main/java/com/qingke/desk/hosting/TouchStreamSanitizer.kt)：非阻塞单线程触控分发队列（`ACTION_MOVE` 最新帧合并）与多指事件状态机清洗。
-- [ShellPort.kt](../hosting/src/main/java/com/qingke/desk/hosting/ShellPort.kt)：Shizuku 服务绑定桥接（当前 `UserServiceArgs.version(23)`）。
+- [ShellPort.kt](../hosting/src/main/java/com/qingke/desk/hosting/ShellPort.kt)：Shizuku 服务绑定桥接（当前 `UserServiceArgs.version(32)`）。
 - [VdHostService.kt](../hosting/src/main/java/com/qingke/desk/hosting/VdHostService.kt) / [VdHostController.kt](../hosting/src/main/java/com/qingke/desk/hosting/VdHostController.kt)：多槽位生命周期、前后台断流/恢复、可配置保活上限、ColorOS 栈顶解析与连续返回退出检测。
-- [OneStepSlotView.kt](../hosting/src/main/java/com/qingke/desk/hosting/ui/OneStepSlotView.kt)：`TextureView` / `SurfaceView` 双渲染承载、异步截帧器 `OneStepSlotSnapshotRegistry` 与统一多指触控映射器。
+- [OneStepSlotView.kt](../hosting/src/main/java/com/qingke/desk/hosting/ui/OneStepSlotView.kt)：`TextureView` 渲染承载、同步截帧与底边取色器 `OneStepSlotSnapshotRegistry` 与统一多指触控映射器。
 - [ShellCommandSecurity.kt](../hosting/src/main/java/com/qingke/desk/hosting/ShellCommandSecurity.kt)：包名/组件名安全校验与 Shell 参数单引号转义。
 
 ### `:app` 模块（多窗工作区、手势与交互）
@@ -123,7 +122,10 @@
 - [AppCenterPage.kt](../app/src/main/java/com/qingke/desk/shell/AppCenterPage.kt)：多窗状态编排、精准返回路由、闲置副窗自动冻结调度、横屏播放自动升顶/降回、底部 `#1E1E1E` 亮白小白条融合底板与 1500ms 后台断流防抖。
 - [WorkspacePanes.kt](../app/src/main/java/com/qingke/desk/shell/WorkspacePanes.kt)：主舞台 Niagara 桌面、9:16 侧窗及顶部 16:9 播放区（含无冲突收起/展开手势与快捷按钮）。
 - [SlotTransitionEffects.kt](../app/src/main/java/com/qingke/desk/shell/SlotTransitionEffects.kt)：持久挂载图层 `UnifiedLiveSlotsLayer`、收起态屏幕外保活偏移与主/副窗标题栏操作区。
-- [WorkspaceOverlays.kt](../app/src/main/java/com/qingke/desk/shell/WorkspaceOverlays.kt)：新版分类卡片式工作区设置面板与应用多选弹窗。
+- [WorkspaceOverlays.kt](../app/src/main/java/com/qingke/desk/shell/WorkspaceOverlays.kt)：新版分类卡片式工作区设置面板与应用多选弹窗（含隐私隐藏与固定收藏管理）。
+- [Mode2TilingWorkspace.kt](../app/src/main/java/com/qingke/desk/shell/Mode2TilingWorkspace.kt) / [Mode2TilingState.kt](../app/src/main/java/com/qingke/desk/shell/Mode2TilingState.kt) / [BspSplitTree.kt](../app/src/main/java/com/qingke/desk/shell/BspSplitTree.kt)：模式二渐进式平铺多窗工作区、BSP 分割引擎、毛玻璃无缝拖拽遮罩与组合预设。
+- [ModeControlHubScreen.kt](../app/src/main/java/com/qingke/desk/onestep/ModeControlHubScreen.kt) / [EdgeSwipeAppDrawerOverlay.kt](../app/src/main/java/com/qingke/desk/onestep/EdgeSwipeAppDrawerOverlay.kt)：双模式控制中心与全局边缘侧滑 A–Z 波浪抽屉。
+- [TopCastDlnaServer.kt](../app/src/main/java/com/qingke/desk/cast/TopCastDlnaServer.kt) / [TopCastController.kt](../app/src/main/java/com/qingke/desk/cast/TopCastController.kt)：模式一顶屏 DLNA / UPnP 投屏接收端与 Media3 硬解播放器。
 
 ---
 
@@ -146,7 +148,7 @@ C:\jjkkk\Android\platform-tools\adb.exe shell "dumpsys activity activities | gre
 
 ## 5. 注意事项与后续可选演进方向
 
-1. **升级 Shizuku 宿主代码必升版本号**：每次修改 `hosting` 模块下运行在 Shizuku 进程内的 `HostShellService.kt` 或 `IHostShell.aidl` 时，务必同步递增 `ShellPort.kt` 中的 `UserServiceArgs.version(...)`（当前为 `23`），确保 Shizuku 守护进程热替换旧实例。
+1. **升级 Shizuku 宿主代码必升版本号**：每次修改 `hosting` 模块下运行在 Shizuku 进程内的 `HostShellService.kt` 或 `IHostShell.aidl` 时，务必同步递增 `ShellPort.kt` 中的 `UserServiceArgs.version(...)`（当前为 `32`），确保 Shizuku 守护进程热替换旧实例。
 2. **微信历史视图缓存提示**：若设备曾运行过极早期开启了 `SystemDecors` 的旧版进程，首次覆盖安装后划掉后台旧微信进程重开一次即可彻底稳定在单标题栏状态。
 3. **后续可选增强方向**（按需开启，当前未做超范围改动）：
    - 支持按单应用记忆「偏好横屏 / 偏好竖屏 / 锁定实时刷新」独立配置；

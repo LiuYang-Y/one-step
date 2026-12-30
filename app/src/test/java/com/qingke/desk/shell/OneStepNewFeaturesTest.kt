@@ -8,7 +8,6 @@ import com.qingke.desk.core.data.adjustPortraitMainRatio
 import com.qingke.desk.core.data.isDefaultNativeDirectPackage
 import com.qingke.desk.core.data.isOpaqueBackgroundRecommendedDevice
 import com.qingke.desk.core.data.safeCoerceIn
-import com.qingke.desk.hosting.ui.SlotRenderMode
 import com.qingke.desk.onestep.PendingCaptureBridge
 import com.qingke.desk.onestep.isCornerDiagonalSwipeTriggered
 import com.qingke.desk.onestep.isEdgeSideSwipeTriggered
@@ -366,79 +365,6 @@ class OneStepNewFeaturesTest {
     }
 
     @Test
-    fun resolveSlotRenderModeHandlesEngineSwitchTopRoleAndFlightBridge() {
-        // 兼容模式（关闭 SurfaceView）一律回退 TextureView
-        assertEquals(
-            SlotRenderMode.TEXTURE_VIEW,
-            resolveSlotRenderMode(useSurfaceViewEngine = false, isTopSlot = false, isAnimatingOrDragging = false, wasTextureView = false),
-        )
-        // 顶部副窗固定 TextureView
-        assertEquals(
-            SlotRenderMode.TEXTURE_VIEW,
-            resolveSlotRenderMode(useSurfaceViewEngine = true, isTopSlot = true, isAnimatingOrDragging = false, wasTextureView = false),
-        )
-        // 半透明淡入淡出或隐藏回桌面期间保持 TextureView 防 punchHole 打穿壁纸
-        assertEquals(
-            SlotRenderMode.TEXTURE_VIEW,
-            resolveSlotRenderMode(
-                useSurfaceViewEngine = true,
-                isTopSlot = false,
-                isVisibleAndOpaque = false,
-                isAnimatingOrDragging = false,
-                isSettledInStage = true,
-                wasTextureView = false,
-            ),
-        )
-        // 顶部副窗飞入主舞台期间或落地尚未进入稳态窗口期（280ms 内）保持原 TextureView 零重建
-        assertEquals(
-            SlotRenderMode.TEXTURE_VIEW,
-            resolveSlotRenderMode(
-                useSurfaceViewEngine = true,
-                isTopSlot = false,
-                isVisibleAndOpaque = true,
-                isAnimatingOrDragging = true,
-                isSettledInStage = false,
-                wasTextureView = true,
-            ),
-        )
-        assertEquals(
-            SlotRenderMode.TEXTURE_VIEW,
-            resolveSlotRenderMode(
-                useSurfaceViewEngine = true,
-                isTopSlot = false,
-                isVisibleAndOpaque = true,
-                isAnimatingOrDragging = false,
-                isSettledInStage = false,
-                wasTextureView = true,
-            ),
-        )
-        // 主舞台 / 9:16 侧窗完全不透明且稳态落定后升格为 HWC SurfaceView
-        assertEquals(
-            SlotRenderMode.SURFACE_VIEW,
-            resolveSlotRenderMode(
-                useSurfaceViewEngine = true,
-                isTopSlot = false,
-                isVisibleAndOpaque = true,
-                isAnimatingOrDragging = false,
-                isSettledInStage = true,
-                wasTextureView = true,
-            ),
-        )
-        // 已是 SurfaceView 的主舞台进入全屏等动画时，维持 SurfaceView 并由顶层 PixelCopy 末帧覆盖防撕裂
-        assertEquals(
-            SlotRenderMode.SURFACE_VIEW,
-            resolveSlotRenderMode(
-                useSurfaceViewEngine = true,
-                isTopSlot = false,
-                isVisibleAndOpaque = true,
-                isAnimatingOrDragging = true,
-                isSettledInStage = false,
-                wasTextureView = false,
-            ),
-        )
-    }
-
-    @Test
     fun isGestureNavigationModeDistinguishesGestureBarAndThreeButtons() {
         assertTrue(isGestureNavigationMode(navigationModeSetting = 2, navBarBottomDp = 20f))
         assertFalse(isGestureNavigationMode(navigationModeSetting = 0, navBarBottomDp = 48f))
@@ -598,5 +524,48 @@ class OneStepNewFeaturesTest {
             com.qingke.desk.core.data.buildMinRefreshRateRestoreCommand(ShellSettings.SENTINEL_DELETE_REFRESH_RATE),
         )
         assertNull(com.qingke.desk.core.data.buildMinRefreshRateRestoreCommand("1; id"))
+    }
+
+    @Test
+    fun workspaceKeyboardModeParsesStorageValuesAndDefaultsToAdjustPan() {
+        assertEquals(
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.ADJUST_PAN,
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.fromStorage("adjust_pan"),
+        )
+        assertEquals(
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.ADJUST_RESIZE,
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.fromStorage("adjust_resize"),
+        )
+        assertEquals(
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.LOCAL_IME,
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.fromStorage("local_ime"),
+        )
+        assertEquals(
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.ADJUST_PAN,
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.fromStorage(null),
+        )
+        assertEquals(
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.ADJUST_PAN,
+            com.qingke.desk.core.data.WorkspaceKeyboardMode.fromStorage("unknown"),
+        )
+    }
+
+    @Test
+    fun settledImeBottomPxDeadbandAbsorbsSmallCandidateBarChanges() {
+        // 首次弹出立即采用目标高度
+        assertEquals(920, computeNextSettledImeBottomPx(currentSettledPx = 0, rawImeBottomPx = 920))
+        // 高 DPI 机型拼音行/候选词条显隐引起的高度波动（< 260px）维持首次稳定高度，杜绝打字中途二次 resize 震收起键盘
+        assertEquals(920, computeNextSettledImeBottomPx(currentSettledPx = 920, rawImeBottomPx = 980))
+        assertEquals(920, computeNextSettledImeBottomPx(currentSettledPx = 920, rawImeBottomPx = 1070))
+        assertEquals(920, computeNextSettledImeBottomPx(currentSettledPx = 920, rawImeBottomPx = 780))
+        // 超大面板切换（>= 260px）才更新
+        assertEquals(1220, computeNextSettledImeBottomPx(currentSettledPx = 920, rawImeBottomPx = 1220))
+        // 键盘收起归零
+        assertEquals(0, computeNextSettledImeBottomPx(currentSettledPx = 920, rawImeBottomPx = 0))
+
+        // 防抖后避让高度钳制
+        assertEquals(24f, computeSettledImeAvoidDp(settledImeBottomDp = 0f, baseAvoidDp = 24f, maxAvoidDp = 500f), 1e-4f)
+        assertEquals(340f, computeSettledImeAvoidDp(settledImeBottomDp = 340f, baseAvoidDp = 24f, maxAvoidDp = 500f), 1e-4f)
+        assertEquals(500f, computeSettledImeAvoidDp(settledImeBottomDp = 620f, baseAvoidDp = 24f, maxAvoidDp = 500f), 1e-4f)
     }
 }

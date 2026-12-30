@@ -4,8 +4,11 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Canvas
@@ -26,10 +29,12 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.qingke.desk.core.data.CornerTriggerPosition
+import com.qingke.desk.core.data.OneStepWorkspaceMode
 import com.qingke.desk.core.data.ShellSettings
 import com.qingke.desk.hosting.HostLog
 import com.qingke.desk.hosting.IHostShell
@@ -43,7 +48,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -155,14 +162,24 @@ class CornerQuickTriggerService : Service() {
     private var rightHotspotParams: WindowManager.LayoutParams? = null
     private var leftHotspotView: CornerHotspotView? = null
     private var leftHotspotParams: WindowManager.LayoutParams? = null
+    private val drawerOverlay by lazy { EdgeSwipeAppDrawerOverlay(this, wm) }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "onestep-corner-trigger").apply { isDaemon = true }
+    }
+    private val appLoadExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "onestep-corner-apps").apply { isDaemon = true }
     }
     private val shellPortLock = Any()
 
     @Volatile
     private var persistentShellPort: ShellPort? = null
+
+    @Volatile
+    private var cachedShizukuReady: Boolean = true
+
+    private var shizukuBinderSubscription: AutoCloseable? = null
+    private var packageChangeReceiver: BroadcastReceiver? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -173,22 +190,42 @@ class CornerQuickTriggerService : Service() {
             stopSelf()
             return
         }
+        registerPackageChangeReceiver()
+        shizukuBinderSubscription = ShizukuGate.registerBinderLifecycleListener {
+            refreshShizukuVisualStatus()
+            if (cachedShizukuReady) {
+                syncDesktopInterceptConfigAsync()
+                warmUpMode2AppsAsync(forceRefresh = true)
+            }
+        }
+        ShellPort.globalDesktopInterceptListener = { pkg, act, userId, _ ->
+            handleDesktopWhitelistLaunched(pkg, act, userId)
+        }
+        refreshShizukuVisualStatus()
         warmUpShellAsync()
+        syncDesktopInterceptConfigAsync()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_TRIGGER) {
             ShellSettings.setOneStepCornerTriggerEnabled(this, false)
+            if (ShellSettings.oneStepWorkspaceMode(this) == OneStepWorkspaceMode.PROGRESSIVE_TILING) {
+                ShellSettings.setOneStepWorkspaceMode(this, OneStepWorkspaceMode.CLASSIC_WORKBENCH)
+            }
             stopSelf()
             return START_NOT_STICKY
         }
-        if (!ShellSettings.oneStepCornerTriggerEnabled(this) || !Settings.canDrawOverlays(this)) {
+        val mode2Active = ShellSettings.oneStepWorkspaceMode(this) == OneStepWorkspaceMode.PROGRESSIVE_TILING
+        if ((!mode2Active && !ShellSettings.oneStepCornerTriggerEnabled(this)) || !Settings.canDrawOverlays(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
+        refreshShizukuVisualStatus()
         rebuildHotspots()
         updateHotspotVisibility()
         warmUpShellAsync()
+        syncDesktopInterceptConfigAsync()
+        warmUpMode2AppsAsync(forceRefresh = false)
         return START_STICKY
     }
 
@@ -202,14 +239,136 @@ class CornerQuickTriggerService : Service() {
         if (activeInstance?.get() === this) {
             activeInstance = null
         }
+        unregisterPackageChangeReceiver()
+        runCatching { shizukuBinderSubscription?.close() }
+        shizukuBinderSubscription = null
+        ShellPort.globalDesktopInterceptListener = null
+        ShellPort.syncDesktopInterceptPackages(emptySet())
         mainHandler.removeCallbacksAndMessages(null)
+        drawerOverlay.dismiss()
         removeHotspots()
         bgExecutor.shutdownNow()
+        appLoadExecutor.shutdownNow()
         synchronized(shellPortLock) {
             persistentShellPort?.close()
             persistentShellPort = null
         }
         super.onDestroy()
+    }
+
+    private fun registerPackageChangeReceiver() {
+        if (packageChangeReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val pkg = intent?.data?.schemeSpecificPart
+                if (!pkg.isNullOrBlank()) {
+                    com.qingke.desk.shell.AppIconCache.invalidatePackage(pkg)
+                }
+                EdgeSwipeAppDrawerOverlay.invalidateCache()
+                warmUpMode2AppsAsync(forceRefresh = true)
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            packageChangeReceiver = receiver
+        }.onFailure {
+            HostLog.w("CornerQuickTriggerService registerPackageChangeReceiver failed: ${it.javaClass.simpleName}")
+        }
+    }
+
+    private fun unregisterPackageChangeReceiver() {
+        val receiver = packageChangeReceiver ?: return
+        packageChangeReceiver = null
+        runCatching { unregisterReceiver(receiver) }
+    }
+
+    private fun buildBlockingShellExec(shell: IHostShell?): ((String) -> String?)? {
+        if (shell == null) return null
+        return { cmd ->
+            val res = runCatching { shell.execBounded(cmd, 120_000) }.getOrNull()
+            if (res != null && res.firstOrNull()?.toIntOrNull() == 0) {
+                res.getOrNull(1)
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun warmUpMode2AppsAsync(forceRefresh: Boolean) {
+        EdgeSwipeAppDrawerOverlay.warmUpAsync(
+            context = this,
+            executor = appLoadExecutor,
+            shellProvider = { buildBlockingShellExec(resolveShellForCornerTrigger()) },
+            forceRefresh = forceRefresh,
+        )
+    }
+
+    private fun refreshShizukuVisualStatus() {
+        val ready = ShizukuGate.status(applicationContext) == ShizukuStatus.READY
+        cachedShizukuReady = ready
+        mainHandler.post {
+            rightHotspotView?.invalidate()
+            leftHotspotView?.invalidate()
+        }
+    }
+
+    private fun syncDesktopInterceptConfigAsync() {
+        runCatching {
+            bgExecutor.execute {
+                val mode2Active = ShellSettings.oneStepWorkspaceMode(applicationContext) == OneStepWorkspaceMode.PROGRESSIVE_TILING
+                val enabled = mode2Active && ShellSettings.oneStepMode2DesktopInterceptEnabled(applicationContext)
+                if (!enabled) {
+                    ShellPort.syncDesktopInterceptPackages(emptySet())
+                    return@execute
+                }
+                val nativeDirect = ShellSettings.oneStepNativeDirectApps(applicationContext).toSet()
+                val whitelist = ShellSettings.oneStepMode2DesktopInterceptWhitelist(applicationContext)
+                    .map { it.trim().substringBefore('@') }
+                    .filter { it.isNotEmpty() && it !in nativeDirect && it != packageName }
+                    .toSet()
+                if (whitelist.isEmpty()) {
+                    ShellPort.syncDesktopInterceptPackages(emptySet())
+                    return@execute
+                }
+                // 确保 Shell 进程已连接并注册了 ITaskStackListener
+                resolveShellForCornerTrigger()
+                ShellPort.syncDesktopInterceptPackages(whitelist)
+            }
+        }
+    }
+
+    private fun handleDesktopWhitelistLaunched(pkg: String, rawAct: String, userId: Int) {
+        if (isHostForeground) return
+        if (ShellSettings.oneStepWorkspaceMode(applicationContext) != OneStepWorkspaceMode.PROGRESSIVE_TILING) return
+        if (!ShellSettings.oneStepMode2DesktopInterceptEnabled(applicationContext)) return
+        val nativeDirect = ShellSettings.oneStepNativeDirectApps(applicationContext).toSet()
+        val appKey = if (userId == 0) pkg else "$pkg@$userId"
+        if (pkg in nativeDirect || appKey in nativeDirect) return
+        val whitelist = ShellSettings.oneStepMode2DesktopInterceptWhitelist(applicationContext).toSet()
+        if (pkg !in whitelist && appKey !in whitelist) return
+
+        val resolvedAct = rawAct.ifBlank {
+            packageManager.getLaunchIntentForPackage(pkg)?.component?.className.orEmpty()
+        }
+        if (resolvedAct.isBlank()) return
+        val label = resolveAppDisplayLabel(pkg, userId)
+        HostLog.i("CornerQuickTriggerService desktop whitelist intercepted $pkg@u$userId -> Mode 2")
+        dispatchMode2CommandToMain(
+            Mode2LaunchCommand.OpenSingle(
+                packageName = pkg,
+                activityName = resolvedAct,
+                userId = userId,
+                label = label,
+                adoptFromDefaultDisplay = true,
+            ),
+        )
     }
 
     private fun promoteToForeground(): Boolean {
@@ -221,7 +380,7 @@ class CornerQuickTriggerService : Service() {
                     "一步侧边快捷呼出",
                     NotificationManager.IMPORTANCE_MIN,
                 ).apply {
-                    description = "在屏幕侧边提供浮条向内滑动快速进入 One Step"
+                    description = "在屏幕侧边小白条上下滑动呼出全局索引，长按可上下调位置"
                     setShowBadge(false)
                 },
             )
@@ -250,7 +409,7 @@ class CornerQuickTriggerService : Service() {
         )
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("One Step 侧边呼出已开启")
-            .setContentText("从屏幕边缘浮条向内滑动呼出，长按浮条可上下调位置")
+            .setContentText("在屏幕侧边小白条上下滑动呼出全局索引，长按可上下调位置")
             .setSmallIcon(HostingR.drawable.ic_stat_onestep)
             .setContentIntent(contentPendingIntent)
             .addAction(0, "关闭侧边呼出", stopPendingIntent)
@@ -378,9 +537,22 @@ class CornerQuickTriggerService : Service() {
         val view = CornerHotspotView(
             context = this,
             isRightCorner = isRightCorner,
+            isMode2Provider = {
+                ShellSettings.oneStepWorkspaceMode(this) == OneStepWorkspaceMode.PROGRESSIVE_TILING
+            },
+            isShizukuReadyProvider = { cachedShizukuReady },
             onDraggingY = { newY -> updateHotspotY(isRightCorner, newY, persist = false) },
             onCommitY = { newY -> updateHotspotY(isRightCorner, newY, persist = true) },
-            onTriggered = { launchOneStepFromCorner() },
+            onTriggered = { launchOneStepFromCorner(isRightCorner = isRightCorner) },
+            onVerticalScrubStart = { rawX, rawY ->
+                startMode2GlobalIndexScrub(isRightCorner = isRightCorner, rawX = rawX, rawY = rawY)
+            },
+            onVerticalScrubMove = { rawX, rawY ->
+                drawerOverlay.onExternalScrubMove(rawX, rawY)
+            },
+            onVerticalScrubEnd = { cancelled ->
+                drawerOverlay.onExternalScrubEnd(cancelled)
+            },
         )
         return runCatching {
             wm.addView(view, params)
@@ -411,6 +583,9 @@ class CornerQuickTriggerService : Service() {
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val shouldHide = isHostForeground || (pauseLandscape && isLandscape)
         val vis = if (shouldHide) View.GONE else View.VISIBLE
+        if (shouldHide) {
+            drawerOverlay.dismiss()
+        }
         rightHotspotView?.visibility = vis
         leftHotspotView?.visibility = vis
     }
@@ -426,12 +601,15 @@ class CornerQuickTriggerService : Service() {
                 if (ShellPort.getActiveShell() != null) return@execute
                 if (ShizukuGate.status(applicationContext) != ShizukuStatus.READY) return@execute
                 val port = getOrCreatePersistentPort()
-                runCatching {
+                val ok = runCatching {
                     runBlocking {
                         withTimeoutOrNull(3500L) {
                             port.execBounded("echo ok", 256).isSuccess
                         }
                     }
+                }.getOrNull() == true
+                if (ok && EdgeSwipeAppDrawerOverlay.needsRefresh(hasShellNow = true)) {
+                    warmUpMode2AppsAsync(forceRefresh = true)
                 }
             }
         }
@@ -453,7 +631,11 @@ class CornerQuickTriggerService : Service() {
         return if (probeOk) ShellPort.getActiveShell() else ShellPort.getActiveShell()
     }
 
-    private fun launchOneStepFromCorner() {
+    private fun launchOneStepFromCorner(isRightCorner: Boolean = true) {
+        if (ShellSettings.oneStepWorkspaceMode(this) == OneStepWorkspaceMode.PROGRESSIVE_TILING) {
+            openMode2DrawerOverlay(isRightCorner = isRightCorner)
+            return
+        }
         val captureEnabled = ShellSettings.oneStepCornerTriggerCaptureApp(this)
         bgExecutor.execute {
             val shell = resolveShellForCornerTrigger()
@@ -517,14 +699,301 @@ class CornerQuickTriggerService : Service() {
         }
     }
 
+    private fun startMode2GlobalIndexScrub(isRightCorner: Boolean, rawX: Float, rawY: Float): Boolean {
+        if (isHostForeground || !Settings.canDrawOverlays(this)) return false
+        val apps = EdgeSwipeAppDrawerOverlay.peekCachedAllAlphabetApps()
+            ?: EdgeSwipeAppDrawerOverlay.loadAllAlphabetApps(this)
+        if (apps.isEmpty()) return false
+
+        val probeLatch = CountDownLatch(1)
+        val probeResultRef = AtomicReference<Pair<CapturedNativeTask?, Boolean>>(null to false)
+        val suspendedLabels = Mode2LaunchBridge.suspendedSessionLabels.value
+        val shizukuReadyNow = ShizukuGate.status(applicationContext) == ShizukuStatus.READY
+        cachedShizukuReady = shizukuReadyNow
+
+        val shown = drawerOverlay.showForExternalScrub(
+            isRightEdge = isRightCorner,
+            initialRawX = rawX,
+            initialRawY = rawY,
+            allApps = apps,
+            suspendedSessionLabels = suspendedLabels,
+            shizukuReady = shizukuReadyNow,
+            onPickApp = { pickedApp, wantPair ->
+                if (!shizukuReadyNow) {
+                    // 托管通道断开时优雅降级：直接以系统原生全屏打开目标应用，绝不报错或假死
+                    ShellSettings.recordOneStepMode2RecentApp(this, pickedApp.appKey)
+                    com.qingke.desk.shell.launchOnNativeDisplay(
+                        this,
+                        com.qingke.desk.hosting.HostTarget(
+                            packageName = pickedApp.packageName,
+                            activityName = pickedApp.activityName,
+                            label = pickedApp.label,
+                            userId = pickedApp.userId,
+                        ),
+                    )
+                    mainHandler.post {
+                        Toast.makeText(
+                            applicationContext,
+                            "托管通道未连接，已使用原生屏打开「${pickedApp.label}」",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    return@showForExternalScrub
+                }
+                bgExecutor.execute {
+                    runCatching { probeLatch.await(160L, TimeUnit.MILLISECONDS) }
+                    val (nativeTask, blocked) = probeResultRef.get()
+                    val cmd = if (wantPair && nativeTask != null && !blocked && pickedApp.appKey != nativeTask.appKey) {
+                        Mode2LaunchCommand.SplitNativePair(
+                            nativeTask = nativeTask,
+                            addedPackage = pickedApp.packageName,
+                            addedActivity = pickedApp.activityName,
+                            addedUserId = pickedApp.userId,
+                            addedLabel = pickedApp.label,
+                        )
+                    } else {
+                        Mode2LaunchCommand.OpenSingle(
+                            packageName = pickedApp.packageName,
+                            activityName = pickedApp.activityName,
+                            userId = pickedApp.userId,
+                            label = pickedApp.label,
+                            adoptFromDefaultDisplay = false,
+                        )
+                    }
+                    dispatchMode2CommandToMain(cmd)
+                }
+            },
+            onCommand = { cmd -> dispatchMode2CommandToMain(cmd) },
+        )
+        if (!shown) return false
+        if (!shizukuReadyNow) {
+            probeLatch.countDown()
+            if (EdgeSwipeAppDrawerOverlay.needsRefresh(hasShellNow = false)) {
+                runCatching {
+                    appLoadExecutor.execute {
+                        val freshApps = EdgeSwipeAppDrawerOverlay.loadAllAlphabetApps(
+                            context = this,
+                            shellExec = null,
+                            forceRefresh = true,
+                        )
+                        if (freshApps.isNotEmpty()) {
+                            mainHandler.post {
+                                if (drawerOverlay.isShowing) {
+                                    drawerOverlay.updateApps(freshApps)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true
+        }
+
+        bgExecutor.execute {
+            var resolvedShell: IHostShell? = null
+            try {
+                val shell = resolveShellForCornerTrigger()
+                resolvedShell = shell
+                val nativeTask = detectForegroundNativeTask(shell)
+                val nativeDirectSet = ShellSettings.oneStepNativeDirectApps(this).toSet()
+                val blocked = nativeTask != null &&
+                    (nativeTask.packageName in nativeDirectSet || nativeTask.appKey in nativeDirectSet)
+                probeResultRef.set(nativeTask to blocked)
+                mainHandler.post {
+                    if (drawerOverlay.isShowing) {
+                        drawerOverlay.updateForegroundContext(nativeTask, blocked)
+                    }
+                }
+            } finally {
+                probeLatch.countDown()
+            }
+            val shellForApps = resolvedShell
+            if (EdgeSwipeAppDrawerOverlay.needsRefresh(hasShellNow = shellForApps != null)) {
+                runCatching {
+                    appLoadExecutor.execute {
+                        val freshApps = EdgeSwipeAppDrawerOverlay.loadAllAlphabetApps(
+                            context = this,
+                            shellExec = buildBlockingShellExec(shellForApps),
+                            forceRefresh = true,
+                        )
+                        if (freshApps.isNotEmpty()) {
+                            mainHandler.post {
+                                if (drawerOverlay.isShowing) {
+                                    drawerOverlay.updateApps(freshApps)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    private fun openMode2DrawerOverlay(isRightCorner: Boolean) {
+        val screenW = resources.displayMetrics.widthPixels.toFloat()
+        val screenH = resources.displayMetrics.heightPixels.toFloat()
+        val yRatio = ShellSettings.oneStepCornerTriggerYRatio(this)
+        startMode2GlobalIndexScrub(
+            isRightCorner = isRightCorner,
+            rawX = if (isRightCorner) screenW - 4f else 4f,
+            rawY = screenH * yRatio,
+        )
+    }
+
+    private fun detectForegroundNativeTask(shell: IHostShell?): CapturedNativeTask? {
+        if (shell == null) return null
+        val fastTop = runCatching { shell.getTopDefaultDisplayTask() }.getOrNull()
+        if (fastTop != null && fastTop.size >= 5) {
+            val pkg = fastTop[0].trim()
+            val act = fastTop[1].trim()
+            val userId = fastTop[2].toIntOrNull() ?: 0
+            val isHome = fastTop[4].equals("true", ignoreCase = true)
+            if (isHome || pkg.isEmpty() || pkg == packageName || pkg == "com.android.systemui" ||
+                pkg.contains("launcher", ignoreCase = true)
+            ) {
+                return null
+            }
+            val resolvedAct = act.ifEmpty {
+                packageManager.getLaunchIntentForPackage(pkg)?.component?.className.orEmpty()
+            }
+            if (resolvedAct.isEmpty()) return null
+            val label = resolveAppDisplayLabel(pkg, userId)
+            return CapturedNativeTask(
+                packageName = pkg,
+                activityName = resolvedAct,
+                userId = userId,
+                label = label,
+            )
+        }
+
+        // 兜底：当反射 getTasks 不可用时回退至 dumpsys 解析
+        val res = runCatching {
+            shell.execBounded(
+                "dumpsys activity activities | grep -E 'Display #|topResumedActivity|mResumedActivity|ResumedActivity:|mFocusedApp'",
+                120_000,
+            )
+        }.getOrNull()
+        val parsed = parseForegroundComponentFromDumpsys(res?.getOrNull(1).orEmpty()) ?: return null
+        if (parsed.first == packageName ||
+            parsed.first == "com.android.systemui" ||
+            parsed.first.contains("launcher", ignoreCase = true)
+        ) {
+            return null
+        }
+        return CapturedNativeTask(
+            packageName = parsed.first,
+            activityName = parsed.second,
+            userId = 0,
+            label = resolveAppDisplayLabel(parsed.first, 0),
+        )
+    }
+
+    private fun resolveAppDisplayLabel(packageName: String, userId: Int): String {
+        val base = runCatching {
+            val ai = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getApplicationInfo(packageName, 0)
+            }
+            packageManager.getApplicationLabel(ai).toString().trim()
+        }.getOrNull().orEmpty().ifEmpty { packageName.substringAfterLast('.') }
+        return if (userId != 0) "$base (双开)" else base
+    }
+
+    private fun dispatchMode2CommandToMain(command: Mode2LaunchCommand) {
+        // 单应用启动且后台无挂起多窗会话时，直接原生全屏启动，零中转零虚拟屏壳
+        if (command is Mode2LaunchCommand.OpenSingle &&
+            !command.adoptFromDefaultDisplay &&
+            Mode2LaunchBridge.suspendedSessionLabels.value.isEmpty()
+        ) {
+            ShellSettings.recordOneStepMode2RecentApp(
+                this,
+                if (command.userId == 0) command.packageName else "${command.packageName}@${command.userId}",
+            )
+            // 隐藏双开分身（如 ColorOS / 小米 userId=999）不在 UserManager.userProfiles 中，需通过 Shell 指定 --user 启动
+            if (command.userId != 0 && com.qingke.desk.shell.findUserHandle(this, command.userId) == null) {
+                bgExecutor.execute {
+                    val shell = resolveShellForCornerTrigger()
+                    val componentArg = ShellCommandSecurity.shellSingleQuote("${command.packageName}/${command.activityName}")
+                    val startedByShell = if (shell != null) {
+                        val res = runCatching {
+                            shell.exec("/system/bin/am start --user ${command.userId} -n $componentArg")
+                        }.getOrNull()
+                        res?.firstOrNull()?.toIntOrNull() == 0
+                    } else {
+                        false
+                    }
+                    if (!startedByShell) {
+                        com.qingke.desk.shell.launchOnNativeDisplay(
+                            this,
+                            com.qingke.desk.hosting.HostTarget(
+                                packageName = command.packageName,
+                                activityName = command.activityName,
+                                label = command.label,
+                                userId = command.userId,
+                            ),
+                        )
+                    }
+                }
+                return
+            }
+            com.qingke.desk.shell.launchOnNativeDisplay(
+                this,
+                com.qingke.desk.hosting.HostTarget(
+                    packageName = command.packageName,
+                    activityName = command.activityName,
+                    label = command.label,
+                    userId = command.userId,
+                ),
+            )
+            return
+        }
+        bgExecutor.execute {
+            val nonce = Mode2LaunchBridge.issue(command) ?: return@execute
+            val shell = resolveShellForCornerTrigger()
+            // 原生应用一步切入双窗前，若主屏软键盘正弹起则主动安全收起，避免键盘卡在分屏转场中间
+            if (command is Mode2LaunchCommand.SplitNativePair && shell != null) {
+                runCatching { shell.hideDefaultDisplayIme() }
+            }
+            var launchedViaShell = false
+            if (shell != null) {
+                val extraArgs = " --es ${Mode2LaunchBridge.EXTRA_MODE2_NONCE} ${ShellCommandSecurity.shellSingleQuote(nonce)}"
+                val componentArg = ShellCommandSecurity.shellSingleQuote("$packageName/${MainActivity::class.java.name}")
+                val res = runCatching {
+                    shell.exec("/system/bin/am start -f 0x30020000$extraArgs -n $componentArg")
+                }.getOrNull()
+                launchedViaShell = res?.firstOrNull()?.toIntOrNull() == 0
+            }
+            if (!launchedViaShell) {
+                val intent = Intent(this, MainActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                    )
+                    putExtra(Mode2LaunchBridge.EXTRA_MODE2_NONCE, nonce)
+                }
+                runCatching { startActivity(intent) }
+                    .onFailure { HostLog.w("CornerQuickTriggerService dispatchMode2Command failed: ${it.message}") }
+            }
+        }
+    }
+
     private class CornerHotspotView(
         context: Context,
         private val isRightCorner: Boolean,
+        private val isMode2Provider: () -> Boolean,
+        private val isShizukuReadyProvider: () -> Boolean,
         private val onDraggingY: (Int) -> Unit,
         private val onCommitY: (Int) -> Unit,
         private val onTriggered: () -> Unit,
+        private val onVerticalScrubStart: (rawX: Float, rawY: Float) -> Boolean,
+        private val onVerticalScrubMove: (rawX: Float, rawY: Float) -> Unit,
+        private val onVerticalScrubEnd: (cancelled: Boolean) -> Unit,
     ) : View(context) {
-        private enum class DragMode { IDLE, PENDING, SWIPING, REPOSITIONING }
+        private enum class DragMode { IDLE, PENDING, SWIPING, SCRUBBING_INDEX, REPOSITIONING, IGNORED }
 
         private var mode = DragMode.IDLE
         private var downRawX = 0f
@@ -534,6 +1003,7 @@ class CornerQuickTriggerService : Service() {
         private var activeProgress = 0f
         private val density = resources.displayMetrics.density
         private val minDistancePx = 32f * density
+        private val minVerticalTriggerPx = 14f * density
         private val cancelDistancePx = 18f * density
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         private val capsuleRect = RectF()
@@ -544,8 +1014,8 @@ class CornerQuickTriggerService : Service() {
         }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 0.8f * density
-            color = Color.argb(95, 15, 23, 42)
+            strokeWidth = 0.7f * density
+            color = Color.argb(30, 15, 23, 42)
         }
 
         init {
@@ -609,12 +1079,36 @@ class CornerQuickTriggerService : Service() {
                     val dy = event.rawY - downRawY
                     if (mode == DragMode.PENDING && hypot(dx, dy) > touchSlop) {
                         removeCallbacks(longPressRunnable)
-                        mode = DragMode.SWIPING
+                        if (isMode2Provider()) {
+                            // 模式二：在小白条处上下滑动直接 0ms 触发全局 A–Z 索引并单指连贯跟手
+                            if (abs(dy) >= minVerticalTriggerPx && abs(dy) >= abs(dx) * 1.05f) {
+                                val started = onVerticalScrubStart(event.rawX, event.rawY)
+                                if (started) {
+                                    mode = DragMode.SCRUBBING_INDEX
+                                    val tick = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                        HapticFeedbackConstants.TEXT_HANDLE_MOVE
+                                    } else {
+                                        HapticFeedbackConstants.KEYBOARD_TAP
+                                    }
+                                    performHapticFeedback(tick)
+                                    invalidate()
+                                } else {
+                                    mode = DragMode.IGNORED
+                                }
+                            } else if (abs(dx) > minDistancePx && abs(dx) > abs(dy) * 1.35f) {
+                                mode = DragMode.IGNORED
+                            }
+                        } else {
+                            mode = DragMode.SWIPING
+                        }
                     }
                     when (mode) {
                         DragMode.REPOSITIONING -> {
                             onDraggingY((downWindowY + dy).toInt())
                             invalidate()
+                        }
+                        DragMode.SCRUBBING_INDEX -> {
+                            onVerticalScrubMove(event.rawX, event.rawY)
                         }
                         DragMode.SWIPING -> {
                             val inwardX = if (isRightCorner) -dx else dx
@@ -636,6 +1130,10 @@ class CornerQuickTriggerService : Service() {
                     removeCallbacks(longPressRunnable)
                     when (mode) {
                         DragMode.REPOSITIONING -> onCommitY((downWindowY + (event.rawY - downRawY)).toInt())
+                        DragMode.SCRUBBING_INDEX -> {
+                            performClick()
+                            onVerticalScrubEnd(false)
+                        }
                         DragMode.SWIPING -> if (readyToTrigger) {
                             performClick()
                             onTriggered()
@@ -650,8 +1148,12 @@ class CornerQuickTriggerService : Service() {
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     removeCallbacks(longPressRunnable)
-                    if (mode == DragMode.REPOSITIONING) {
-                        onCommitY((layoutParams as? WindowManager.LayoutParams)?.y ?: downWindowY)
+                    when (mode) {
+                        DragMode.REPOSITIONING -> {
+                            onCommitY((layoutParams as? WindowManager.LayoutParams)?.y ?: downWindowY)
+                        }
+                        DragMode.SCRUBBING_INDEX -> onVerticalScrubEnd(true)
+                        else -> Unit
                     }
                     mode = DragMode.IDLE
                     activeProgress = 0f
@@ -669,32 +1171,43 @@ class CornerQuickTriggerService : Service() {
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
+            if (mode == DragMode.SCRUBBING_INDEX) return
             val barWidth: Float
             val barHeight: Float
             val edgeMargin: Float
             when (mode) {
                 DragMode.REPOSITIONING -> {
-                    barWidth = 5f * density
-                    barHeight = 72f * density
+                    barWidth = 4.5f * density
+                    barHeight = 68f * density
                     edgeMargin = 3f * density
-                    fillPaint.color = Color.argb(235, 251, 191, 36)
+                    fillPaint.color = Color.argb(215, 251, 191, 36)
                 }
                 DragMode.SWIPING -> {
                     val p = activeProgress.coerceIn(0f, 1f)
-                    barWidth = (4f + 4f * p) * density
-                    barHeight = if (readyToTrigger) 64f * density else (48f + 12f * p) * density
-                    edgeMargin = (2f + 7f * p) * density
+                    barWidth = (3.5f + 3.5f * p) * density
+                    barHeight = if (readyToTrigger) 60f * density else (44f + 10f * p) * density
+                    edgeMargin = (2f + 6f * p) * density
                     fillPaint.color = if (readyToTrigger) {
-                        Color.argb(245, 59, 130, 246)
+                        Color.argb(225, 59, 130, 246)
                     } else {
-                        Color.argb(200, 96, 165, 250)
+                        Color.argb(170, 96, 165, 250)
                     }
                 }
                 else -> {
-                    barWidth = 3.5f * density
-                    barHeight = 46f * density
+                    barWidth = 3f * density
+                    barHeight = 44f * density
                     edgeMargin = 2f * density
-                    fillPaint.color = Color.argb(130, 226, 232, 240)
+                    val disconnectedWarn = isMode2Provider() && !isShizukuReadyProvider()
+                    fillPaint.color = if (disconnectedWarn) {
+                        Color.argb(145, 245, 158, 11)
+                    } else {
+                        Color.argb(56, 255, 255, 255)
+                    }
+                    strokePaint.color = if (disconnectedWarn) {
+                        Color.argb(200, 251, 191, 36)
+                    } else {
+                        Color.argb(30, 15, 23, 42)
+                    }
                 }
             }
 
@@ -728,13 +1241,42 @@ class CornerQuickTriggerService : Service() {
         fun setHostForeground(foreground: Boolean) {
             isHostForeground = foreground
             activeInstance?.get()?.let { svc ->
-                svc.mainHandler.post { svc.updateHotspotVisibility() }
+                svc.mainHandler.post {
+                    svc.refreshShizukuVisualStatus()
+                    svc.updateHotspotVisibility()
+                }
+            }
+        }
+
+        fun syncDesktopIntercept(context: Context) {
+            val svc = activeInstance?.get()
+            if (svc != null) {
+                svc.syncDesktopInterceptConfigAsync()
+            } else {
+                val appCtx = context.applicationContext
+                val mode2Active = ShellSettings.oneStepWorkspaceMode(appCtx) == OneStepWorkspaceMode.PROGRESSIVE_TILING
+                val enabled = mode2Active && ShellSettings.oneStepMode2DesktopInterceptEnabled(appCtx)
+                if (!enabled) {
+                    ShellPort.syncDesktopInterceptPackages(emptySet())
+                }
+            }
+        }
+
+        fun syncHotspotYRatio(context: Context, ratio: Float) {
+            ShellSettings.setOneStepCornerTriggerYRatio(context.applicationContext, ratio)
+            activeInstance?.get()?.let { svc ->
+                svc.mainHandler.post {
+                    val h = svc.rightHotspotParams?.height ?: svc.leftHotspotParams?.height ?: return@post
+                    val nextY = svc.resolveInitialHotspotY(h)
+                    svc.updateHotspotY(isRightCorner = true, rawY = nextY, persist = false)
+                }
             }
         }
 
         fun sync(context: Context) {
             val appCtx = context.applicationContext
-            val enabled = ShellSettings.oneStepCornerTriggerEnabled(appCtx)
+            val mode2Active = ShellSettings.oneStepWorkspaceMode(appCtx) == OneStepWorkspaceMode.PROGRESSIVE_TILING
+            val enabled = mode2Active || ShellSettings.oneStepCornerTriggerEnabled(appCtx)
             val hasOverlay = Settings.canDrawOverlays(appCtx)
             val intent = Intent(appCtx, CornerQuickTriggerService::class.java)
             if (enabled && hasOverlay) {

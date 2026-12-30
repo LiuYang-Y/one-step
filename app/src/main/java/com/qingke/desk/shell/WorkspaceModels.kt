@@ -10,6 +10,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.UserHandle
 import android.os.UserManager
@@ -25,8 +27,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.createBitmap
 import com.qingke.desk.hosting.HostLog
 import com.qingke.desk.hosting.HostTarget
+import com.qingke.desk.hosting.ShellCommandSecurity
 import com.qingke.desk.hosting.SlotOrientationRequest
-import com.qingke.desk.hosting.ui.SlotRenderMode
+import com.qingke.desk.hosting.VdHostController
 import java.lang.reflect.Method
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -178,7 +181,7 @@ internal object AppIconCache {
         }
     }
 
-    private fun drawCloneBadge(canvas: AndroidCanvas, sizePx: Int) {
+    internal fun drawCloneBadge(canvas: AndroidCanvas, sizePx: Int) {
         val r = sizePx * 0.19f
         val cx = sizePx - r - sizePx * 0.04f
         val cy = sizePx - r - sizePx * 0.04f
@@ -229,9 +232,50 @@ internal fun extractUserIdFromHandle(handle: UserHandle): Int {
     return 0
 }
 
-private fun findUserHandle(context: Context, userId: Int): UserHandle? {
+internal fun findUserHandle(context: Context, userId: Int): UserHandle? {
     val um = context.getSystemService(UserManager::class.java) ?: return null
     return um.userProfiles.firstOrNull { extractUserIdFromHandle(it) == userId }
+}
+
+/** 为隐藏分身应用（如 ColorOS / 小米 userId=999）合成带右下角橙色「2」角标的 Drawable。 */
+internal fun createBadgedCloneDrawable(
+    context: Context,
+    baseDrawable: Drawable?,
+    sizePx: Int = 108,
+): Drawable? {
+    if (baseDrawable == null) return null
+    return runCatching {
+        val bitmap = createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = AndroidCanvas(bitmap)
+        baseDrawable.setBounds(0, 0, sizePx, sizePx)
+        baseDrawable.draw(canvas)
+        AppIconCache.drawCloneBadge(canvas, sizePx)
+        BitmapDrawable(context.resources, bitmap)
+    }.getOrDefault(baseDrawable)
+}
+
+/** 按隐私应用隐藏名单过滤（精确按 `appKey` 匹配，支持主应用与分身独立隐藏）。 */
+internal fun filterVisibleApps(
+    apps: List<InstalledLauncherApp>,
+    hiddenAppKeys: Set<String>,
+): List<InstalledLauncherApp> {
+    if (hiddenAppKeys.isEmpty()) return apps
+    return apps.filterNot { it.appKey in hiddenAppKeys }
+}
+
+/** 按置顶优先列表重排应用（兼容 `appKey` 与 `packageName`）。 */
+internal fun sortAppsWithPinnedFirst(
+    apps: List<InstalledLauncherApp>,
+    pinnedKeys: List<String>,
+): List<InstalledLauncherApp> {
+    if (pinnedKeys.isEmpty()) return apps
+    val pinRank = pinnedKeys.withIndex().associate { it.value to it.index }
+    return apps.sortedWith(
+        compareBy<InstalledLauncherApp> { pinRank[it.appKey] ?: pinRank[it.packageName] ?: Int.MAX_VALUE }
+            .thenByDescending { it.categoryScore }
+            .thenBy { it.label }
+            .thenBy { it.userId },
+    )
 }
 
 @Composable
@@ -251,6 +295,43 @@ internal fun rememberAppIcon(
         value = cached ?: AppIconCache.load(context, packageName, activityName, userId)
     }
     return icon
+}
+
+/**
+ * 构造通过 Shell 在原生物理屏（Display #0）启动指定用户（含隐藏分身 userId=999）应用的安全命令。
+ */
+internal fun buildShellStartUserAppCommand(target: HostTarget): String? {
+    if (target.userId < 0) return null
+    if (!ShellCommandSecurity.isValidPackageName(target.packageName) ||
+        !ShellCommandSecurity.isValidActivityName(target.activityName)
+    ) {
+        return null
+    }
+    val componentArg = ShellCommandSecurity.shellSingleQuote("${target.packageName}/${target.activityName}")
+    return "/system/bin/am start --user ${target.userId} -n $componentArg"
+}
+
+/**
+ * 支持隐藏分身（如 ColorOS / 小米 userId=999）的原生主屏启动：
+ * - 普通主应用与公开多用户 Profile 直接同步走 [launchOnNativeDisplay]；
+ * - 隐藏双开分身（`findUserHandle == null`）在托管 Shell 可用时通过 `am start --user <uid>` 精准拉起分身，
+ *   避免误打开主账号应用。
+ */
+internal suspend fun launchOnNativeDisplayWithShellFallback(
+    context: Context,
+    target: HostTarget,
+    vdController: VdHostController?,
+): Boolean {
+    if (target.userId != 0 && findUserHandle(context, target.userId) == null) {
+        val cmd = buildShellStartUserAppCommand(target)
+        if (cmd != null && vdController?.isShellReady() == true) {
+            val res = runCatching { vdController.execShellBounded(cmd) }.getOrNull()
+            if (res?.isSuccess == true) {
+                return true
+            }
+        }
+    }
+    return launchOnNativeDisplay(context, target)
 }
 
 /**
@@ -480,7 +561,9 @@ internal suspend fun loadInstalledApps(
 
         // 阶段 C：通过 Shell 探测系统隐藏的双开用户（如 ColorOS / 小米 userId=999），并发限流解析入口 Activity
         if (shellExec != null) {
-            val usersOut = runCatching { shellExec("pm list users") }.getOrNull().orEmpty()
+            val usersOut = runCatching { shellExec("pm list users") }.getOrNull().orEmpty().ifBlank {
+                runCatching { shellExec("cmd user list") }.getOrNull().orEmpty()
+            }
             val hiddenUserIds = parseSecondaryUserIds(usersOut).filter { it !in probedProfileUserIds }
             val multiple = (probedProfileUserIds.size + hiddenUserIds.size) > 1
             val resolveLimiter = Semaphore(4)
@@ -492,13 +575,26 @@ internal suspend fun loadInstalledApps(
                         async {
                             val primary = primaryByPackage[pkg]
                             val act = primary?.activityName ?: resolveLimiter.withPermit {
-                                val resolvedOut = runCatching {
-                                    val qPkg = com.qingke.desk.hosting.ShellCommandSecurity.shellSingleQuote(pkg)
-                                    shellExec("cmd package resolve-activity --user $uid --brief $qPkg")
+                                val qPkg = com.qingke.desk.hosting.ShellCommandSecurity.shellSingleQuote(pkg)
+                                val launcherResolved = runCatching {
+                                    shellExec("cmd package resolve-activity --user $uid --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $qPkg")
                                 }.getOrNull().orEmpty()
-                                parseResolvedActivity(resolvedOut, pkg)
+                                parseResolvedActivity(launcherResolved, pkg) ?: run {
+                                    val fallbackResolved = runCatching {
+                                        shellExec("cmd package resolve-activity --user $uid --brief $qPkg")
+                                    }.getOrNull().orEmpty()
+                                    parseResolvedActivity(fallbackResolved, pkg)
+                                }
                             } ?: return@async null
-                            val baseLabel = primary?.label ?: pkg
+                            val baseLabel = primary?.label ?: runCatching {
+                                val ai = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    pm.getApplicationInfo(pkg, 0)
+                                }
+                                pm.getApplicationLabel(ai).toString().trim()
+                            }.getOrNull().orEmpty().ifEmpty { pkg }
                             val cloneLabel = formatCloneAppLabel(baseLabel, uid, multipleCloneUsers = multiple)
                             Triple(pkg, act, cloneLabel)
                         }
@@ -684,6 +780,21 @@ internal fun resolveBackTargetSlotId(
     return activeMain ?: activeSide
 }
 
+/**
+ * 多窗分屏模式下的返回键路由：优先命中最后触摸且仍在当前多窗舞台中活跃的槽位，
+ * 否则回退至舞台中首个活跃分格或兜底槽位。
+ */
+internal fun resolveMultiStageBackTargetSlotId(
+    lastTouchedSlotId: String?,
+    activeStageSlotIds: List<String>,
+    fallbackSlotId: String? = null,
+): String? {
+    if (lastTouchedSlotId != null && lastTouchedSlotId in activeStageSlotIds) {
+        return lastTouchedSlotId
+    }
+    return activeStageSlotIds.firstOrNull() ?: fallbackSlotId
+}
+
 internal const val TOP_SLOT_IDLE_FREEZE_MS = 10_000L
 
 /**
@@ -702,25 +813,6 @@ internal fun shouldFreezeIdleTopSlot(
     if (!autoFreezeEnabled || isPinnedLive || isAlreadyFrozen || !isHostForeground) return false
     if (lastActiveUptimeMs <= 0L || idleThresholdMs <= 0L) return false
     return (nowUptimeMs - lastActiveUptimeMs) >= idleThresholdMs
-}
-
-/**
- * 计算单个槽位当前的渲染引擎：
- * - 兼容模式关闭 SurfaceView、顶部缩略副窗、或窗口处于隐藏/半透明淡入淡出期时一律使用 [SlotRenderMode.TEXTURE_VIEW]（避免 punchHole 打穿壁纸）；
- * - 从 [SlotRenderMode.TEXTURE_VIEW] 切入主舞台/侧窗时，在飞行动画期间及落地稳态窗口期内保持 [SlotRenderMode.TEXTURE_VIEW] 零重建，
- *   完全静止稳态后再升格为 [SlotRenderMode.SURFACE_VIEW] 走 HWC 硬件叠加。
- */
-internal fun resolveSlotRenderMode(
-    useSurfaceViewEngine: Boolean,
-    isTopSlot: Boolean,
-    isVisibleAndOpaque: Boolean = true,
-    isAnimatingOrDragging: Boolean,
-    isSettledInStage: Boolean = true,
-    wasTextureView: Boolean,
-): SlotRenderMode {
-    if (!useSurfaceViewEngine || isTopSlot || !isVisibleAndOpaque) return SlotRenderMode.TEXTURE_VIEW
-    if (wasTextureView && (isAnimatingOrDragging || !isSettledInStage)) return SlotRenderMode.TEXTURE_VIEW
-    return SlotRenderMode.SURFACE_VIEW
 }
 
 @Immutable
@@ -802,6 +894,24 @@ internal fun computeBottomEdgeMedianColor(
     bs.sort(0, valid)
     val mid = valid / 2
     return (0xFF shl 24) or (rs[mid] shl 16) or (gs[mid] shl 8) or bs[mid]
+}
+
+/**
+ * 底部小白条底色自适应退避采样间隔计算：
+ * - 底色刚发生变化或连续稳定不足 3 帧时维持快速响应 [baseDelayMs]；
+ * - 连续稳定后逐级退避至 [maxDelayMs]，显著减少静止阅读/观影时的主线程 GPU 像素读回开销。
+ */
+internal fun computeNextColorSampleDelayMs(
+    colorChanged: Boolean,
+    unchangedStreak: Int,
+    baseDelayMs: Long,
+    maxDelayMs: Long,
+): Long {
+    val safeBase = baseDelayMs.coerceAtLeast(100L)
+    val safeMax = maxDelayMs.coerceAtLeast(safeBase)
+    if (colorChanged || unchangedStreak < 3) return safeBase
+    if (unchangedStreak < 5) return (safeBase * 2L).coerceAtMost(safeMax)
+    return safeMax
 }
 
 internal const val COMPACT_LANDSCAPE_HEIGHT_THRESHOLD_DP = 520f

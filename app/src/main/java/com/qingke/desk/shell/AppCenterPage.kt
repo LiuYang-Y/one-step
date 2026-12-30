@@ -16,6 +16,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.animateDpAsState
@@ -30,6 +34,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -49,6 +54,8 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -81,6 +88,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -91,15 +99,21 @@ import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.qingke.desk.cast.TopCastController
 import com.qingke.desk.core.data.ShellSettings
+import com.qingke.desk.core.data.WorkspaceKeyboardMode
 import com.qingke.desk.core.ui.DeskMotion
 import com.qingke.desk.core.ui.rememberReduceMotionEnabled
 import com.qingke.desk.hosting.DiagnosticCollector
 import com.qingke.desk.hosting.DiagnosticUiContext
+import com.qingke.desk.hosting.HostAnomalyEvent
 import com.qingke.desk.hosting.HostLog
 import com.qingke.desk.hosting.HostState
 import com.qingke.desk.hosting.ShizukuStatus
@@ -109,13 +123,18 @@ import com.qingke.desk.hosting.SlotViewportSpec
 import com.qingke.desk.hosting.VdHostController
 import com.qingke.desk.hosting.computeAdaptiveViewportSpec
 import com.qingke.desk.hosting.computeFullscreenMatchedViewportSpec
+import com.qingke.desk.hosting.computeImeResizedViewportSpec
 import com.qingke.desk.hosting.computeMatchedLandscapeMediaSpec
+import com.qingke.desk.hosting.computeNativePortraitMediaViewportSpec
 import com.qingke.desk.hosting.isGamePackage
 import com.qingke.desk.hosting.isGamePackageAsync
 import com.qingke.desk.hosting.shouldResizeViewportForFullscreen
+import com.qingke.desk.hosting.shouldSkipImeDisplayResize
+import com.qingke.desk.hosting.shouldUseHostAlignedPortraitViewport
 import com.qingke.desk.hosting.ui.OneStepSlotSnapshotRegistry
 import com.qingke.desk.onestep.BuildConfig
 import com.qingke.desk.onestep.CornerQuickTriggerService
+import com.qingke.desk.onestep.EdgeSwipeAppDrawerOverlay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -123,12 +142,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -179,14 +196,20 @@ fun AppCenterPage(
     onWallpaperBackgroundChanged: (Boolean) -> Unit = {},
     onSystemBarsConfigChanged: () -> Unit = {},
     onHostFocusNeedChanged: (Boolean) -> Unit = {},
+    onHostAllowImeTargetChanged: (Boolean) -> Unit = {},
+    onRestartApp: () -> Unit = {},
+    initialOpenSettings: Boolean = false,
+    onOpenModeHub: (() -> Unit)? = null,
+    onSettingsDismissed: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val appContext = context.applicationContext
 
-    // ---- 应用列表与固定排序 ----
+    // ---- 应用列表、隐私隐藏与固定排序 ----
     var rawApps by remember { mutableStateOf<List<InstalledLauncherApp>>(emptyList()) }
     var appRefreshNonce by remember { mutableIntStateOf(0) }
     var pinnedPackages by remember { mutableStateOf(ShellSettings.oneStepPinnedApps(context)) }
+    var hiddenAppKeys by remember { mutableStateOf(ShellSettings.oneStepHiddenApps(context)) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
 
     LaunchedEffect(appRefreshNonce, shizukuStatus) {
@@ -211,6 +234,7 @@ fun AppCenterPage(
                 if (!pkg.isNullOrBlank()) {
                     AppIconCache.invalidatePackage(pkg)
                 }
+                EdgeSwipeAppDrawerOverlay.invalidateCache()
                 appRefreshNonce++
             }
         }
@@ -218,6 +242,7 @@ fun AppCenterPage(
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
             addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
             addDataScheme("package")
         }
         ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -226,18 +251,12 @@ fun AppCenterPage(
         }
     }
 
-    val orderedApps = remember(rawApps, pinnedPackages) {
-        if (pinnedPackages.isEmpty()) {
-            rawApps
-        } else {
-            val pinRank = pinnedPackages.withIndex().associate { it.value to it.index }
-            rawApps.sortedWith(
-                compareBy<InstalledLauncherApp> { pinRank[it.appKey] ?: pinRank[it.packageName] ?: Int.MAX_VALUE }
-                    .thenByDescending { it.categoryScore }
-                    .thenBy { it.label }
-                    .thenBy { it.userId },
-            )
-        }
+    val visibleApps = remember(rawApps, hiddenAppKeys) {
+        filterVisibleApps(rawApps, hiddenAppKeys.toSet())
+    }
+
+    val orderedApps = remember(visibleApps, pinnedPackages) {
+        sortAppsWithPinnedFirst(visibleApps, pinnedPackages)
     }
 
     val filteredApps = remember(orderedApps, searchQuery) {
@@ -261,6 +280,19 @@ fun AppCenterPage(
     }
     var swapInPlace by remember { mutableStateOf(ShellSettings.oneStepSwapInPlace(context)) }
     var autoPromoteLandscape by remember { mutableStateOf(ShellSettings.oneStepAutoPromoteLandscape(context)) }
+    var topCastDlnaEnabled by remember { mutableStateOf(ShellSettings.oneStepTopCastDlnaEnabled(context)) }
+    var topCastIgnoreAudioFocus by remember { mutableStateOf(ShellSettings.oneStepTopCastIgnoreAudioFocus(context)) }
+    val topCastController = remember(appContext) {
+        TopCastController(appContext, initialIgnoreAudioFocus = topCastIgnoreAudioFocus)
+    }
+    val topCastActions = remember(topCastController) { topCastController.toPlayerActions() }
+    val topCastState by topCastController.state.collectAsStateWithLifecycle()
+    DisposableEffect(topCastController) {
+        onDispose { topCastController.destroy() }
+    }
+    LaunchedEffect(topCastIgnoreAudioFocus) {
+        topCastController.setIgnoreAudioFocus(topCastIgnoreAudioFocus)
+    }
     var edgeIndexEnabled by remember { mutableStateOf(ShellSettings.oneStepEdgeIndexEnabled(context)) }
     var edgeIndexSide by remember { mutableStateOf(ShellSettings.oneStepEdgeIndexSide(context)) }
     var edgeIndexActive by remember { mutableStateOf(false) }
@@ -272,7 +304,8 @@ fun AppCenterPage(
     var gestureBarAvoidance by remember { mutableStateOf(ShellSettings.oneStepGestureBarAvoidance(context)) }
     var autoHideThreeButtonNav by remember { mutableStateOf(ShellSettings.oneStepAutoHideThreeButtonNav(context)) }
     var keepStatusBar by remember { mutableStateOf(ShellSettings.oneStepKeepStatusBar(context)) }
-    var useSurfaceViewEngine by remember { mutableStateOf(ShellSettings.oneStepSurfaceViewEngine(context)) }
+    var keyboardMode by remember { mutableStateOf(ShellSettings.oneStepKeyboardMode(context)) }
+    var isRestartingForKeyboardMode by remember { mutableStateOf(false) }
     var forceHighRefreshRate by remember { mutableStateOf(ShellSettings.oneStepForceHighRefreshRate(context)) }
     var autoFreezeTopSlots by remember { mutableStateOf(ShellSettings.oneStepAutoFreezeTopSlots(context)) }
     var nativeDirectPackages by remember { mutableStateOf(ShellSettings.oneStepNativeDirectApps(context)) }
@@ -300,10 +333,33 @@ fun AppCenterPage(
     }
     var sidePortraitSlot by remember { mutableStateOf<WorkspaceSlotItem?>(null) }
 
-    // ---- 浮层与分屏状态 ----
-    var showWorkspaceSettings by remember { mutableStateOf(false) }
+    // ---- 虚拟代理输入状态（独立保留，供模式一主/侧窗快速输入） ----
+    var showVirtualProxyInput by remember { mutableStateOf(false) }
+    var proxyInputTargetSlotId by remember { mutableStateOf<String?>(null) }
+    var proxyInputHintDismissed by remember {
+        mutableStateOf(ShellSettings.oneStepProxyInputFloatHintDismissed(appContext))
+    }
+
+    // ---- 浮层状态 ----
+    var showWorkspaceSettings by remember { mutableStateOf(initialOpenSettings) }
+    var appUpdateState by remember { mutableStateOf<AppUpdateUiState>(AppUpdateUiState.Idle) }
+    var appUpdateCheckJob by remember { mutableStateOf<Job?>(null) }
+    var activeHostAnomaly by remember { mutableStateOf<HostAnomalyEvent?>(null) }
+    LaunchedEffect(vdController) {
+        vdController.hostAnomalies.collect { anomaly ->
+            activeHostAnomaly = anomaly
+        }
+    }
+    LaunchedEffect(activeHostAnomaly?.timestampMs) {
+        if (activeHostAnomaly != null) {
+            delay(12_000L)
+            activeHostAnomaly = null
+        }
+    }
     var showPinPickerDialog by remember { mutableStateOf(false) }
     var showNativeDirectPickerDialog by remember { mutableStateOf(false) }
+    var showHiddenAppsPickerDialog by remember { mutableStateOf(false) }
+    var launcherSearchExpanded by remember { mutableStateOf(false) }
     var lastTouchedSlotId by remember { mutableStateOf<String?>(null) }
     var portraitMediaCollapsed by remember { mutableStateOf(true) }
     var landscapeSideOpen by remember { mutableStateOf(true) }
@@ -314,6 +370,7 @@ fun AppCenterPage(
     var isDemotingTopMedia by remember { mutableStateOf(false) }
     var demoteTopMediaJob by remember { mutableStateOf<Job?>(null) }
     val targetCinemaSpecs = remember { arrayOfNulls<SlotViewportSpec>(2) }
+    val latestNativePortraitMediaSpecs = remember { arrayOfNulls<SlotViewportSpec>(3) }
     val latestGameLandscapeFixedSpec = remember { arrayOfNulls<SlotViewportSpec>(1) }
     val lastSeenSlotOrientations = remember { mutableMapOf<String, SlotOrientationRequest>() }
     var activeMainDisplayId by remember { mutableIntStateOf(-1) }
@@ -321,9 +378,7 @@ fun AppCenterPage(
     var activeTopDropTarget by remember { mutableStateOf<TopDragDropTarget?>(null) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
-    // ---- SurfaceView 动画末帧截图与顶部闲置小窗自动冻结状态 ----
-    val transitionSnapshots = remember { mutableStateMapOf<String, ImageBitmap>() }
-    val transitionSnapJobs = remember { mutableMapOf<String, Job>() }
+    // ---- 顶部闲置小窗自动冻结状态 ----
     val topSlotLastActiveUptimeMs = remember { mutableMapOf<String, Long>() }
     val topSlotFrozenThumbs = remember { mutableStateMapOf<String, ImageBitmap>() }
     var pinnedLiveTopSlotIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -359,6 +414,36 @@ fun AppCenterPage(
     val sideSuggestedApps = remember(orderedApps) { orderedApps.take(8) }
 
     var isHostForeground by remember { mutableStateOf(true) }
+    LaunchedEffect(topCastDlnaEnabled, isHostForeground) {
+        if (topCastDlnaEnabled && isHostForeground) {
+            topCastController.startReceiver()
+        } else if (!topCastDlnaEnabled) {
+            topCastController.stopReceiver(stopCurrentMedia = true)
+        } else {
+            topCastController.pausePlayback()
+            if (!topCastController.state.value.hasActiveMedia) {
+                topCastController.stopReceiver(stopCurrentMedia = false)
+            }
+        }
+    }
+    var lastTopCastMediaUri by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(topCastState.mediaUri, isPortraitMode) {
+        val incomingUri = topCastState.mediaUri
+        if (!incomingUri.isNullOrBlank() && incomingUri != lastTopCastMediaUri) {
+            lastTopCastMediaUri = incomingUri
+            mainFullscreen = false
+            val title = topCastState.mediaTitle.ifBlank { "投屏视频" }
+            if (isPortraitMode) {
+                portraitMediaCollapsed = false
+                onMessage?.invoke("已收到投屏，正在顶屏播放：$title")
+            } else {
+                landscapeSideOpen = true
+                onMessage?.invoke("已收到投屏，正在侧屏播放：$title")
+            }
+        } else if (incomingUri.isNullOrBlank()) {
+            lastTopCastMediaUri = null
+        }
+    }
     LaunchedEffect(isPortraitMode, autoPromoteLandscape, isHostForeground) {
         if (!isPortraitMode || !autoPromoteLandscape || !isHostForeground) {
             vdController.setOrientationMonitorEnabled(false)
@@ -366,6 +451,13 @@ fun AppCenterPage(
             delay(380L)
             vdController.setOrientationMonitorEnabled(true)
         }
+    }
+    LaunchedEffect(vdController, mainSlot?.slotId, sidePortraitSlot?.slotId) {
+        val protected = buildSet {
+            mainSlot?.slotId?.let(::add)
+            sidePortraitSlot?.slotId?.let(::add)
+        }
+        vdController.setProtectedLiveSlots(protected)
     }
     val activeInteractiveSlotId = resolveBackTargetSlotId(
         lastTouchedSlotId = lastTouchedSlotId,
@@ -395,14 +487,32 @@ fun AppCenterPage(
         showWorkspaceSettings ||
         showPinPickerDialog ||
         showNativeDirectPickerDialog ||
+        showHiddenAppsPickerDialog ||
         showTransferShelf ||
+        showVirtualProxyInput ||
         edgeIndexActive
+    val allowHostImeTarget = keyboardMode != WorkspaceKeyboardMode.LOCAL_IME ||
+        hostNeedsWindowFocus ||
+        launcherSearchExpanded ||
+        showVirtualProxyInput
     LaunchedEffect(hostNeedsWindowFocus) {
         onHostFocusNeedChanged(hostNeedsWindowFocus)
+        if (hostNeedsWindowFocus) {
+            vdController.clearFocusCache()
+        }
     }
-    LaunchedEffect(hostNeedsWindowFocus, activeInteractiveSlotId, activeMainDisplayId, isHostForeground) {
+    LaunchedEffect(allowHostImeTarget) {
+        onHostAllowImeTargetChanged(allowHostImeTarget)
+        if (allowHostImeTarget && keyboardMode == WorkspaceKeyboardMode.LOCAL_IME) {
+            vdController.clearFocusCache()
+        }
+    }
+    LaunchedEffect(hostNeedsWindowFocus, launcherSearchExpanded, activeInteractiveSlotId, activeMainDisplayId, isHostForeground, keyboardMode) {
         val targetSlotId = activeInteractiveSlotId ?: return@LaunchedEffect
-        if (!hostNeedsWindowFocus && isHostForeground) {
+        // 仅方案 3（LOCAL_IME）在槽位就绪时预先将系统顶层焦点切到虚拟屏；
+        // 方案 1/2（FALLBACK_DISPLAY）保持 Display #0 MainActivity 为初始 IME 控制锚点，
+        // 触摸抬手（ACTION_UP）前再同步聚焦虚拟屏，杜绝 Android 17 上冷启动 RemoteInsetsControlTarget(503) 截杀首次键盘弹出。
+        if (!hostNeedsWindowFocus && !launcherSearchExpanded && isHostForeground && keyboardMode == WorkspaceKeyboardMode.LOCAL_IME) {
             vdController.focusSlot(targetSlotId)
         }
     }
@@ -428,19 +538,24 @@ fun AppCenterPage(
                     portraitMediaCollapsed = true
                 }
                 lastBackPressMs = 0L
+                return@collect
             }
         }
     }
     DisposableEffect(Unit) {
-        onDispose { onHostFocusNeedChanged(true) }
+        onDispose {
+            onHostFocusNeedChanged(true)
+            onHostAllowImeTargetChanged(true)
+        }
     }
     val topSubSlotIds = topSubSlots.map { it?.slotId }
-    LaunchedEffect(mainSlot?.slotId, sidePortraitSlot?.slotId, topSubSlotIds) {
-        // 方案三（屏内键盘）：所有虚拟屏统一使用 DISPLAY_IME_POLICY_LOCAL，软键盘在对应虚拟屏内弹出并由应用原生适配
-        mainSlot?.let { vdController.setSlotImePolicy(it.slotId, local = true) }
-        sidePortraitSlot?.let { vdController.setSlotImePolicy(it.slotId, local = true) }
+    LaunchedEffect(keyboardMode, mainSlot?.slotId, sidePortraitSlot?.slotId, topSubSlotIds) {
+        val useLocalIme = keyboardMode == WorkspaceKeyboardMode.LOCAL_IME
+        vdController.setDefaultImePolicy(local = useLocalIme)
+        mainSlot?.let { vdController.setSlotImePolicy(it.slotId, local = useLocalIme) }
+        sidePortraitSlot?.let { vdController.setSlotImePolicy(it.slotId, local = useLocalIme) }
         topSubSlots.forEach { slot ->
-            slot?.let { vdController.setSlotImePolicy(it.slotId, local = true) }
+            slot?.let { vdController.setSlotImePolicy(it.slotId, local = useLocalIme) }
         }
     }
     DisposableEffect(vdController) {
@@ -456,12 +571,13 @@ fun AppCenterPage(
                 Lifecycle.Event.ON_STOP -> {
                     wasInBackground = true
                     isHostForeground = false
+                    vdController.clearFocusCache()
                     // 退后台增加 1500ms 防抖再断流，避免短暂被系统桌面闪断时把仍在运行的副窗打黑
                     vdController.scheduleSuspendRenderingForBackground(1500L)
                 }
                 Lifecycle.Event.ON_START -> {
                     if (wasInBackground) {
-                        if (sidePortraitSlot == null) {
+                        if (sidePortraitSlot == null && !topCastState.hasActiveMedia) {
                             portraitMediaCollapsed = true
                         }
                         val priority = buildList {
@@ -476,8 +592,11 @@ fun AppCenterPage(
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     isHostForeground = true
+                    hiddenAppKeys = ShellSettings.oneStepHiddenApps(context)
+                    pinnedPackages = ShellSettings.oneStepPinnedApps(context)
                     if (wasInBackground) {
                         wasInBackground = false
+                        appRefreshNonce++
                         // 回到前台时恢复全部虚拟屏渲染，同时刷新顶部冻结小窗状态以便重新计时
                         val nowUptime = SystemClock.uptimeMillis()
                         topSlotFrozenThumbs.clear()
@@ -557,53 +676,6 @@ fun AppCenterPage(
 
     // ---- 诊断日志、无抢焦抓拍与导出状态 ----
     val diagScope = rememberCoroutineScope()
-
-    suspend fun captureSlotSnapshotBitmap(slotId: String, maxLongEdgePx: Int): ImageBitmap? =
-        withTimeoutOrNull(65L) {
-            suspendCancellableCoroutine { cont ->
-                OneStepSlotSnapshotRegistry.captureBitmapAsync(
-                    slotId = slotId,
-                    maxLongEdgePx = maxLongEdgePx,
-                    timeoutMs = 55L,
-                ) { bmp ->
-                    if (cont.isActive) {
-                        cont.resume(bmp?.asImageBitmap())
-                    }
-                }
-            }
-        }
-
-    fun runWithTransitionSnapshots(slotIds: List<String>, action: () -> Unit) {
-        val uniqueIds = slotIds.distinct()
-        if (!useSurfaceViewEngine || uniqueIds.isEmpty()) {
-            action()
-            return
-        }
-        diagScope.launch {
-            val capturedIds = ArrayList<String>(uniqueIds.size)
-            for (id in uniqueIds) {
-                val snap = captureSlotSnapshotBitmap(id, maxLongEdgePx = 1280)
-                if (snap != null) {
-                    transitionSnapshots[id] = snap
-                    capturedIds.add(id)
-                }
-            }
-            action()
-            for (id in capturedIds) {
-                transitionSnapJobs.remove(id)?.cancel()
-                transitionSnapJobs[id] = diagScope.launch {
-                    delay(950L)
-                    transitionSnapshots.remove(id)
-                    transitionSnapJobs.remove(id)
-                }
-            }
-        }
-    }
-
-    fun consumeTransitionSnapshot(slotId: String) {
-        transitionSnapJobs.remove(slotId)?.cancel()
-        transitionSnapshots.remove(slotId)
-    }
 
     fun wakeTopSlot(slotId: String, markActive: Boolean = true) {
         if (markActive) {
@@ -687,7 +759,8 @@ fun AppCenterPage(
                     lastActiveUptimeMs = lastActive,
                 )
                 if (!shouldFreeze) continue
-                val thumb = captureSlotSnapshotBitmap(slotId, maxLongEdgePx = 480) ?: continue
+                val thumb = OneStepSlotSnapshotRegistry.captureBitmap(slotId, maxLongEdgePx = 480)
+                    ?.asImageBitmap() ?: continue
                 val stillTopAndEligible = autoFreezeTopSlots &&
                     isHostForeground &&
                     slotId !in pinnedLiveTopSlotIds &&
@@ -703,9 +776,6 @@ fun AppCenterPage(
 
     DisposableEffect(Unit) {
         onDispose {
-            transitionSnapJobs.values.forEach { it.cancel() }
-            transitionSnapJobs.clear()
-            transitionSnapshots.clear()
             topSlotFrozenThumbs.clear()
         }
     }
@@ -799,7 +869,13 @@ fun AppCenterPage(
         mainSlotLabel = mainSlot?.app?.label,
         showingLauncherInMain = showingLauncherInMain,
         mainFullscreen = mainFullscreen,
-        hasOverlay = showWorkspaceSettings || showPinPickerDialog || showTransferShelf || edgeIndexActive,
+        hasOverlay = showWorkspaceSettings ||
+            showPinPickerDialog ||
+            showNativeDirectPickerDialog ||
+            showHiddenAppsPickerDialog ||
+            showTransferShelf ||
+            showVirtualProxyInput ||
+            edgeIndexActive,
         edgeIndexActive = edgeIndexActive,
         activityHasWindowFocus = hasWindowFocusProvider(),
         appVersionName = BuildConfig.VERSION_NAME,
@@ -901,8 +977,11 @@ fun AppCenterPage(
         }
     }
 
-    // ---- 系统返回手势接管（优先路由给最后触摸的活跃虚拟屏） ----
+    // ---- 系统返回手势接管（优先收起物理屏软键盘，再路由给最后触摸的活跃虚拟屏） ----
+    val hostRootView = LocalView.current
     BackHandler(enabled = true) {
+        val hostImeVisibleNow = keyboardMode != WorkspaceKeyboardMode.LOCAL_IME &&
+            ViewCompat.getRootWindowInsets(hostRootView)?.isVisible(WindowInsetsCompat.Type.ime()) == true
         val activeMain = mainSlot
         val activeSide = sidePortraitSlot
         val targetSlotId = resolveBackTargetSlotId(
@@ -913,8 +992,18 @@ fun AppCenterPage(
             sideVisible = if (isPortraitMode) !portraitMediaCollapsed else landscapeSideOpen,
         )
         when {
+            hostImeVisibleNow -> {
+                val hostWindow = (context as? Activity)?.window
+                if (hostWindow != null) {
+                    WindowCompat.getInsetsController(hostWindow, hostRootView)
+                        .hide(WindowInsetsCompat.Type.ime())
+                }
+                vdController.clearFocusCache()
+            }
+            showVirtualProxyInput -> showVirtualProxyInput = false
             showPinPickerDialog -> showPinPickerDialog = false
             showNativeDirectPickerDialog -> showNativeDirectPickerDialog = false
+            showHiddenAppsPickerDialog -> showHiddenAppsPickerDialog = false
             showWorkspaceSettings -> showWorkspaceSettings = false
             showTransferShelf -> showTransferShelf = false
             targetSlotId != null && targetSlotId == activeMain?.slotId -> {
@@ -1012,61 +1101,50 @@ fun AppCenterPage(
             onMessage?.invoke("副窗格已满，可在工作区设置中开启「无限小窗」")
             return
         }
-        runWithTransitionSnapshots(listOf(currentMain.slotId)) {
-            if (mainSlot?.slotId != currentMain.slotId) return@runWithTransitionSnapshots
-            vdController.setSlotAspect(currentMain.slotId, mainAspect)
-            val resolvedIdx = targetIndex ?: topSubSlots.indexOfFirst { it == null }
-            if (resolvedIdx in topSubSlots.indices && topSubSlots[resolvedIdx] == null) {
-                topSubSlots[resolvedIdx] = currentMain
-            } else if (infiniteWindows) {
-                topSubSlots.add(currentMain)
-            } else {
-                return@runWithTransitionSnapshots
-            }
-            topSlotLastActiveUptimeMs[currentMain.slotId] = SystemClock.uptimeMillis()
-            mainSlot = null
-            showingLauncherInMain = true
-            compactTopSubSlots()
+        vdController.setSlotAspect(currentMain.slotId, mainAspect)
+        if (idx in topSubSlots.indices && topSubSlots[idx] == null) {
+            topSubSlots[idx] = currentMain
+        } else if (infiniteWindows) {
+            topSubSlots.add(currentMain)
+        } else {
+            return
         }
+        topSlotLastActiveUptimeMs[currentMain.slotId] = SystemClock.uptimeMillis()
+        mainSlot = null
+        showingLauncherInMain = true
+        compactTopSubSlots()
     }
 
     fun swapTopSlotWithMain(index: Int) {
         if (index !in topSubSlots.indices) return
         val picked = topSubSlots[index] ?: return
-        val previousMain = mainSlot
+        val curMain = mainSlot
         val mainAspect = if (isPortraitMode) SlotAspect.PORTRAIT else SlotAspect.LANDSCAPE
-        val snapIds = buildList {
-            if (previousMain != null && !showingLauncherInMain) add(previousMain.slotId)
-        }
-        runWithTransitionSnapshots(snapIds) {
-            if (index !in topSubSlots.indices || topSubSlots[index]?.slotId != picked.slotId) return@runWithTransitionSnapshots
-            wakeTopSlot(picked.slotId, markActive = false)
-            vdController.setSlotAspect(picked.slotId, mainAspect)
-            vdController.wakeSlot(picked.slotId)
-            vdController.touchSlot(picked.slotId)
-            vdController.ensureSlotHosted(picked.slotId, refreshSurface = false)
+        wakeTopSlot(picked.slotId, markActive = false)
+        vdController.setSlotAspect(picked.slotId, mainAspect)
+        vdController.wakeSlot(picked.slotId)
+        vdController.touchSlot(picked.slotId)
+        vdController.ensureSlotHosted(picked.slotId, refreshSurface = false)
 
-            val curMain = mainSlot
-            if (curMain != null) {
-                vdController.setSlotAspect(curMain.slotId, mainAspect)
-                topSubSlots[index] = curMain
-                topSlotLastActiveUptimeMs[curMain.slotId] = SystemClock.uptimeMillis()
+        if (curMain != null) {
+            vdController.setSlotAspect(curMain.slotId, mainAspect)
+            topSubSlots[index] = curMain
+            topSlotLastActiveUptimeMs[curMain.slotId] = SystemClock.uptimeMillis()
+        } else {
+            topSubSlots[index] = null
+        }
+        mainSlot = picked
+        lastTouchedSlotId = picked.slotId
+        showingLauncherInMain = false
+
+        if (swapInPlace) {
+            if (isPortraitMode) {
+                portraitMainOnRight = ShellSettings.setOneStepPortraitMainOnRight(context, !portraitMainOnRight)
             } else {
-                topSubSlots[index] = null
+                mainOnRight = ShellSettings.setOneStepMainOnRight(context, !mainOnRight)
             }
-            mainSlot = picked
-            lastTouchedSlotId = picked.slotId
-            showingLauncherInMain = false
-
-            if (swapInPlace) {
-                if (isPortraitMode) {
-                    portraitMainOnRight = ShellSettings.setOneStepPortraitMainOnRight(context, !portraitMainOnRight)
-                } else {
-                    mainOnRight = ShellSettings.setOneStepMainOnRight(context, !mainOnRight)
-                }
-            }
-            compactTopSubSlots()
         }
+        compactTopSubSlots()
     }
 
     fun dismissTopSlot(index: Int) {
@@ -1086,39 +1164,58 @@ fun AppCenterPage(
         onMessage?.invoke("已将 ${removed.app.label} 移出副窗")
     }
 
+    fun resolveNativeMediaSlotSpec(
+        packageName: String?,
+        aspect: SlotAspect,
+        preferCollapsedPortrait: Boolean = false,
+    ): SlotViewportSpec? {
+        if (!isPortraitMode || !shouldUseHostAlignedPortraitViewport(packageName)) return null
+        return when (aspect) {
+            SlotAspect.PORTRAIT ->
+                if (preferCollapsedPortrait) latestNativePortraitMediaSpecs[1] ?: latestNativePortraitMediaSpecs[0]
+                else latestNativePortraitMediaSpecs[0]
+            SlotAspect.LANDSCAPE -> latestNativePortraitMediaSpecs[2]
+        }
+    }
+
+    fun applySlotAspectForWorkspace(
+        slot: WorkspaceSlotItem,
+        aspect: SlotAspect,
+        preferCollapsedPortrait: Boolean = false,
+    ) {
+        val customSpec = resolveNativeMediaSlotSpec(slot.app.packageName, aspect, preferCollapsedPortrait)
+        if (customSpec != null) {
+            vdController.switchSlotAspectWithSpec(slot.slotId, aspect, customSpec, slotScoped = true)
+        } else {
+            vdController.setSlotAspect(slot.slotId, aspect)
+        }
+    }
+
     fun swapSidePortraitWithMain() {
-        val side = sidePortraitSlot ?: return
-        val prevMain = mainSlot
+        val curSide = sidePortraitSlot ?: return
+        val curMain = mainSlot
         val mainAspect = if (isPortraitMode) SlotAspect.PORTRAIT else SlotAspect.LANDSCAPE
         val sideAspect = if (isPortraitMode) SlotAspect.LANDSCAPE else SlotAspect.PORTRAIT
-        val snapIds = buildList {
-            add(side.slotId)
-            if (prevMain != null && !showingLauncherInMain) add(prevMain.slotId)
+        applySlotAspectForWorkspace(curSide, mainAspect)
+        vdController.wakeSlot(curSide.slotId)
+        vdController.ensureSlotHosted(curSide.slotId, refreshSurface = false)
+        if (curMain != null) {
+            applySlotAspectForWorkspace(curMain, sideAspect)
+            sidePortraitSlot = curMain
+        } else {
+            sidePortraitSlot = null
         }
-        runWithTransitionSnapshots(snapIds) {
-            val curSide = sidePortraitSlot?.takeIf { it.slotId == side.slotId } ?: return@runWithTransitionSnapshots
-            val curMain = mainSlot
-            vdController.setSlotAspect(curSide.slotId, mainAspect)
-            vdController.wakeSlot(curSide.slotId)
-            vdController.ensureSlotHosted(curSide.slotId, refreshSurface = false)
-            if (curMain != null) {
-                vdController.setSlotAspect(curMain.slotId, sideAspect)
-                sidePortraitSlot = curMain
+        mainSlot = curSide
+        lastTouchedSlotId = curSide.slotId
+        showingLauncherInMain = false
+        if (swapInPlace) {
+            if (isPortraitMode) {
+                portraitMainOnRight = ShellSettings.setOneStepPortraitMainOnRight(context, !portraitMainOnRight)
             } else {
-                sidePortraitSlot = null
+                mainOnRight = ShellSettings.setOneStepMainOnRight(context, !mainOnRight)
             }
-            mainSlot = curSide
-            lastTouchedSlotId = curSide.slotId
-            showingLauncherInMain = false
-            if (swapInPlace) {
-                if (isPortraitMode) {
-                    portraitMainOnRight = ShellSettings.setOneStepPortraitMainOnRight(context, !portraitMainOnRight)
-                } else {
-                    mainOnRight = ShellSettings.setOneStepMainOnRight(context, !mainOnRight)
-                }
-            }
-            compactTopSubSlots()
         }
+        compactTopSubSlots()
     }
 
     fun reorderOrSwapTopSlots(fromIndex: Int, toIndex: Int) {
@@ -1134,33 +1231,42 @@ fun AppCenterPage(
     fun swapTopSlotWithSide(topIndex: Int) {
         if (topIndex !in topSubSlots.indices) return
         val picked = topSubSlots[topIndex] ?: return
-        val prevSide = sidePortraitSlot
+        val curSide = sidePortraitSlot
         val mainAspect = if (isPortraitMode) SlotAspect.PORTRAIT else SlotAspect.LANDSCAPE
         val sideAspect = if (isPortraitMode) SlotAspect.LANDSCAPE else SlotAspect.PORTRAIT
-        val snapIds = buildList {
-            if (prevSide != null) add(prevSide.slotId)
+        wakeTopSlot(picked.slotId, markActive = false)
+        applySlotAspectForWorkspace(picked, sideAspect)
+        vdController.wakeSlot(picked.slotId)
+        if (curSide != null) {
+            applySlotAspectForWorkspace(curSide, mainAspect)
+            topSubSlots[topIndex] = curSide
+            topSlotLastActiveUptimeMs[curSide.slotId] = SystemClock.uptimeMillis()
+        } else {
+            topSubSlots[topIndex] = null
         }
-        runWithTransitionSnapshots(snapIds) {
-            if (topIndex !in topSubSlots.indices || topSubSlots[topIndex]?.slotId != picked.slotId) return@runWithTransitionSnapshots
-            wakeTopSlot(picked.slotId, markActive = false)
-            vdController.setSlotAspect(picked.slotId, sideAspect)
-            vdController.wakeSlot(picked.slotId)
-            val curSide = sidePortraitSlot
-            if (curSide != null) {
-                vdController.setSlotAspect(curSide.slotId, mainAspect)
-                topSubSlots[topIndex] = curSide
-                topSlotLastActiveUptimeMs[curSide.slotId] = SystemClock.uptimeMillis()
-            } else {
-                topSubSlots[topIndex] = null
+        sidePortraitSlot = picked
+        lastTouchedSlotId = picked.slotId
+        if (isPortraitMode) {
+            portraitMediaCollapsed = false
+        } else {
+            landscapeSideOpen = true
+        }
+        compactTopSubSlots()
+    }
+
+    fun launchAppOnNativeWithCloneSupport(app: InstalledLauncherApp, failureMessage: String) {
+        if (app.userId != 0 && findUserHandle(context, app.userId) == null) {
+            diagScope.launch {
+                val ok = launchOnNativeDisplayWithShellFallback(context, app.toHostTarget(), vdController)
+                if (!ok) {
+                    onMessage?.invoke(failureMessage)
+                }
             }
-            sidePortraitSlot = picked
-            lastTouchedSlotId = picked.slotId
-            if (isPortraitMode) {
-                portraitMediaCollapsed = false
-            } else {
-                landscapeSideOpen = true
+        } else {
+            val ok = launchOnNativeDisplay(context, app.toHostTarget())
+            if (!ok) {
+                onMessage?.invoke(failureMessage)
             }
-            compactTopSubSlots()
         }
     }
 
@@ -1186,10 +1292,7 @@ fun AppCenterPage(
         }
         vdController.ejectSlotToNativeDisplay(slot.slotId) { ok ->
             if (!ok) {
-                val localOk = launchOnNativeDisplay(context, slot.app.toHostTarget())
-                if (!localOk) {
-                    onMessage?.invoke("无法在原生屏打开 ${slot.app.label}")
-                }
+                launchAppOnNativeWithCloneSupport(slot.app, "无法在原生屏打开 ${slot.app.label}")
             }
         }
         onMessage?.invoke("已将 ${slot.app.label} 切回原生主屏")
@@ -1209,33 +1312,25 @@ fun AppCenterPage(
             }
             return
         }
-        val prevSide = sidePortraitSlot
+        val curSide = sidePortraitSlot
         val sideAspect = if (isPortraitMode) SlotAspect.LANDSCAPE else SlotAspect.PORTRAIT
         val mainAspect = if (isPortraitMode) SlotAspect.PORTRAIT else SlotAspect.LANDSCAPE
-        val snapIds = buildList {
-            if (!showingLauncherInMain) add(currentMain.slotId)
-            if (prevSide != null) add(prevSide.slotId)
+        applySlotAspectForWorkspace(currentMain, sideAspect)
+        sidePortraitSlot = currentMain
+        if (isPortraitMode) {
+            portraitMediaCollapsed = false
+        } else {
+            landscapeSideOpen = true
         }
-        runWithTransitionSnapshots(snapIds) {
-            if (mainSlot?.slotId != currentMain.slotId) return@runWithTransitionSnapshots
-            val curSide = sidePortraitSlot
-            vdController.setSlotAspect(currentMain.slotId, sideAspect)
-            sidePortraitSlot = currentMain
-            if (isPortraitMode) {
-                portraitMediaCollapsed = false
-            } else {
-                landscapeSideOpen = true
-            }
-            if (curSide != null) {
-                vdController.setSlotAspect(curSide.slotId, mainAspect)
-                mainSlot = curSide
-                lastTouchedSlotId = curSide.slotId
-                showingLauncherInMain = false
-            } else {
-                mainSlot = null
-                lastTouchedSlotId = currentMain.slotId
-                showingLauncherInMain = true
-            }
+        if (curSide != null) {
+            applySlotAspectForWorkspace(curSide, mainAspect)
+            mainSlot = curSide
+            lastTouchedSlotId = curSide.slotId
+            showingLauncherInMain = false
+        } else {
+            mainSlot = null
+            lastTouchedSlotId = currentMain.slotId
+            showingLauncherInMain = true
         }
     }
 
@@ -1268,10 +1363,10 @@ fun AppCenterPage(
         if (existingTopIdx >= 0 && moved != null) {
             wakeTopSlot(moved.slotId, markActive = false)
             topSubSlots[existingTopIdx] = sidePortraitSlot?.also {
-                vdController.setSlotAspect(it.slotId, mainAspect)
+                applySlotAspectForWorkspace(it, mainAspect)
                 topSlotLastActiveUptimeMs[it.slotId] = SystemClock.uptimeMillis()
             }
-            vdController.setSlotAspect(moved.slotId, sideAspect)
+            applySlotAspectForWorkspace(moved, sideAspect)
             sidePortraitSlot = moved
             lastTouchedSlotId = moved.slotId
             if (isPortraitMode) {
@@ -1283,14 +1378,25 @@ fun AppCenterPage(
             return
         }
 
+        val initialSideOverride = resolveNativeMediaSlotSpec(app.packageName, sideAspect)
         val existingSide = sidePortraitSlot
         if (existingSide != null) {
-            vdController.openOrUpdateSlot(existingSide.slotId, app.toHostTarget(), sideAspect)
+            vdController.openOrUpdateSlot(
+                slotId = existingSide.slotId,
+                targetApp = app.toHostTarget(),
+                aspect = sideAspect,
+                initialViewportOverride = initialSideOverride,
+            )
             sidePortraitSlot = existingSide.copy(app = app)
             lastTouchedSlotId = existingSide.slotId
         } else {
             val newId = "onestep-slot-${slotIdGenerator.getAndIncrement()}"
-            vdController.openOrUpdateSlot(newId, app.toHostTarget(), sideAspect)
+            vdController.openOrUpdateSlot(
+                slotId = newId,
+                targetApp = app.toHostTarget(),
+                aspect = sideAspect,
+                initialViewportOverride = initialSideOverride,
+            )
             sidePortraitSlot = WorkspaceSlotItem(newId, app)
             lastTouchedSlotId = newId
         }
@@ -1304,10 +1410,7 @@ fun AppCenterPage(
     fun openAppInMain(app: InstalledLauncherApp) {
         // 原生屏直出名单（支付/银行/相机等高风控应用）直接走 Display #0 原生启动，不进虚拟屏
         if (app.packageName in nativeDirectSet || app.appKey in nativeDirectSet) {
-            val ok = launchOnNativeDisplay(context, app.toHostTarget())
-            if (!ok) {
-                onMessage?.invoke("无法在原生屏打开 ${app.label}")
-            }
+            launchAppOnNativeWithCloneSupport(app, "无法在原生屏打开 ${app.label}")
             return
         }
 
@@ -1333,10 +1436,7 @@ fun AppCenterPage(
 
         // Shizuku 未运行/未授权时无感降级为标准原生全屏启动，不强行阻塞引导页
         if (shizukuStatus != ShizukuStatus.READY) {
-            val ok = launchOnNativeDisplay(context, app.toHostTarget())
-            if (!ok) {
-                onMessage?.invoke("无法启动 ${app.label}")
-            }
+            launchAppOnNativeWithCloneSupport(app, "无法启动 ${app.label}")
             return
         }
 
@@ -1346,34 +1446,32 @@ fun AppCenterPage(
         } else {
             null
         }
+        val initialMainOverride = if (fixedViewport == null) {
+            resolveNativeMediaSlotSpec(app.packageName, targetMainAspect)
+        } else {
+            null
+        }
         val prevMain = mainSlot
         if (prevMain != null) {
             val emptyIdx = topSubSlots.indexOfFirst { it == null }
             if (emptyIdx >= 0 || infiniteWindows) {
-                val snapIds = if (!showingLauncherInMain) listOf(prevMain.slotId) else emptyList()
-                runWithTransitionSnapshots(snapIds) {
-                    val curMain = mainSlot
-                    if (curMain?.slotId == prevMain.slotId) {
-                        val slotIdx = topSubSlots.indexOfFirst { it == null }
-                        if (slotIdx >= 0) {
-                            vdController.setSlotAspect(curMain.slotId, targetMainAspect)
-                            topSubSlots[slotIdx] = curMain
-                            topSlotLastActiveUptimeMs[curMain.slotId] = SystemClock.uptimeMillis()
-                        } else if (infiniteWindows) {
-                            vdController.setSlotAspect(curMain.slotId, targetMainAspect)
-                            topSubSlots.add(curMain)
-                            topSlotLastActiveUptimeMs[curMain.slotId] = SystemClock.uptimeMillis()
-                        }
-                    }
-                    val newSlotId = "onestep-slot-${slotIdGenerator.getAndIncrement()}"
-                    vdController.openOrUpdateSlot(newSlotId, app.toHostTarget(), targetMainAspect, fixedViewport)
-                    mainSlot = WorkspaceSlotItem(newSlotId, app)
-                    lastTouchedSlotId = newSlotId
-                    showingLauncherInMain = false
+                if (emptyIdx >= 0) {
+                    vdController.setSlotAspect(prevMain.slotId, targetMainAspect)
+                    topSubSlots[emptyIdx] = prevMain
+                    topSlotLastActiveUptimeMs[prevMain.slotId] = SystemClock.uptimeMillis()
+                } else if (infiniteWindows) {
+                    vdController.setSlotAspect(prevMain.slotId, targetMainAspect)
+                    topSubSlots.add(prevMain)
+                    topSlotLastActiveUptimeMs[prevMain.slotId] = SystemClock.uptimeMillis()
                 }
+                val newSlotId = "onestep-slot-${slotIdGenerator.getAndIncrement()}"
+                vdController.openOrUpdateSlot(newSlotId, app.toHostTarget(), targetMainAspect, fixedViewport, initialMainOverride)
+                mainSlot = WorkspaceSlotItem(newSlotId, app)
+                lastTouchedSlotId = newSlotId
+                showingLauncherInMain = false
                 return
             } else {
-                vdController.openOrUpdateSlot(prevMain.slotId, app.toHostTarget(), targetMainAspect, fixedViewport)
+                vdController.openOrUpdateSlot(prevMain.slotId, app.toHostTarget(), targetMainAspect, fixedViewport, initialMainOverride)
                 mainSlot = prevMain.copy(app = app)
                 lastTouchedSlotId = prevMain.slotId
                 showingLauncherInMain = false
@@ -1382,7 +1480,7 @@ fun AppCenterPage(
         }
 
         val newSlotId = "onestep-slot-${slotIdGenerator.getAndIncrement()}"
-        vdController.openOrUpdateSlot(newSlotId, app.toHostTarget(), targetMainAspect, fixedViewport)
+        vdController.openOrUpdateSlot(newSlotId, app.toHostTarget(), targetMainAspect, fixedViewport, initialMainOverride)
         mainSlot = WorkspaceSlotItem(newSlotId, app)
         lastTouchedSlotId = newSlotId
         showingLauncherInMain = false
@@ -1417,10 +1515,15 @@ fun AppCenterPage(
         val currentMain = mainSlot?.takeIf { it.slotId == targetSlotId } ?: return
         val prevMedia = sidePortraitSlot
         portraitMediaCollapsed = false
-        vdController.switchSlotAspectWithSpec(currentMain.slotId, SlotAspect.LANDSCAPE, targetCinemaSpecs[0])
+        val nativeLandscape = resolveNativeMediaSlotSpec(currentMain.app.packageName, SlotAspect.LANDSCAPE)
+        if (nativeLandscape != null) {
+            vdController.switchSlotAspectWithSpec(currentMain.slotId, SlotAspect.LANDSCAPE, nativeLandscape, slotScoped = true)
+        } else {
+            vdController.switchSlotAspectWithSpec(currentMain.slotId, SlotAspect.LANDSCAPE, targetCinemaSpecs[0])
+        }
         sidePortraitSlot = currentMain
         if (prevMedia != null) {
-            vdController.setSlotAspect(prevMedia.slotId, SlotAspect.PORTRAIT)
+            applySlotAspectForWorkspace(prevMedia, SlotAspect.PORTRAIT)
             val emptyIdx = topSubSlots.indexOfFirst { it == null }
             if (emptyIdx >= 0) {
                 topSubSlots[emptyIdx] = prevMedia
@@ -1463,15 +1566,23 @@ fun AppCenterPage(
                         }
                     }
                 }
-                if (sidePortraitSlot?.slotId != targetSlotId) return@launch
-
-                vdController.switchSlotAspectWithSpec(targetSlotId, SlotAspect.PORTRAIT, targetCinemaSpecs[1])
+                val demotingSlot = sidePortraitSlot?.takeIf { it.slotId == targetSlotId } ?: return@launch
+                val nativeCollapsedPortrait = resolveNativeMediaSlotSpec(
+                    demotingSlot.app.packageName,
+                    SlotAspect.PORTRAIT,
+                    preferCollapsedPortrait = true,
+                )
+                if (nativeCollapsedPortrait != null) {
+                    vdController.switchSlotAspectWithSpec(targetSlotId, SlotAspect.PORTRAIT, nativeCollapsedPortrait, slotScoped = true)
+                } else {
+                    vdController.switchSlotAspectWithSpec(targetSlotId, SlotAspect.PORTRAIT, targetCinemaSpecs[1])
+                }
                 delay(70L)
 
                 val currentMedia = sidePortraitSlot?.takeIf { it.slotId == targetSlotId } ?: return@launch
                 val existingMain = mainSlot
                 if (existingMain != null) {
-                    vdController.setSlotAspect(existingMain.slotId, SlotAspect.PORTRAIT)
+                    applySlotAspectForWorkspace(existingMain, SlotAspect.PORTRAIT, preferCollapsedPortrait = true)
                     val emptyIdx = topSubSlots.indexOfFirst { it == null }
                     if (emptyIdx >= 0) {
                         topSubSlots[emptyIdx] = existingMain
@@ -1505,6 +1616,7 @@ fun AppCenterPage(
         mainFullscreen,
         isPortraitMode,
         autoPromoteLandscape,
+        topCastState.hasActiveMedia,
         isDemotingTopMedia,
     ) {
         if (sidePortraitSlot?.slotId != autoPromotedMediaSlotId) {
@@ -1527,7 +1639,7 @@ fun AppCenterPage(
 
             when (
                 val action = evaluateAutoMediaOrientationAction(
-                    enabled = autoPromoteLandscape,
+                    enabled = autoPromoteLandscape && !topCastState.hasActiveMedia,
                     isPortraitLayout = isPortraitMode,
                     showingLauncherInMain = showingLauncherInMain,
                     mainFullscreen = mainFullscreen,
@@ -1586,9 +1698,9 @@ fun AppCenterPage(
         LaunchedEffect(isPortraitLayout) {
             val mainAspect = if (isPortraitLayout) SlotAspect.PORTRAIT else SlotAspect.LANDSCAPE
             val sideAspect = if (isPortraitLayout) SlotAspect.LANDSCAPE else SlotAspect.PORTRAIT
-            mainSlot?.let { vdController.setSlotAspect(it.slotId, mainAspect) }
-            topSubSlots.forEach { slot -> slot?.let { vdController.setSlotAspect(it.slotId, mainAspect) } }
-            sidePortraitSlot?.let { vdController.setSlotAspect(it.slotId, sideAspect) }
+            mainSlot?.let { applySlotAspectForWorkspace(it, mainAspect) }
+            topSubSlots.forEach { slot -> slot?.let { applySlotAspectForWorkspace(it, mainAspect) } }
+            sidePortraitSlot?.let { applySlotAspectForWorkspace(it, sideAspect) }
         }
 
         val cutoutTopDp = with(density) { WindowInsets.displayCutout.getTop(density).toDp() }
@@ -1606,6 +1718,15 @@ fun AppCenterPage(
                 false
             }
         }
+        var sideIsGame by remember { mutableStateOf(false) }
+        val sidePackageName = sidePortraitSlot?.app?.packageName
+        LaunchedEffect(sidePackageName) {
+            sideIsGame = if (sidePackageName != null) {
+                isGamePackageAsync(appContext, sidePackageName)
+            } else {
+                false
+            }
+        }
         val gap = if (isPortraitLayout) 0.dp else 1.dp
         val effectiveWidth = totalWidth.coerceAtLeast(240.dp)
         val navBarBottomDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
@@ -1617,22 +1738,34 @@ fun AppCenterPage(
             else -> 0.dp
         }
         val fullscreenBottomTrimDp = if (mainIsGame) 0.dp else bottomNavAvoidDp
-        SideEffect {
-            val rect = rootContainerRect
-            if (rect != null) {
-                val trimPx = with(density) { fullscreenBottomTrimDp.toPx() }
-                val trimmedBottom = (rect.bottom - trimPx).coerceAtLeast(rect.top + 1f)
-                slotBounds.update(
-                    FullscreenZone,
-                    rect.copy(bottom = trimmedBottom),
-                )
-            }
-        }
-        val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+        val anyOverlayOpen = showWorkspaceSettings ||
+            showPinPickerDialog ||
+            showNativeDirectPickerDialog ||
+            showHiddenAppsPickerDialog ||
+            showTransferShelf ||
+            showVirtualProxyInput ||
+            edgeIndexActive
+        val imeBottomPx = WindowInsets.ime.getBottom(density)
+        val imeBottomDp = with(density) { imeBottomPx.toDp() }
         val effectiveBottomPad = if (showingLauncherInMain) maxOf(imeBottomDp, bottomNavAvoidDp) else bottomNavAvoidDp
         val bodyHeight = (totalHeight - topSafeInsetDp).coerceAtLeast(200.dp)
 
-        val showLandscapeSide = !isPortraitLayout && (landscapeSideOpen || sidePortraitSlot != null)
+        val showLandscapeSide = !isPortraitLayout && (landscapeSideOpen || sidePortraitSlot != null || topCastState.hasActiveMedia)
+        val fallbackImeActive = keyboardMode != WorkspaceKeyboardMode.LOCAL_IME &&
+            !anyOverlayOpen &&
+            !launcherSearchExpanded &&
+            imeBottomPx > 0
+        val mainFallbackImeActive = fallbackImeActive &&
+            !showingLauncherInMain &&
+            mainSlot != null &&
+            (isPortraitLayout || mainFullscreen || !showLandscapeSide || sidePortraitSlot == null || lastTouchedSlotId != sidePortraitSlot?.slotId)
+        val sideFallbackImeActive = fallbackImeActive &&
+            !isPortraitLayout &&
+            !mainFullscreen &&
+            showLandscapeSide &&
+            sidePortraitSlot != null &&
+            !topCastState.hasActiveMedia &&
+            (lastTouchedSlotId == sidePortraitSlot?.slotId || showingLauncherInMain || mainSlot == null)
         val splitHandleThickness = 0.dp
         // 手机横屏左侧 4 格竖排等比缩略副窗：未开右侧竖屏窗时占 20%（精确 1:4 等比于右侧 80% 主舞台）；开启侧窗时略收敛至 16%
         val compactLandscapeRailWidth = if (showLandscapeSide) {
@@ -1733,6 +1866,66 @@ fun AppCenterPage(
             isCompactPhoneLandscape -> bodyHeight
             else -> (bodyHeight - topRowHeight - gap).coerceAtLeast(110.dp)
         }
+        val mainMaxImeAvoidDp = (mainStageHeight - mainBarHeight - 120.dp).coerceAtLeast(bottomNavAvoidDp)
+        val mainEffectiveBottomAvoidDp = if (mainFallbackImeActive) {
+            maxOf(bottomNavAvoidDp, imeBottomDp).coerceAtMost(mainMaxImeAvoidDp)
+        } else {
+            bottomNavAvoidDp
+        }
+        val fullscreenMaxImeAvoidDp = (totalHeight - 120.dp).coerceAtLeast(fullscreenBottomTrimDp)
+        val fullscreenEffectiveBottomTrimDp = if (mainFallbackImeActive && mainFullscreen) {
+            maxOf(fullscreenBottomTrimDp, imeBottomDp).coerceAtMost(fullscreenMaxImeAvoidDp)
+        } else {
+            fullscreenBottomTrimDp
+        }
+        val sideMaxImeAvoidDp = (bodyHeight - 26.dp - 120.dp).coerceAtLeast(bottomNavAvoidDp)
+        val sideEffectiveBottomAvoidDp = if (sideFallbackImeActive) {
+            maxOf(bottomNavAvoidDp, imeBottomDp).coerceAtMost(sideMaxImeAvoidDp)
+        } else {
+            bottomNavAvoidDp
+        }
+        SideEffect {
+            val rect = rootContainerRect
+            if (rect != null) {
+                val trimPx = with(density) { fullscreenEffectiveBottomTrimDp.toPx() }
+                val trimmedBottom = (rect.bottom - trimPx).coerceAtLeast(rect.top + 1f)
+                slotBounds.update(
+                    FullscreenZone,
+                    rect.copy(bottom = trimmedBottom),
+                )
+            }
+        }
+
+        // 物理屏键盘弹出期间通知底层暂停 dumpsys 方向轮询，避免抢占 WMS 全局锁导致键盘掉帧或收起
+        LaunchedEffect(fallbackImeActive) {
+            vdController.setHostImeVisible(fallbackImeActive)
+        }
+        DisposableEffect(vdController) {
+            onDispose { vdController.setHostImeVisible(false) }
+        }
+
+        // 方案 2（adjustResize）：仅在物理屏键盘完整弹出停稳（220ms）后执行唯一一次缩高；
+        // 打字期间候选词栏/拼音条引起的高度波动（< 260px）交由底锚矩阵平滑吸收，绝不中途二次 resize 震收起键盘；
+        // 收起归零时立即恢复满高，消除收起瞬间上下黑边过渡帧。
+        var settledImeBottomPx by remember { mutableIntStateOf(0) }
+        LaunchedEffect(imeBottomPx, keyboardMode, anyOverlayOpen, launcherSearchExpanded) {
+            if (keyboardMode != WorkspaceKeyboardMode.ADJUST_RESIZE || anyOverlayOpen || launcherSearchExpanded) {
+                settledImeBottomPx = 0
+                return@LaunchedEffect
+            }
+            if (imeBottomPx <= 0) {
+                settledImeBottomPx = 0
+            } else {
+                val nextSettled = computeNextSettledImeBottomPx(
+                    currentSettledPx = settledImeBottomPx,
+                    rawImeBottomPx = imeBottomPx,
+                )
+                if (nextSettled != settledImeBottomPx) {
+                    delay(220L)
+                    settledImeBottomPx = nextSettled
+                }
+            }
+        }
 
         val hostDpi = configuration.densityDpi.takeIf { it > 0 } ?: 420
         val fullPortraitStageHeight = (portraitBottomHeight - mainBarHeight - bottomNavAvoidDp).coerceAtLeast(160.dp)
@@ -1751,11 +1944,48 @@ fun AppCenterPage(
                 computeAdaptiveViewportSpec(portraitMainStageWidth.roundToPx(), collapsedPortraitStageHeight.roundToPx(), hostDpi)
             }
         }
-        val landscapeSpec = remember(isPortraitLayout, mainColumnWidth, mainStageHeight, effectiveWidth, sideViewportHeight, portraitSpec, hostDpi, density) {
+        val nativePortraitMediaSpec = remember(isPortraitLayout, totalWidth, totalHeight, portraitMainStageWidth, fullPortraitStageHeight, hostDpi, density) {
             with(density) {
                 if (isPortraitLayout) {
-                    val mediaRatio = (effectiveWidth.value / sideViewportHeight.value.coerceAtLeast(1f)).coerceIn(1.5f, 2.0f)
-                    computeMatchedLandscapeMediaSpec(portraitSpec, mediaRatio)
+                    computeNativePortraitMediaViewportSpec(
+                        hostWidthPx = totalWidth.roundToPx(),
+                        hostHeightPx = totalHeight.roundToPx(),
+                        hostDensityDpi = hostDpi,
+                        viewWidthPx = portraitMainStageWidth.roundToPx(),
+                        viewHeightPx = fullPortraitStageHeight.roundToPx(),
+                    )
+                } else {
+                    portraitSpec
+                }
+            }
+        }
+        val collapsedNativePortraitMediaSpec = remember(isPortraitLayout, totalWidth, totalHeight, portraitMainStageWidth, collapsedPortraitStageHeight, hostDpi, density) {
+            with(density) {
+                if (isPortraitLayout) {
+                    computeNativePortraitMediaViewportSpec(
+                        hostWidthPx = totalWidth.roundToPx(),
+                        hostHeightPx = totalHeight.roundToPx(),
+                        hostDensityDpi = hostDpi,
+                        viewWidthPx = portraitMainStageWidth.roundToPx(),
+                        viewHeightPx = collapsedPortraitStageHeight.roundToPx(),
+                    )
+                } else {
+                    collapsedPortraitSpec
+                }
+            }
+        }
+        val portraitMediaRatio = (effectiveWidth.value / sideViewportHeight.value.coerceAtLeast(1f)).coerceIn(1.5f, 2.0f)
+        val nativeLandscapeMediaSpec = remember(isPortraitLayout, nativePortraitMediaSpec, portraitMediaRatio) {
+            if (isPortraitLayout) {
+                computeMatchedLandscapeMediaSpec(nativePortraitMediaSpec, portraitMediaRatio)
+            } else {
+                SlotAspect.LANDSCAPE.defaultSpec()
+            }
+        }
+        val landscapeSpec = remember(isPortraitLayout, mainColumnWidth, mainStageHeight, portraitMediaRatio, portraitSpec, hostDpi, density) {
+            with(density) {
+                if (isPortraitLayout) {
+                    computeMatchedLandscapeMediaSpec(portraitSpec, portraitMediaRatio)
                 } else {
                     computeAdaptiveViewportSpec(mainColumnWidth.roundToPx(), (mainStageHeight - mainBarHeight - bottomNavAvoidDp).coerceAtLeast(110.dp).roundToPx(), hostDpi)
                 }
@@ -1774,6 +2004,13 @@ fun AppCenterPage(
             if (isPortraitLayout) {
                 targetCinemaSpecs[0] = landscapeSpec
                 targetCinemaSpecs[1] = collapsedPortraitSpec
+                latestNativePortraitMediaSpecs[0] = nativePortraitMediaSpec
+                latestNativePortraitMediaSpecs[1] = collapsedNativePortraitMediaSpec
+                latestNativePortraitMediaSpecs[2] = nativeLandscapeMediaSpec
+            } else {
+                latestNativePortraitMediaSpecs[0] = null
+                latestNativePortraitMediaSpecs[1] = null
+                latestNativePortraitMediaSpecs[2] = null
             }
             latestGameLandscapeFixedSpec[0] = gameLandscapeFixedSpec
             slotBounds.topStripVertical = useVerticalSubStrip
@@ -1794,41 +2031,166 @@ fun AppCenterPage(
                 )
             }
         }
-        var viewportOverrideSlotId by remember { mutableStateOf<String?>(null) }
+        val nativeFullscreenMainSpec = remember(totalWidth, totalHeight, fullscreenBottomTrimDp, hostDpi, nativePortraitMediaSpec.densityDpi, density) {
+            with(density) {
+                computeFullscreenMatchedViewportSpec(
+                    fullWidthPx = totalWidth.roundToPx(),
+                    fullHeightPx = (totalHeight - fullscreenBottomTrimDp).coerceAtLeast(200.dp).roundToPx(),
+                    hostDensityDpi = hostDpi,
+                    lockedDensityDpi = nativePortraitMediaSpec.densityDpi,
+                    maxLongSidePx = 3200,
+                )
+            }
+        }
+        var activeViewportOverrideIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+        val settledImeBottomDp = with(density) { settledImeBottomPx.toDp() }
+        val settledMainAvoidDp = computeSettledImeAvoidDp(
+            settledImeBottomDp = settledImeBottomDp.value,
+            baseAvoidDp = bottomNavAvoidDp.value,
+            maxAvoidDp = mainMaxImeAvoidDp.value,
+        ).dp
+        val settledFullscreenTrimDp = computeSettledImeAvoidDp(
+            settledImeBottomDp = settledImeBottomDp.value,
+            baseAvoidDp = fullscreenBottomTrimDp.value,
+            maxAvoidDp = fullscreenMaxImeAvoidDp.value,
+        ).dp
+        val settledSideAvoidDp = computeSettledImeAvoidDp(
+            settledImeBottomDp = settledImeBottomDp.value,
+            baseAvoidDp = bottomNavAvoidDp.value,
+            maxAvoidDp = sideMaxImeAvoidDp.value,
+        ).dp
+        val topSubSlotsList = topSubSlots.toList()
+
         LaunchedEffect(
             mainFullscreen,
             showingLauncherInMain,
             mainSlot?.slotId,
+            mainPackageName,
+            sidePortraitSlot?.slotId,
+            sidePackageName,
+            topSubSlotsList,
             fullscreenMainSpec,
+            nativeFullscreenMainSpec,
             mainBaseSpec,
+            portraitSpec,
+            nativePortraitMediaSpec,
+            nativeLandscapeMediaSpec,
             mainIsGame,
+            sideIsGame,
+            keyboardMode,
+            settledImeBottomPx,
+            settledMainAvoidDp,
+            settledFullscreenTrimDp,
+            settledSideAvoidDp,
+            isPortraitLayout,
+            totalWidth,
+            totalHeight,
+            portraitMainStageWidth,
+            mainColumnWidth,
+            mainStageHeight,
+            sidePaneWidth,
+            bodyHeight,
+            showLandscapeSide,
+            topCastState.hasActiveMedia,
+            lastTouchedSlotId,
         ) {
-            val targetId = if (!showingLauncherInMain) mainSlot?.slotId else null
-            val prevId = viewportOverrideSlotId
-            if (prevId != null && prevId != targetId) {
-                vdController.clearSlotViewportOverride(prevId)
-            }
-            if (targetId == null) {
-                viewportOverrideSlotId = null
-                return@LaunchedEffect
-            }
-            val currentSlotSpec = vdController.slotsState.value[targetId]?.viewport ?: mainBaseSpec
-            val wantsFullscreenSpec = mainFullscreen &&
-                shouldResizeViewportForFullscreen(currentSlotSpec, fullscreenMainSpec, mainIsGame)
-            if (wantsFullscreenSpec) {
-                vdController.updateSlotViewport(targetId, fullscreenMainSpec)
-                viewportOverrideSlotId = targetId
-            } else {
-                if (prevId == targetId) {
-                    vdController.clearSlotViewportOverride(targetId)
+            val desiredOverrides = LinkedHashMap<String, SlotViewportSpec>()
+            // 竖屏下为抖音/快手（防直播裁两边）及 QQ/TIM（防 checkChangeOfSysDensity 闪退）持续保持物理屏宽度与 DPI 对齐，
+            // 避免收纳到侧边栏或展开/收起顶部播放区后回退至缩放 DPI 虚拟屏。
+            if (isPortraitLayout) {
+                for (sub in topSubSlotsList) {
+                    if (sub != null && shouldUseHostAlignedPortraitViewport(sub.app.packageName)) {
+                        desiredOverrides[sub.slotId] = nativePortraitMediaSpec
+                    }
                 }
-                viewportOverrideSlotId = null
+                sidePortraitSlot?.let { topMediaSlot ->
+                    if (shouldUseHostAlignedPortraitViewport(topMediaSlot.app.packageName)) {
+                        desiredOverrides[topMediaSlot.slotId] = nativeLandscapeMediaSpec
+                    }
+                }
             }
+
+            val mainTargetId = if (!showingLauncherInMain) mainSlot?.slotId else null
+            val mainUseNativeMediaSpec = isPortraitLayout && shouldUseHostAlignedPortraitViewport(mainPackageName)
+            val mainEffectiveBaseSpec = if (mainUseNativeMediaSpec) nativePortraitMediaSpec else mainBaseSpec
+            val mainEffectiveFullscreenSpec = if (mainUseNativeMediaSpec) nativeFullscreenMainSpec else fullscreenMainSpec
+            val mainSettledImeTarget = settledImeBottomPx > 0 &&
+                mainTargetId != null &&
+                (isPortraitLayout || mainFullscreen || !showLandscapeSide || sidePortraitSlot == null || lastTouchedSlotId != sidePortraitSlot?.slotId)
+            if (mainTargetId != null) {
+                val currentSlotSpec = vdController.slotsState.value[mainTargetId]?.viewport ?: mainEffectiveBaseSpec
+                val wantsFullscreenSpec = mainFullscreen &&
+                    shouldResizeViewportForFullscreen(currentSlotSpec, mainEffectiveFullscreenSpec, mainIsGame)
+                val baseForMain = if (wantsFullscreenSpec) mainEffectiveFullscreenSpec else mainEffectiveBaseSpec
+                if (keyboardMode == WorkspaceKeyboardMode.ADJUST_RESIZE &&
+                    mainSettledImeTarget &&
+                    !shouldSkipImeDisplayResize(mainPackageName, mainIsGame)
+                ) {
+                    val shrunkW = with(density) {
+                        (if (mainFullscreen) totalWidth else if (isPortraitLayout) portraitMainStageWidth else mainColumnWidth)
+                            .roundToPx()
+                            .coerceAtLeast(1)
+                    }
+                    val shrunkH = with(density) {
+                        val hDp = if (mainFullscreen) {
+                            totalHeight - settledFullscreenTrimDp
+                        } else {
+                            mainStageHeight - mainBarHeight - settledMainAvoidDp
+                        }
+                        hDp.coerceAtLeast(120.dp).roundToPx().coerceAtLeast(1)
+                    }
+                    val imeMainSpec = computeImeResizedViewportSpec(baseForMain, shrunkW, shrunkH)
+                    if (imeMainSpec.logicalHeight < baseForMain.logicalHeight - 16) {
+                        desiredOverrides[mainTargetId] = imeMainSpec
+                    } else if (wantsFullscreenSpec) {
+                        desiredOverrides[mainTargetId] = mainEffectiveFullscreenSpec
+                    } else if (mainUseNativeMediaSpec) {
+                        desiredOverrides[mainTargetId] = nativePortraitMediaSpec
+                    }
+                } else if (wantsFullscreenSpec) {
+                    desiredOverrides[mainTargetId] = mainEffectiveFullscreenSpec
+                } else if (mainUseNativeMediaSpec) {
+                    desiredOverrides[mainTargetId] = nativePortraitMediaSpec
+                }
+            } else if (isPortraitLayout && mainSlot != null && shouldUseHostAlignedPortraitViewport(mainSlot?.app?.packageName)) {
+                mainSlot?.slotId?.let { desiredOverrides[it] = nativePortraitMediaSpec }
+            }
+
+            val sideTargetId = if (!isPortraitLayout) sidePortraitSlot?.slotId else null
+            val sideSettledImeTarget = settledImeBottomPx > 0 &&
+                !mainFullscreen &&
+                showLandscapeSide &&
+                sideTargetId != null &&
+                !topCastState.hasActiveMedia &&
+                (lastTouchedSlotId == sideTargetId || showingLauncherInMain || mainSlot == null)
+            if (sideTargetId != null &&
+                keyboardMode == WorkspaceKeyboardMode.ADJUST_RESIZE &&
+                sideSettledImeTarget &&
+                !shouldSkipImeDisplayResize(sidePackageName, sideIsGame)
+            ) {
+                val shrunkSideW = with(density) { sidePaneWidth.roundToPx().coerceAtLeast(1) }
+                val shrunkSideH = with(density) {
+                    (bodyHeight - 26.dp - settledSideAvoidDp).coerceAtLeast(120.dp).roundToPx().coerceAtLeast(1)
+                }
+                val imeSideSpec = computeImeResizedViewportSpec(portraitSpec, shrunkSideW, shrunkSideH)
+                if (imeSideSpec.logicalHeight < portraitSpec.logicalHeight - 16) {
+                    desiredOverrides[sideTargetId] = imeSideSpec
+                }
+            }
+
+            for (oldId in activeViewportOverrideIds) {
+                if (oldId !in desiredOverrides) {
+                    vdController.clearSlotViewportOverride(oldId)
+                }
+            }
+            for ((slotId, spec) in desiredOverrides) {
+                vdController.updateSlotViewport(slotId, spec)
+            }
+            activeViewportOverrideIds = desiredOverrides.keys.toSet()
         }
 
         val mainAspect = if (isPortraitLayout) SlotAspect.PORTRAIT else SlotAspect.LANDSCAPE
         val sideAspect = if (isPortraitLayout) SlotAspect.LANDSCAPE else SlotAspect.PORTRAIT
-        val topSubSlotsList = topSubSlots.toList()
         val activePackages = remember(mainSlot, sidePortraitSlot, topSubSlotsList) {
             buildSet {
                 mainSlot?.app?.appKey?.let(::add)
@@ -1836,433 +2198,152 @@ fun AppCenterPage(
                 sidePortraitSlot?.app?.appKey?.let(::add)
             }
         }
-        val anyOverlayOpen = showWorkspaceSettings ||
-            showPinPickerDialog ||
-            showNativeDirectPickerDialog ||
-            showTransferShelf ||
-            edgeIndexActive
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = topSafeInsetDp),
-            verticalArrangement = Arrangement.spacedBy(gap),
-        ) {
-            if (isPortraitLayout) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(gap),
-                ) {
-                    OneStepTopMediaStage(
-                        slot = sidePortraitSlot,
-                        collapsed = portraitMediaCollapsed,
-                        totalHeight = animatedTopMediaTotalHeight.coerceAtLeast(0.dp),
-                        barHeight = topMediaBarHeight,
-                        suggestedApps = mediaSuggestedApps,
-                        mainHasApp = mainSlot != null && !showingLauncherInMain,
-                        onPickApp = { app ->
-                            portraitMediaCollapsed = false
-                            launchInSidePortrait(app)
-                        },
-                        onMoveMainToMedia = {
-                            portraitMediaCollapsed = false
-                            moveMainToPortraitSlot()
-                        },
-                        onToggleCollapsed = {
-                            val nextCollapsed = !portraitMediaCollapsed
-                            portraitMediaCollapsed = nextCollapsed
-                            if (!nextCollapsed) {
-                                sidePortraitSlot?.slotId?.let { vdController.ensureSlotHosted(it, refreshSurface = true) }
-                            }
-                        },
-                        transitionBounds = slotBounds,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+        var mainColorWakeNonce by remember { mutableIntStateOf(0) }
+        var sideColorWakeNonce by remember { mutableIntStateOf(0) }
 
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(gap),
-                    ) {
-                        if (portraitMainOnRight) {
-                            OneStepVerticalSubTaskRail(
-                                width = portraitSideRailWidth,
-                                gap = gap,
-                                slots = topSubSlotsList,
-                                infiniteWindows = infiniteWindows,
-                                mainHasLiveApp = mainSlot != null && !showingLauncherInMain,
-                                onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
-                                transitionBounds = slotBounds,
-                                scrollState = topStripScrollState,
-                                highlightedDropIndex = (activeTopDropTarget as? TopDragDropTarget.TopSlot)?.index,
-                                modifier = Modifier.fillMaxHeight(),
-                            )
-                            OneStepMainStage(
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                                mainSlot = mainSlot,
-                                isPortraitLayout = true,
-                                showingLauncher = showingLauncherInMain || mainSlot == null,
-                                hasOverlay = anyOverlayOpen,
-                                apps = filteredApps,
-                                pinnedPackages = pinnedPackages,
-                                activePackages = activePackages,
-                                searchQuery = searchQuery,
-                                onSearchQueryChange = { searchQuery = it },
-                                shizukuStatus = shizukuStatus,
-                                vdController = vdController,
-                                onOpenShizukuGuide = onOpenShizukuGuide,
-                                onAppClick = { openAppInMain(it) },
-                                onAppLongClick = { showPinPickerDialog = true },
-                                onResumeMainApp = { showingLauncherInMain = false },
-                                onOpenSettings = { showWorkspaceSettings = true },
-                                onOpenTransfer = { showTransferShelf = !showTransferShelf },
-                                transferItemCount = transferItems.size,
-                                hideBuiltInAlphabetRail = edgeIndexEnabled,
-                                transitionBounds = slotBounds,
-                                onExpandCollapsedTopMedia = if (portraitMediaCollapsed && sidePortraitSlot != null) {
-                                    {
-                                        portraitMediaCollapsed = false
-                                        sidePortraitSlot?.slotId?.let { vdController.ensureSlotHosted(it, refreshSurface = true) }
-                                    }
-                                } else {
-                                    null
-                                },
-                                bottomNavAvoidDp = bottomNavAvoidDp,
-                                launcherBottomPadding = effectiveBottomPad,
-                            )
-                        } else {
-                            OneStepMainStage(
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                                mainSlot = mainSlot,
-                                isPortraitLayout = true,
-                                showingLauncher = showingLauncherInMain || mainSlot == null,
-                                hasOverlay = anyOverlayOpen,
-                                apps = filteredApps,
-                                pinnedPackages = pinnedPackages,
-                                activePackages = activePackages,
-                                searchQuery = searchQuery,
-                                onSearchQueryChange = { searchQuery = it },
-                                shizukuStatus = shizukuStatus,
-                                vdController = vdController,
-                                onOpenShizukuGuide = onOpenShizukuGuide,
-                                onAppClick = { openAppInMain(it) },
-                                onAppLongClick = { showPinPickerDialog = true },
-                                onResumeMainApp = { showingLauncherInMain = false },
-                                onOpenSettings = { showWorkspaceSettings = true },
-                                onOpenTransfer = { showTransferShelf = !showTransferShelf },
-                                transferItemCount = transferItems.size,
-                                hideBuiltInAlphabetRail = edgeIndexEnabled,
-                                transitionBounds = slotBounds,
-                                onExpandCollapsedTopMedia = if (portraitMediaCollapsed && sidePortraitSlot != null) {
-                                    {
-                                        portraitMediaCollapsed = false
-                                        sidePortraitSlot?.slotId?.let { vdController.ensureSlotHosted(it, refreshSurface = true) }
-                                    }
-                                } else {
-                                    null
-                                },
-                                bottomNavAvoidDp = bottomNavAvoidDp,
-                                launcherBottomPadding = effectiveBottomPad,
-                            )
-                            OneStepVerticalSubTaskRail(
-                                width = portraitSideRailWidth,
-                                gap = gap,
-                                slots = topSubSlotsList,
-                                infiniteWindows = infiniteWindows,
-                                mainHasLiveApp = mainSlot != null && !showingLauncherInMain,
-                                onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
-                                transitionBounds = slotBounds,
-                                scrollState = topStripScrollState,
-                                highlightedDropIndex = (activeTopDropTarget as? TopDragDropTarget.TopSlot)?.index,
-                                modifier = Modifier.fillMaxHeight(),
-                            )
-                        }
+        WorkspaceStageLayoutBody(
+            topSafeInsetDp = topSafeInsetDp,
+            gap = gap,
+            isPortraitLayout = isPortraitLayout,
+            isCompactPhoneLandscape = isCompactPhoneLandscape,
+            portraitMainOnRight = portraitMainOnRight,
+            mainOnRight = mainOnRight,
+            showLandscapeSide = showLandscapeSide,
+            sidePortraitSlot = sidePortraitSlot,
+            portraitMediaCollapsed = portraitMediaCollapsed,
+            animatedTopMediaTotalHeight = animatedTopMediaTotalHeight,
+            topMediaBarHeight = topMediaBarHeight,
+            mediaSuggestedApps = mediaSuggestedApps,
+            sideSuggestedApps = sideSuggestedApps,
+            mainSlot = mainSlot,
+            showingLauncherInMain = showingLauncherInMain,
+            anyOverlayOpen = anyOverlayOpen,
+            filteredApps = filteredApps,
+            pinnedPackages = pinnedPackages,
+            nativeDirectPackages = nativeDirectSet,
+            hiddenAppCount = hiddenAppKeys.size,
+            activePackages = activePackages,
+            searchQuery = searchQuery,
+            shizukuStatus = shizukuStatus,
+            vdController = vdController,
+            transferItemCount = transferItems.size,
+            edgeIndexEnabled = edgeIndexEnabled,
+            topSubSlotsList = topSubSlotsList,
+            infiniteWindows = infiniteWindows,
+            portraitSideRailWidth = portraitSideRailWidth,
+            compactLandscapeRailWidth = compactLandscapeRailWidth,
+            sidePaneWidth = sidePaneWidth,
+            topRowHeight = topRowHeight,
+            mainEffectiveBottomAvoidDp = mainEffectiveBottomAvoidDp,
+            sideEffectiveBottomAvoidDp = sideEffectiveBottomAvoidDp,
+            effectiveBottomPad = effectiveBottomPad,
+            slotBounds = slotBounds,
+            topStripScrollState = topStripScrollState,
+            highlightedDropIndex = (activeTopDropTarget as? TopDragDropTarget.TopSlot)?.index,
+            topCastState = topCastState,
+            topCastDlnaEnabled = topCastDlnaEnabled,
+            topCastActions = topCastActions,
+            onPickTopMediaApp = { app ->
+                portraitMediaCollapsed = false
+                launchInSidePortrait(app)
+            },
+            onMoveMainToMedia = {
+                portraitMediaCollapsed = false
+                moveMainToPortraitSlot()
+            },
+            onTogglePortraitMediaCollapsed = {
+                val nextCollapsed = !portraitMediaCollapsed
+                portraitMediaCollapsed = nextCollapsed
+                if (!nextCollapsed && !topCastState.hasActiveMedia) {
+                    sidePortraitSlot?.slotId?.let { vdController.ensureSlotHosted(it, refreshSurface = true) }
+                }
+            },
+            onToggleTopCastEnabled = {
+                val next = ShellSettings.setOneStepTopCastDlnaEnabled(context, !topCastDlnaEnabled)
+                topCastDlnaEnabled = next
+                onMessage?.invoke(
+                    if (next) "已开启顶屏 TV 投屏接收（${topCastState.deviceName}）"
+                    else "已关闭顶屏 TV 投屏接收",
+                )
+            },
+            onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
+            onSearchQueryChange = { searchQuery = it },
+            onOpenShizukuGuide = onOpenShizukuGuide,
+            onAppClick = { openAppInMain(it) },
+            onOpenAppInSide = { app ->
+                if (isPortraitLayout) portraitMediaCollapsed = false
+                launchInSidePortrait(app)
+            },
+            onTogglePinApp = { app ->
+                val updated = if (app.appKey in pinnedPackages) {
+                    pinnedPackages.filterNot { it == app.appKey }
+                } else {
+                    pinnedPackages + app.appKey
+                }
+                pinnedPackages = ShellSettings.setOneStepPinnedApps(context, updated)
+                EdgeSwipeAppDrawerOverlay.invalidateCache()
+                onMessage?.invoke(
+                    if (app.appKey in pinnedPackages) "已固定「${app.label}」到常用收藏"
+                    else "已取消固定「${app.label}」",
+                )
+            },
+            onHidePrivacyApp = { app ->
+                val updated = (hiddenAppKeys + app.appKey).distinct()
+                hiddenAppKeys = ShellSettings.setOneStepHiddenApps(context, updated)
+                onMessage?.invoke("已隐藏「${app.label}」，可在设置中恢复")
+            },
+            onToggleNativeDirectApp = { app ->
+                val already = app.packageName in nativeDirectSet || app.appKey in nativeDirectSet
+                val updated = if (already) {
+                    nativeDirectPackages.filterNot { it == app.packageName || it == app.appKey }
+                } else {
+                    nativeDirectPackages + app.packageName
+                }
+                nativeDirectPackages = ShellSettings.setOneStepNativeDirectApps(context, updated)
+                onMessage?.invoke(
+                    if (already) "已将「${app.label}」移出原生屏直出"
+                    else "已将「${app.label}」设为原生屏直出",
+                )
+            },
+            onOpenPinAppsManager = { showPinPickerDialog = true },
+            onOpenHiddenAppsManager = { showHiddenAppsPickerDialog = true },
+            onResumeMainApp = { showingLauncherInMain = false },
+            onOpenSettings = { showWorkspaceSettings = true },
+            onOpenTransfer = { showTransferShelf = !showTransferShelf },
+            onExpandCollapsedTopMedia = if (portraitMediaCollapsed && (sidePortraitSlot != null || topCastState.hasActiveMedia)) {
+                {
+                    portraitMediaCollapsed = false
+                    if (!topCastState.hasActiveMedia) {
+                        sidePortraitSlot?.slotId?.let { vdController.ensureSlotHosted(it, refreshSurface = true) }
                     }
                 }
             } else {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(gap),
-                ) {
-                    if (isCompactPhoneLandscape) {
-                        if (!mainOnRight) {
-                            OneStepVerticalSubTaskRail(
-                                width = compactLandscapeRailWidth,
-                                gap = gap,
-                                slots = topSubSlotsList,
-                                infiniteWindows = infiniteWindows,
-                                mainHasLiveApp = mainSlot != null && !showingLauncherInMain,
-                                onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
-                                visibleSlotCount = FIXED_TOP_SLOT_COUNT,
-                                transitionBounds = slotBounds,
-                                scrollState = topStripScrollState,
-                                highlightedDropIndex = (activeTopDropTarget as? TopDragDropTarget.TopSlot)?.index,
-                                modifier = Modifier.fillMaxHeight(),
-                            )
-                            OneStepMainStage(
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                                mainSlot = mainSlot,
-                                isPortraitLayout = false,
-                                showingLauncher = showingLauncherInMain || mainSlot == null,
-                                hasOverlay = anyOverlayOpen,
-                                apps = filteredApps,
-                                pinnedPackages = pinnedPackages,
-                                activePackages = activePackages,
-                                searchQuery = searchQuery,
-                                onSearchQueryChange = { searchQuery = it },
-                                shizukuStatus = shizukuStatus,
-                                vdController = vdController,
-                                onOpenShizukuGuide = onOpenShizukuGuide,
-                                onAppClick = { openAppInMain(it) },
-                                onAppLongClick = { showPinPickerDialog = true },
-                                onResumeMainApp = { showingLauncherInMain = false },
-                                onOpenSettings = { showWorkspaceSettings = true },
-                                onOpenTransfer = { showTransferShelf = !showTransferShelf },
-                                transferItemCount = transferItems.size,
-                                hideBuiltInAlphabetRail = edgeIndexEnabled,
-                                transitionBounds = slotBounds,
-                                onOpenLandscapeSide = if (!showLandscapeSide) {
-                                    { landscapeSideOpen = true }
-                                } else {
-                                    null
-                                },
-                                bottomNavAvoidDp = bottomNavAvoidDp,
-                                launcherBottomPadding = effectiveBottomPad,
-                            )
-                            if (showLandscapeSide) {
-                                OneStepPortraitSidePane(
-                                    modifier = Modifier.width(sidePaneWidth).fillMaxHeight(),
-                                    slot = sidePortraitSlot,
-                                    paneTitle = "独立竖屏小窗",
-                                    suggestedApps = sideSuggestedApps,
-                                    mainHasApp = mainSlot != null,
-                                    onPickApp = { launchInSidePortrait(it) },
-                                    onMoveMainToPortrait = { moveMainToPortraitSlot() },
-                                    onClosePortrait = {
-                                        sidePortraitSlot?.let { vdController.closeSlot(it.slotId) }
-                                        sidePortraitSlot = null
-                                        landscapeSideOpen = false
-                                    },
-                                    transitionBounds = slotBounds,
-                                    bottomNavAvoidDp = bottomNavAvoidDp,
-                                )
-                            }
-                        } else {
-                            if (showLandscapeSide) {
-                                OneStepPortraitSidePane(
-                                    modifier = Modifier.width(sidePaneWidth).fillMaxHeight(),
-                                    slot = sidePortraitSlot,
-                                    paneTitle = "独立竖屏小窗",
-                                    suggestedApps = sideSuggestedApps,
-                                    mainHasApp = mainSlot != null,
-                                    onPickApp = { launchInSidePortrait(it) },
-                                    onMoveMainToPortrait = { moveMainToPortraitSlot() },
-                                    onClosePortrait = {
-                                        sidePortraitSlot?.let { vdController.closeSlot(it.slotId) }
-                                        sidePortraitSlot = null
-                                        landscapeSideOpen = false
-                                    },
-                                    transitionBounds = slotBounds,
-                                    bottomNavAvoidDp = bottomNavAvoidDp,
-                                )
-                            }
-                            OneStepMainStage(
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                                mainSlot = mainSlot,
-                                isPortraitLayout = false,
-                                showingLauncher = showingLauncherInMain || mainSlot == null,
-                                hasOverlay = anyOverlayOpen,
-                                apps = filteredApps,
-                                pinnedPackages = pinnedPackages,
-                                activePackages = activePackages,
-                                searchQuery = searchQuery,
-                                onSearchQueryChange = { searchQuery = it },
-                                shizukuStatus = shizukuStatus,
-                                vdController = vdController,
-                                onOpenShizukuGuide = onOpenShizukuGuide,
-                                onAppClick = { openAppInMain(it) },
-                                onAppLongClick = { showPinPickerDialog = true },
-                                onResumeMainApp = { showingLauncherInMain = false },
-                                onOpenSettings = { showWorkspaceSettings = true },
-                                onOpenTransfer = { showTransferShelf = !showTransferShelf },
-                                transferItemCount = transferItems.size,
-                                hideBuiltInAlphabetRail = edgeIndexEnabled,
-                                transitionBounds = slotBounds,
-                                onOpenLandscapeSide = if (!showLandscapeSide) {
-                                    { landscapeSideOpen = true }
-                                } else {
-                                    null
-                                },
-                                bottomNavAvoidDp = bottomNavAvoidDp,
-                                launcherBottomPadding = effectiveBottomPad,
-                            )
-                            OneStepVerticalSubTaskRail(
-                                width = compactLandscapeRailWidth,
-                                gap = gap,
-                                slots = topSubSlotsList,
-                                infiniteWindows = infiniteWindows,
-                                mainHasLiveApp = mainSlot != null && !showingLauncherInMain,
-                                onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
-                                visibleSlotCount = FIXED_TOP_SLOT_COUNT,
-                                transitionBounds = slotBounds,
-                                scrollState = topStripScrollState,
-                                highlightedDropIndex = (activeTopDropTarget as? TopDragDropTarget.TopSlot)?.index,
-                                modifier = Modifier.fillMaxHeight(),
-                            )
-                        }
-                    } else if (!showLandscapeSide) {
-                        LandscapeMainWorkspaceColumn(
-                            topRowHeight = topRowHeight,
-                            gap = gap,
-                            topSubSlots = topSubSlotsList,
-                            infiniteWindows = infiniteWindows,
-                            mainSlot = mainSlot,
-                            showingLauncher = showingLauncherInMain || mainSlot == null,
-                            hasOverlay = anyOverlayOpen,
-                            filteredApps = filteredApps,
-                            pinnedPackages = pinnedPackages,
-                            activePackages = activePackages,
-                            searchQuery = searchQuery,
-                            onSearchQueryChange = { searchQuery = it },
-                            shizukuStatus = shizukuStatus,
-                            vdController = vdController,
-                            onOpenShizukuGuide = onOpenShizukuGuide,
-                            onAppClick = { openAppInMain(it) },
-                            onAppLongClick = { showPinPickerDialog = true },
-                            onResumeMainApp = { showingLauncherInMain = false },
-                            onOpenSettings = { showWorkspaceSettings = true },
-                            onOpenTransfer = { showTransferShelf = !showTransferShelf },
-                            transferItemCount = transferItems.size,
-                            hideBuiltInAlphabetRail = edgeIndexEnabled,
-                            onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
-                            slotBounds = slotBounds,
-                            topStripScrollState = topStripScrollState,
-                            highlightedDropIndex = (activeTopDropTarget as? TopDragDropTarget.TopSlot)?.index,
-                            onOpenLandscapeSide = if (!showLandscapeSide) {
-                                { landscapeSideOpen = true }
-                            } else {
-                                null
-                            },
-                            bottomNavAvoidDp = bottomNavAvoidDp,
-                            launcherBottomPadding = effectiveBottomPad,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                        )
-                    } else if (mainOnRight) {
-                        OneStepPortraitSidePane(
-                            modifier = Modifier.width(sidePaneWidth).fillMaxHeight(),
-                            slot = sidePortraitSlot,
-                            paneTitle = "独立竖屏小窗",
-                            suggestedApps = sideSuggestedApps,
-                            mainHasApp = mainSlot != null,
-                            onPickApp = { launchInSidePortrait(it) },
-                            onMoveMainToPortrait = { moveMainToPortraitSlot() },
-                            onClosePortrait = {
-                                sidePortraitSlot?.let { vdController.closeSlot(it.slotId) }
-                                sidePortraitSlot = null
-                                landscapeSideOpen = false
-                            },
-                            transitionBounds = slotBounds,
-                            bottomNavAvoidDp = bottomNavAvoidDp,
-                        )
-                        LandscapeMainWorkspaceColumn(
-                            topRowHeight = topRowHeight,
-                            gap = gap,
-                            topSubSlots = topSubSlotsList,
-                            infiniteWindows = infiniteWindows,
-                            mainSlot = mainSlot,
-                            showingLauncher = showingLauncherInMain || mainSlot == null,
-                            hasOverlay = anyOverlayOpen,
-                            filteredApps = filteredApps,
-                            pinnedPackages = pinnedPackages,
-                            activePackages = activePackages,
-                            searchQuery = searchQuery,
-                            onSearchQueryChange = { searchQuery = it },
-                            shizukuStatus = shizukuStatus,
-                            vdController = vdController,
-                            onOpenShizukuGuide = onOpenShizukuGuide,
-                            onAppClick = { openAppInMain(it) },
-                            onAppLongClick = { showPinPickerDialog = true },
-                            onResumeMainApp = { showingLauncherInMain = false },
-                            onOpenSettings = { showWorkspaceSettings = true },
-                            onOpenTransfer = { showTransferShelf = !showTransferShelf },
-                            transferItemCount = transferItems.size,
-                            hideBuiltInAlphabetRail = edgeIndexEnabled,
-                            onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
-                            slotBounds = slotBounds,
-                            topStripScrollState = topStripScrollState,
-                            highlightedDropIndex = (activeTopDropTarget as? TopDragDropTarget.TopSlot)?.index,
-                            onOpenLandscapeSide = if (!showLandscapeSide) {
-                                { landscapeSideOpen = true }
-                            } else {
-                                null
-                            },
-                            bottomNavAvoidDp = bottomNavAvoidDp,
-                            launcherBottomPadding = effectiveBottomPad,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                        )
-                    } else {
-                        LandscapeMainWorkspaceColumn(
-                            topRowHeight = topRowHeight,
-                            gap = gap,
-                            topSubSlots = topSubSlotsList,
-                            infiniteWindows = infiniteWindows,
-                            mainSlot = mainSlot,
-                            showingLauncher = showingLauncherInMain || mainSlot == null,
-                            hasOverlay = anyOverlayOpen,
-                            filteredApps = filteredApps,
-                            pinnedPackages = pinnedPackages,
-                            activePackages = activePackages,
-                            searchQuery = searchQuery,
-                            onSearchQueryChange = { searchQuery = it },
-                            shizukuStatus = shizukuStatus,
-                            vdController = vdController,
-                            onOpenShizukuGuide = onOpenShizukuGuide,
-                            onAppClick = { openAppInMain(it) },
-                            onAppLongClick = { showPinPickerDialog = true },
-                            onResumeMainApp = { showingLauncherInMain = false },
-                            onOpenSettings = { showWorkspaceSettings = true },
-                            onOpenTransfer = { showTransferShelf = !showTransferShelf },
-                            transferItemCount = transferItems.size,
-                            hideBuiltInAlphabetRail = edgeIndexEnabled,
-                            onStashFromMain = { slotIdx -> stashMainToTopSlot(slotIdx) },
-                            slotBounds = slotBounds,
-                            topStripScrollState = topStripScrollState,
-                            highlightedDropIndex = (activeTopDropTarget as? TopDragDropTarget.TopSlot)?.index,
-                            onOpenLandscapeSide = if (!showLandscapeSide) {
-                                { landscapeSideOpen = true }
-                            } else {
-                                null
-                            },
-                            bottomNavAvoidDp = bottomNavAvoidDp,
-                            launcherBottomPadding = effectiveBottomPad,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                        )
-                        OneStepPortraitSidePane(
-                            modifier = Modifier.width(sidePaneWidth).fillMaxHeight(),
-                            slot = sidePortraitSlot,
-                            paneTitle = "独立竖屏小窗",
-                            suggestedApps = sideSuggestedApps,
-                            mainHasApp = mainSlot != null,
-                            onPickApp = { launchInSidePortrait(it) },
-                            onMoveMainToPortrait = { moveMainToPortraitSlot() },
-                            onClosePortrait = {
-                                sidePortraitSlot?.let { vdController.closeSlot(it.slotId) }
-                                sidePortraitSlot = null
-                                landscapeSideOpen = false
-                            },
-                            transitionBounds = slotBounds,
-                            bottomNavAvoidDp = bottomNavAvoidDp,
-                        )
-                    }
-                }
-            }
-        }
+                null
+            },
+            onOpenLandscapeSide = if (!showLandscapeSide) {
+                { landscapeSideOpen = true }
+            } else {
+                null
+            },
+            onSearchExpandedChange = { launcherSearchExpanded = it },
+            onPickSideApp = { launchInSidePortrait(it) },
+            onMoveMainToPortrait = { moveMainToPortraitSlot() },
+            onCloseSidePortrait = {
+                sidePortraitSlot?.let { vdController.closeSlot(it.slotId) }
+                sidePortraitSlot = null
+                landscapeSideOpen = false
+            },
+        )
 
+        val mainImeBottomAnchored = mainFallbackImeActive && (
+            if (mainFullscreen) {
+                fullscreenEffectiveBottomTrimDp > fullscreenBottomTrimDp + 1.dp
+            } else {
+                mainEffectiveBottomAvoidDp > bottomNavAvoidDp + 1.dp
+            }
+            )
+        val sideImeBottomAnchored = sideFallbackImeActive && sideEffectiveBottomAvoidDp > bottomNavAvoidDp + 1.dp
         val livePlacements = remember(
             topSubSlotsList,
             sidePortraitSlot,
@@ -2271,8 +2352,11 @@ fun AppCenterPage(
             sideAspect,
             isPortraitLayout,
             portraitMediaCollapsed,
+            topCastState.hasActiveMedia,
             mainFullscreen,
             showingLauncherInMain,
+            mainImeBottomAnchored,
+            sideImeBottomAnchored,
         ) {
             buildList {
                 val seen = HashSet<String>()
@@ -2298,7 +2382,8 @@ fun AppCenterPage(
                                 role = LiveSlotRole.SIDE,
                                 zoneKey = SideZone,
                                 slotAspect = sideAspect,
-                                visible = !isPortraitLayout || !portraitMediaCollapsed,
+                                visible = !topCastState.hasActiveMedia && (!isPortraitLayout || !portraitMediaCollapsed),
+                                imeBottomAnchored = sideImeBottomAnchored,
                             ),
                         )
                     }
@@ -2314,6 +2399,7 @@ fun AppCenterPage(
                                 slotAspect = mainAspect,
                                 visible = !showingLauncherInMain,
                                 isFullscreen = isMainFullscreenActive,
+                                imeBottomAnchored = mainImeBottomAnchored,
                             ),
                         )
                     }
@@ -2338,6 +2424,10 @@ fun AppCenterPage(
             onTopDropOnSide = { from ->
                 portraitMediaCollapsed = false
                 swapTopSlotWithSide(from)
+            },
+            onOpenProxyInputForSlot = { slotId ->
+                proxyInputTargetSlotId = slotId
+                showVirtualProxyInput = true
             },
             onTopTap = { idx -> swapTopSlotWithMain(idx) },
             onTopDismiss = { idx -> dismissTopSlot(idx) },
@@ -2369,17 +2459,9 @@ fun AppCenterPage(
             },
             onMainStash = { stashMainToTopSlot(null) },
             onMainMoveToSide = { moveMainToPortraitSlot() },
-            onMainShowLauncher = {
-                val targetId = mainSlot?.slotId
-                runWithTransitionSnapshots(listOfNotNull(targetId)) {
-                    showingLauncherInMain = true
-                }
-            },
+            onMainShowLauncher = { showingLauncherInMain = true },
             onMainToggleFullscreen = {
-                val targetId = mainSlot?.slotId
-                runWithTransitionSnapshots(listOfNotNull(targetId)) {
-                    mainFullscreen = !mainFullscreen
-                }
+                mainFullscreen = !mainFullscreen
             },
             onMainOpenTransfer = { showTransferShelf = !showTransferShelf },
             onMainEjectToNative = {
@@ -2415,10 +2497,12 @@ fun AppCenterPage(
             } else {
                 null
             },
-            onMainExpandCollapsedTopMedia = if (isPortraitLayout && portraitMediaCollapsed && sidePortraitSlot != null) {
+            onMainExpandCollapsedTopMedia = if (isPortraitLayout && portraitMediaCollapsed && (sidePortraitSlot != null || topCastState.hasActiveMedia)) {
                 {
                     portraitMediaCollapsed = false
-                    sidePortraitSlot?.slotId?.let { vdController.ensureSlotHosted(it, refreshSurface = true) }
+                    if (!topCastState.hasActiveMedia) {
+                        sidePortraitSlot?.slotId?.let { vdController.ensureSlotHosted(it, refreshSurface = true) }
+                    }
                 }
             } else {
                 null
@@ -2433,14 +2517,15 @@ fun AppCenterPage(
                 }
             },
             onSlotInteracted = { touchedId ->
+                if (touchedId == mainSlot?.slotId) mainColorWakeNonce++
+                if (touchedId == sidePortraitSlot?.slotId) sideColorWakeNonce++
                 if (lastTouchedSlotId != touchedId) {
                     lastTouchedSlotId = touchedId
+                    if (keyboardMode == WorkspaceKeyboardMode.LOCAL_IME) {
+                        vdController.focusSlot(touchedId)
+                    }
                 }
-                vdController.focusSlot(touchedId)
             },
-            useSurfaceViewEngine = useSurfaceViewEngine,
-            transitionSnapshots = transitionSnapshots,
-            onConsumeTransitionSnapshot = { slotId -> consumeTransitionSnapshot(slotId) },
             frozenTopThumbs = topSlotFrozenThumbs,
             pinnedLiveTopSlotIds = pinnedLiveTopSlotIds,
             showKeepLivePinButton = autoFreezeTopSlots,
@@ -2457,13 +2542,20 @@ fun AppCenterPage(
         GlobalEdgeAppIndexOverlay(
             enabled = edgeIndexEnabled,
             side = edgeIndexSide,
-            suppressed = showWorkspaceSettings || showPinPickerDialog || showNativeDirectPickerDialog || showTransferShelf,
+            suppressed = showWorkspaceSettings ||
+                showPinPickerDialog ||
+                showNativeDirectPickerDialog ||
+                showHiddenAppsPickerDialog ||
+                showTransferShelf ||
+                showVirtualProxyInput,
             hostBounds = activeMainBounds,
             topInset = edgeIndexTopInset,
             apps = orderedApps,
             activePackages = activePackages,
             onActiveChange = { edgeIndexActive = it },
-            onLaunchInMain = { app -> openAppInMain(app) },
+            onLaunchInMain = { app ->
+                openAppInMain(app)
+            },
             onLaunchInSide = { app ->
                 mainFullscreen = false
                 launchInSidePortrait(app)
@@ -2472,7 +2564,7 @@ fun AppCenterPage(
         )
 
         val bottomNavBackdropPlan = resolveBottomNavBackdropPlan(
-            bottomNavAvoidDp = bottomNavAvoidDp.value,
+            bottomNavAvoidDp = if (fallbackImeActive && imeBottomDp > bottomNavAvoidDp) 0f else bottomNavAvoidDp.value,
             isPortraitLayout = isPortraitLayout,
             mainHasLiveApp = mainSlot != null && !showingLauncherInMain,
             mainFullscreen = mainFullscreen,
@@ -2482,53 +2574,47 @@ fun AppCenterPage(
             sideHasLiveApp = sidePortraitSlot != null,
             landscapeMainOnRight = mainOnRight,
         )
-        val mainSampleSlotId = if (bottomNavAvoidDp > 0.dp && !showingLauncherInMain) mainSlot?.slotId else null
-        val sideSampleSlotId = if (bottomNavAvoidDp > 0.dp && showLandscapeSide) sidePortraitSlot?.slotId else null
+        val mainSampleSlotId = if (bottomNavAvoidDp > 0.dp && !mainFallbackImeActive && !showingLauncherInMain) mainSlot?.slotId else null
+        val sideSampleSlotId = if (bottomNavAvoidDp > 0.dp && !sideFallbackImeActive && showLandscapeSide) sidePortraitSlot?.slotId else null
         var mainBottomColorRaw by remember(mainSampleSlotId) { mutableStateOf<Color?>(null) }
         var sideBottomColorRaw by remember(sideSampleSlotId) { mutableStateOf<Color?>(null) }
 
-        LaunchedEffect(mainSampleSlotId, isHostForeground) {
+        LaunchedEffect(mainSampleSlotId, isHostForeground, mainColorWakeNonce) {
             if (mainSampleSlotId == null || !isHostForeground) return@LaunchedEffect
+            var prevArgb: Int? = null
+            var unchangedStreak = 0
             while (true) {
                 val sample = OneStepSlotSnapshotRegistry.sampleTinyBitmapPixels(mainSampleSlotId, 16)
                 val argb = if (sample != null) {
                     computeBottomEdgeMedianColor(sample.first, sample.second, sample.third)
                 } else {
-                    val bmp = withTimeoutOrNull(80L) {
-                        suspendCancellableCoroutine<android.graphics.Bitmap?> { cont ->
-                            OneStepSlotSnapshotRegistry.captureBitmapAsync(
-                                slotId = mainSampleSlotId,
-                                maxLongEdgePx = 24,
-                                timeoutMs = 60L,
-                            ) { captured ->
-                                if (cont.isActive) cont.resume(captured)
-                                else runCatching { captured?.recycle() }
-                            }
-                        }
-                    }
-                    if (bmp != null) {
-                        try {
-                            val w = bmp.width
-                            val h = bmp.height
-                            val px = IntArray(w * h)
-                            bmp.getPixels(px, 0, w, 0, 0, w, h)
-                            computeBottomEdgeMedianColor(px, w, h)
-                        } finally {
-                            runCatching { bmp.recycle() }
-                        }
-                    } else {
-                        null
-                    }
+                    null
                 }
+                val changed = argb != null && argb != prevArgb
                 if (argb != null) {
-                    mainBottomColorRaw = Color(argb)
+                    if (changed) {
+                        mainBottomColorRaw = Color(argb)
+                        prevArgb = argb
+                        unchangedStreak = 0
+                    } else {
+                        unchangedStreak++
+                    }
                 }
-                delay(350L)
+                delay(
+                    computeNextColorSampleDelayMs(
+                        colorChanged = changed,
+                        unchangedStreak = unchangedStreak,
+                        baseDelayMs = 350L,
+                        maxDelayMs = 1_200L,
+                    ),
+                )
             }
         }
 
-        LaunchedEffect(sideSampleSlotId, isHostForeground) {
+        LaunchedEffect(sideSampleSlotId, isHostForeground, sideColorWakeNonce) {
             if (sideSampleSlotId == null || !isHostForeground) return@LaunchedEffect
+            var prevArgb: Int? = null
+            var unchangedStreak = 0
             while (true) {
                 val sample = OneStepSlotSnapshotRegistry.sampleTinyBitmapPixels(sideSampleSlotId, 16)
                 val argb = if (sample != null) {
@@ -2536,10 +2622,24 @@ fun AppCenterPage(
                 } else {
                     null
                 }
+                val changed = argb != null && argb != prevArgb
                 if (argb != null) {
-                    sideBottomColorRaw = Color(argb)
+                    if (changed) {
+                        sideBottomColorRaw = Color(argb)
+                        prevArgb = argb
+                        unchangedStreak = 0
+                    } else {
+                        unchangedStreak++
+                    }
                 }
-                delay(450L)
+                delay(
+                    computeNextColorSampleDelayMs(
+                        colorChanged = changed,
+                        unchangedStreak = unchangedStreak,
+                        baseDelayMs = 450L,
+                        maxDelayMs = 1_500L,
+                    ),
+                )
             }
         }
 
@@ -2554,93 +2654,106 @@ fun AppCenterPage(
             label = "sideBottomNavColor",
         )
 
-        if (bottomNavAvoidDp > 0.dp) {
-            if (bottomNavBackdropPlan.showFullWidthBackdrop && mainFullscreen) {
-                if (animatedMainBottomColor.alpha > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(bottomNavAvoidDp)
-                            .background(animatedMainBottomColor)
-                            .zIndex(18f),
-                    )
-                }
-            } else if (isCompactPhoneLandscape) {
-                // 手机横屏三栏（竖轨 + 主舞台 + 可选侧窗）：用同宽 Row 像素级对齐每个窗口底部原底色，竖轨保持透明沉浸
-                val mainColor = if (bottomNavBackdropPlan.showMainBackdrop || bottomNavBackdropPlan.showFullWidthBackdrop) {
-                    animatedMainBottomColor
-                } else {
-                    Color.Transparent
-                }
-                val sideColor = if (bottomNavBackdropPlan.showSideBackdrop || bottomNavBackdropPlan.showFullWidthBackdrop) {
-                    animatedSideBottomColor
-                } else {
-                    Color.Transparent
-                }
+        if ((mainFallbackImeActive || sideFallbackImeActive) && imeBottomDp > bottomNavAvoidDp) {
+            // 物理屏键盘淡入/滑入过渡瞬间在避让区垫深色过渡底板，避免主屏容器先收缩露出底层壁纸“破洞”
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(imeBottomDp)
+                    .background(Color(0xFF141820))
+                    .zIndex(0.2f),
+            )
+        }
+
+        WorkspaceBottomNavBackdropOverlay(
+            bottomNavAvoidDp = bottomNavAvoidDp,
+            bottomNavBackdropPlan = bottomNavBackdropPlan,
+            mainFullscreen = mainFullscreen,
+            isCompactPhoneLandscape = isCompactPhoneLandscape,
+            isPortraitLayout = isPortraitLayout,
+            mainOnRight = mainOnRight,
+            showLandscapeSide = showLandscapeSide,
+            gap = gap,
+            compactLandscapeRailWidth = compactLandscapeRailWidth,
+            sidePaneWidth = sidePaneWidth,
+            mainColumnWidth = mainColumnWidth,
+            portraitMainStageWidth = portraitMainStageWidth,
+            animatedMainBottomColor = animatedMainBottomColor,
+            animatedSideBottomColor = animatedSideBottomColor,
+        )
+
+        AnimatedVisibility(
+            visible = activeHostAnomaly != null && !showWorkspaceSettings,
+            enter = slideInVertically(tween(200)) { -it } + fadeIn(tween(200)),
+            exit = slideOutVertically(tween(180)) { -it } + fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = maxOf(statusBarHeightDp, cutoutTopDp) + 8.dp, start = 12.dp, end = 12.dp)
+                .zIndex(28f),
+        ) {
+            activeHostAnomaly?.let { anomaly ->
                 Row(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(bottomNavAvoidDp)
-                        .zIndex(18f),
-                    horizontalArrangement = Arrangement.spacedBy(gap),
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xEE2A1C08))
+                        .border(0.9.dp, Color(0xFFF59E0B).copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (!mainOnRight) {
-                        Box(modifier = Modifier.width(compactLandscapeRailWidth).fillMaxHeight())
-                        Box(modifier = Modifier.weight(1f).fillMaxHeight().background(mainColor))
-                        if (showLandscapeSide) {
-                            Box(modifier = Modifier.width(sidePaneWidth).fillMaxHeight().background(sideColor))
-                        }
-                    } else {
-                        if (showLandscapeSide) {
-                            Box(modifier = Modifier.width(sidePaneWidth).fillMaxHeight().background(sideColor))
-                        }
-                        Box(modifier = Modifier.weight(1f).fillMaxHeight().background(mainColor))
-                        Box(modifier = Modifier.width(compactLandscapeRailWidth).fillMaxHeight())
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = anomaly.title,
+                            color = Color(0xFFFDE68A),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = anomaly.detail,
+                            color = Color.White.copy(alpha = 0.84f),
+                            fontSize = 10.5.sp,
+                            lineHeight = 14.sp,
+                        )
                     }
-                }
-            } else if (bottomNavBackdropPlan.showFullWidthBackdrop) {
-                if (animatedMainBottomColor.alpha > 0f) {
                     Box(
                         modifier = Modifier
-                            .align(if (mainOnRight) Alignment.BottomEnd else Alignment.BottomStart)
-                            .width(mainColumnWidth)
-                            .height(bottomNavAvoidDp)
-                            .background(animatedMainBottomColor)
-                            .zIndex(18f),
-                    )
-                }
-                if (animatedSideBottomColor.alpha > 0f) {
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFFF59E0B).copy(alpha = 0.24f))
+                            .border(0.7.dp, Color(0xFFF59E0B).copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                activeHostAnomaly = null
+                                onOpenShizukuGuide()
+                            }
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "切直连",
+                            color = Color(0xFFFEF3C7),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     Box(
                         modifier = Modifier
-                            .align(if (mainOnRight) Alignment.BottomStart else Alignment.BottomEnd)
-                            .width(sidePaneWidth)
-                            .height(bottomNavAvoidDp)
-                            .background(animatedSideBottomColor)
-                            .zIndex(18f),
-                    )
-                }
-            } else {
-                if (bottomNavBackdropPlan.showMainBackdrop && animatedMainBottomColor.alpha > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .align(if (bottomNavBackdropPlan.mainAlignEnd) Alignment.BottomEnd else Alignment.BottomStart)
-                            .width(if (isPortraitLayout) portraitMainStageWidth else mainColumnWidth)
-                            .height(bottomNavAvoidDp)
-                            .background(animatedMainBottomColor)
-                            .zIndex(18f),
-                    )
-                }
-                if (bottomNavBackdropPlan.showSideBackdrop && animatedSideBottomColor.alpha > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .align(if (bottomNavBackdropPlan.sideAlignEnd) Alignment.BottomEnd else Alignment.BottomStart)
-                            .width(sidePaneWidth)
-                            .height(bottomNavAvoidDp)
-                            .background(animatedSideBottomColor)
-                            .zIndex(18f),
-                    )
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .clickable(role = Role.Button) { activeHostAnomaly = null },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "×",
+                            color = Color.White.copy(alpha = 0.82f),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
             }
         }
@@ -2650,6 +2763,10 @@ fun AppCenterPage(
             maxLiveSlots = maxLiveSlots,
             swapInPlace = swapInPlace,
             autoPromoteLandscape = autoPromoteLandscape,
+            topCastDlnaEnabled = topCastDlnaEnabled,
+            topCastIgnoreAudioFocus = topCastIgnoreAudioFocus,
+            topCastDeviceName = topCastState.deviceName,
+            topCastStatusSummary = topCastState.formatOptionsSummary(topCastDlnaEnabled),
             edgeIndexEnabled = edgeIndexEnabled,
             edgeIndexSide = edgeIndexSide,
             cornerTriggerEnabled = cornerTriggerEnabled,
@@ -2660,14 +2777,18 @@ fun AppCenterPage(
             gestureBarAvoidance = gestureBarAvoidance,
             autoHideThreeButtonNav = autoHideThreeButtonNav,
             keepStatusBar = keepStatusBar,
-            useSurfaceViewEngine = useSurfaceViewEngine,
+            keyboardMode = keyboardMode,
             forceHighRefreshRate = forceHighRefreshRate,
             autoFreezeTopSlots = autoFreezeTopSlots,
             nativeDirectAppCount = nativeDirectPackages.size,
+            hiddenAppCount = hiddenAppKeys.size,
             shizukuStatus = shizukuStatus,
             diagnosticLogEnabled = diagnosticLogEnabled,
             diagnosticSnapshotCount = diagnosticSnapshotCount,
             diagnosticBusy = isExportingLogs || isCapturingSnapshot,
+            appVersionName = BuildConfig.VERSION_NAME,
+            updateState = appUpdateState,
+            qqGroupNumber = OFFICIAL_QQ_GROUP_NUMBER,
         )
         val optionsCallbacks = WorkspaceOptionsCallbacks(
             onInfiniteWindowsChange = { enabled ->
@@ -2687,6 +2808,16 @@ fun AppCenterPage(
             },
             onAutoPromoteLandscapeChange = { enabled ->
                 autoPromoteLandscape = ShellSettings.setOneStepAutoPromoteLandscape(context, enabled)
+            },
+            onTopCastDlnaEnabledChange = { enabled ->
+                topCastDlnaEnabled = ShellSettings.setOneStepTopCastDlnaEnabled(context, enabled)
+                onMessage?.invoke(
+                    if (enabled) "已开启顶屏 TV 投屏接收（${topCastState.deviceName}）"
+                    else "已关闭顶屏 TV 投屏接收",
+                )
+            },
+            onTopCastIgnoreAudioFocusChange = { ignore ->
+                topCastIgnoreAudioFocus = ShellSettings.setOneStepTopCastIgnoreAudioFocus(context, ignore)
             },
             onEdgeIndexEnabledChange = { enabled ->
                 edgeIndexEnabled = ShellSettings.setOneStepEdgeIndexEnabled(context, enabled)
@@ -2753,12 +2884,26 @@ fun AppCenterPage(
                 onSystemBarsConfigChanged()
                 onMessage?.invoke(if (enabled) "已开启状态栏常驻显示" else "已关闭状态栏常驻（全屏沉浸）")
             },
-            onUseSurfaceViewEngineChange = { enabled ->
-                useSurfaceViewEngine = ShellSettings.setOneStepSurfaceViewEngine(context, enabled)
-                onMessage?.invoke(
-                    if (enabled) "已切换为 SurfaceView 硬件直出引擎（流畅优先）"
-                    else "已切换为 TextureView 引擎（兼容优先）",
-                )
+            onKeyboardModeChange = { mode ->
+                if (mode != keyboardMode && !isRestartingForKeyboardMode) {
+                    isRestartingForKeyboardMode = true
+                    ShellSettings.setOneStepKeyboardMode(context, mode)
+                    showWorkspaceSettings = false
+                    val hint = when (mode) {
+                        WorkspaceKeyboardMode.ADJUST_PAN -> "已切换方案 1，正在重启 One Step…"
+                        WorkspaceKeyboardMode.ADJUST_RESIZE -> "已切换方案 2，正在重启 One Step…"
+                        WorkspaceKeyboardMode.LOCAL_IME -> "已切换方案 3，正在重启 One Step…"
+                    }
+                    onMessage?.invoke(hint)
+                    diagScope.launch {
+                        // 先同步释放全部虚拟屏与托管服务，等待远端 Shizuku 完成清理后再冷重启，
+                        // 彻底消除动态切换 imePolicy 与 FLAG_ALT_FOCUSABLE_IM 导致的无法弹键盘问题。
+                        vdController.clearFocusCache()
+                        vdController.stopHosting()
+                        delay(220L)
+                        onRestartApp()
+                    }
+                }
             },
             onForceHighRefreshRateChange = { enabled ->
                 forceHighRefreshRate = ShellSettings.setOneStepForceHighRefreshRate(context, enabled)
@@ -2802,17 +2947,22 @@ fun AppCenterPage(
                 showWorkspaceSettings = false
                 showNativeDirectPickerDialog = true
             },
+            onCustomizeHiddenApps = {
+                showWorkspaceSettings = false
+                showHiddenAppsPickerDialog = true
+            },
             onClearAllSlots = {
+                topCastController.stopPlayback()
                 vdController.closeAllSlots()
                 mainSlot = null
                 mainFullscreen = false
                 sidePortraitSlot = null
+                showVirtualProxyInput = false
                 topSubSlots.clear()
                 repeat(FIXED_TOP_SLOT_COUNT) { topSubSlots.add(null) }
                 topSlotFrozenThumbs.clear()
                 topSlotLastActiveUptimeMs.clear()
                 pinnedLiveTopSlotIds = emptySet()
-                transitionSnapshots.clear()
                 showingLauncherInMain = true
                 showWorkspaceSettings = false
             },
@@ -2888,7 +3038,55 @@ fun AppCenterPage(
                     onMessage?.invoke("已清空诊断日志与现场快照")
                 }
             },
-            onDismiss = { showWorkspaceSettings = false },
+            onCheckAppUpdate = {
+                if (appUpdateState != AppUpdateUiState.Checking) {
+                    appUpdateCheckJob?.cancel()
+                    appUpdateState = AppUpdateUiState.Checking
+                    appUpdateCheckJob = diagScope.launch {
+                        val result = AppUpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
+                        appUpdateState = result
+                        when (result) {
+                            is AppUpdateUiState.UpdateAvailable ->
+                                onMessage?.invoke("发现新版本 ${result.release.tagName}")
+                            is AppUpdateUiState.UpToDate ->
+                                onMessage?.invoke("当前已是最新版本（${result.latestVersion}）")
+                            is AppUpdateUiState.Error ->
+                                onMessage?.invoke(result.message)
+                            else -> Unit
+                        }
+                    }
+                }
+            },
+            onOpenReleaseUrl = { url ->
+                val opened = openExternalWebUrl(context, url)
+                if (!opened) {
+                    copyTextToClipboard(context, "One Step 下载地址", url)
+                    onMessage?.invoke("未找到可用浏览器，已复制链接到剪贴板")
+                }
+            },
+            onJoinQqGroup = {
+                showWorkspaceSettings = false
+                val opened = openOfficialQqGroup(context, OFFICIAL_QQ_GROUP_NUMBER)
+                if (opened) {
+                    onMessage?.invoke("正在打开 QQ 交流群（$OFFICIAL_QQ_GROUP_NUMBER）")
+                } else {
+                    onMessage?.invoke("未检测到 QQ，已复制群号 $OFFICIAL_QQ_GROUP_NUMBER，请在 QQ 中搜索加入")
+                }
+            },
+            onCopyQqGroupNumber = {
+                copyTextToClipboard(context, "One Step QQ 交流群", OFFICIAL_QQ_GROUP_NUMBER)
+                onMessage?.invoke("已复制 QQ 群号：$OFFICIAL_QQ_GROUP_NUMBER")
+            },
+            onOpenModeHub = onOpenModeHub?.let { openHub ->
+                {
+                    showWorkspaceSettings = false
+                    openHub()
+                }
+            },
+            onDismiss = {
+                showWorkspaceSettings = false
+                onSettingsDismissed?.invoke()
+            },
         )
 
         AnimatedVisibility(
@@ -2904,7 +3102,7 @@ fun AppCenterPage(
             )
         }
 
-        if (diagnosticLogEnabled && !showWorkspaceSettings && !showPinPickerDialog && !showNativeDirectPickerDialog) {
+        if (diagnosticLogEnabled && !showWorkspaceSettings && !showPinPickerDialog && !showNativeDirectPickerDialog && !showHiddenAppsPickerDialog) {
             val maxDragXPx = with(density) { (totalWidth * 0.42f).toPx() }
             val maxDragYPx = with(density) { (totalHeight - 80.dp).coerceAtLeast(120.dp).toPx() }
             DiagnosticQuickCapturePill(
@@ -2925,10 +3123,11 @@ fun AppCenterPage(
         if (showPinPickerDialog) {
             Box(modifier = Modifier.fillMaxSize().zIndex(35f)) {
                 OneStepPinAppsDialog(
-                    allApps = rawApps,
+                    allApps = visibleApps,
                     initialPinned = pinnedPackages,
                     onSave = { updated ->
                         pinnedPackages = ShellSettings.setOneStepPinnedApps(context, updated)
+                        EdgeSwipeAppDrawerOverlay.invalidateCache()
                         showPinPickerDialog = false
                         onMessage?.invoke("已固定 ${updated.size} 个常用应用")
                     },
@@ -2951,6 +3150,29 @@ fun AppCenterPage(
                         onMessage?.invoke("已更新原生屏直出名单（共 ${updated.size} 项）")
                     },
                     onDismiss = { showNativeDirectPickerDialog = false },
+                )
+            }
+        }
+
+        if (showHiddenAppsPickerDialog) {
+            Box(modifier = Modifier.fillMaxSize().zIndex(35f)) {
+                OneStepPinAppsDialog(
+                    allApps = rawApps,
+                    initialPinned = hiddenAppKeys,
+                    titlePrefix = "隐私应用隐藏",
+                    subtitle = "勾选的应用及其分身将被隐藏，不会出现在模式一与模式二的应用列表、搜索栏及侧滑索引中；可随时在此取消勾选恢复显示。",
+                    headerIcon = Icons.Default.VisibilityOff,
+                    accentColor = Color(0xFFA78BFA),
+                    sortSelectedFirst = true,
+                    onSave = { updated ->
+                        hiddenAppKeys = ShellSettings.setOneStepHiddenApps(context, updated)
+                        showHiddenAppsPickerDialog = false
+                        onMessage?.invoke(
+                            if (hiddenAppKeys.isEmpty()) "已取消全部隐私应用隐藏"
+                            else "已隐藏 ${hiddenAppKeys.size} 个隐私应用",
+                        )
+                    },
+                    onDismiss = { showHiddenAppsPickerDialog = false },
                 )
             }
         }
@@ -3001,7 +3223,7 @@ fun AppCenterPage(
         }
 
         AnimatedVisibility(
-            visible = showTransferShelf && !showWorkspaceSettings && !showPinPickerDialog,
+            visible = showTransferShelf && !showWorkspaceSettings && !showPinPickerDialog && !showHiddenAppsPickerDialog,
             enter = DeskMotion.expandFadeEnter(),
             exit = DeskMotion.collapseFadeExit(),
             label = "transferShelfOverlay",
@@ -3045,16 +3267,15 @@ fun AppCenterPage(
                 },
                 onCaptureCurrentScreen = {
                     val src = captureSourceSlot ?: return@OneStepTransferOverlay
-                    OneStepSlotSnapshotRegistry.captureBitmapAsync(src.slotId) { bmp ->
-                        if (bmp == null) {
-                            onMessage?.invoke("当前窗口暂无可抓取画面")
-                        } else {
-                            diagScope.launch {
-                                val item = OneStepTransferRepository.importBitmapSnapshot(context, bmp, src.app.label)
-                                if (item != null) {
-                                    transferTab = TransferShelfTab.SHARED
-                                    onMessage?.invoke("已抓取「${src.app.label}」画面，按住卡片可拖给任意窗口")
-                                }
+                    val bmp = OneStepSlotSnapshotRegistry.captureBitmap(src.slotId)
+                    if (bmp == null) {
+                        onMessage?.invoke("当前窗口暂无可抓取画面")
+                    } else {
+                        diagScope.launch {
+                            val item = OneStepTransferRepository.importBitmapSnapshot(context, bmp, src.app.label)
+                            if (item != null) {
+                                transferTab = TransferShelfTab.SHARED
+                                onMessage?.invoke("已抓取「${src.app.label}」画面，按住卡片可拖给任意窗口")
                             }
                         }
                     }
@@ -3164,6 +3385,53 @@ fun AppCenterPage(
             )
         }
 
+        val proxyInputTargets = remember(mainSlot, sidePortraitSlot, showingLauncherInMain) {
+            buildList {
+                val seen = HashSet<String>()
+                if (!showingLauncherInMain) mainSlot?.let { s -> if (seen.add(s.slotId)) add(s) }
+                sidePortraitSlot?.let { s -> if (seen.add(s.slotId)) add(s) }
+            }
+        }
+        AnimatedVisibility(
+            visible = showVirtualProxyInput && !showWorkspaceSettings && !showPinPickerDialog && !showNativeDirectPickerDialog && !showHiddenAppsPickerDialog,
+            enter = fadeIn(tween(150)) + slideInVertically(tween(180)) { it / 2 },
+            exit = fadeOut(tween(130)) + slideOutVertically(tween(150)) { it / 2 },
+            label = "virtualProxyInputOverlay",
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .zIndex(33f),
+        ) {
+            VirtualProxyInputOverlay(
+                targets = proxyInputTargets,
+                selectedSlotId = proxyInputTargetSlotId ?: lastTouchedSlotId ?: proxyInputTargets.firstOrNull()?.slotId,
+                onSelectTarget = { nextId ->
+                    proxyInputTargetSlotId = nextId
+                    lastTouchedSlotId = nextId
+                },
+                showFloatKeyboardHint = !proxyInputHintDismissed,
+                onDismissFloatKeyboardHint = {
+                    proxyInputHintDismissed = ShellSettings.setOneStepProxyInputFloatHintDismissed(context, true)
+                },
+                onSendText = { targetId, textContent, sendEnter ->
+                    diagScope.launch {
+                        val ok = deliverProxyTextToSlot(
+                            context = context,
+                            vdController = vdController,
+                            slotId = targetId,
+                            text = textContent,
+                            sendEnter = sendEnter,
+                        )
+                        if (!ok) {
+                            onMessage?.invoke("回传失败：请确认目标窗口处于运行态且已选中输入框")
+                        } else if (!sendEnter) {
+                            onMessage?.invoke("已填入目标输入框")
+                        }
+                    }
+                },
+                onClose = { showVirtualProxyInput = false },
+            )
+        }
+
         val activeDragItem = draggingTransferItem
         if (activeDragItem != null) {
             Box(modifier = Modifier.fillMaxSize().zIndex(40f)) {
@@ -3173,6 +3441,403 @@ fun AppCenterPage(
                     targetLabel = draggingTransferTarget?.targetApp?.label,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceStageLayoutBody(
+    topSafeInsetDp: androidx.compose.ui.unit.Dp,
+    gap: androidx.compose.ui.unit.Dp,
+    isPortraitLayout: Boolean,
+    isCompactPhoneLandscape: Boolean,
+    portraitMainOnRight: Boolean,
+    mainOnRight: Boolean,
+    showLandscapeSide: Boolean,
+    sidePortraitSlot: WorkspaceSlotItem?,
+    portraitMediaCollapsed: Boolean,
+    animatedTopMediaTotalHeight: androidx.compose.ui.unit.Dp,
+    topMediaBarHeight: androidx.compose.ui.unit.Dp,
+    mediaSuggestedApps: List<InstalledLauncherApp>,
+    sideSuggestedApps: List<InstalledLauncherApp>,
+    mainSlot: WorkspaceSlotItem?,
+    showingLauncherInMain: Boolean,
+    anyOverlayOpen: Boolean,
+    filteredApps: List<InstalledLauncherApp>,
+    pinnedPackages: List<String>,
+    nativeDirectPackages: Set<String>,
+    hiddenAppCount: Int,
+    activePackages: Set<String>,
+    searchQuery: String,
+    shizukuStatus: ShizukuStatus,
+    vdController: VdHostController,
+    transferItemCount: Int,
+    edgeIndexEnabled: Boolean,
+    topSubSlotsList: List<WorkspaceSlotItem?>,
+    infiniteWindows: Boolean,
+    portraitSideRailWidth: androidx.compose.ui.unit.Dp,
+    compactLandscapeRailWidth: androidx.compose.ui.unit.Dp,
+    sidePaneWidth: androidx.compose.ui.unit.Dp,
+    topRowHeight: androidx.compose.ui.unit.Dp,
+    mainEffectiveBottomAvoidDp: androidx.compose.ui.unit.Dp,
+    sideEffectiveBottomAvoidDp: androidx.compose.ui.unit.Dp,
+    effectiveBottomPad: androidx.compose.ui.unit.Dp,
+    slotBounds: WorkspaceSlotBounds,
+    topStripScrollState: androidx.compose.foundation.ScrollState,
+    highlightedDropIndex: Int?,
+    topCastState: com.qingke.desk.cast.TopCastState,
+    topCastDlnaEnabled: Boolean,
+    topCastActions: com.qingke.desk.cast.TopCastPlayerActions,
+    onPickTopMediaApp: (InstalledLauncherApp) -> Unit,
+    onMoveMainToMedia: () -> Unit,
+    onTogglePortraitMediaCollapsed: () -> Unit,
+    onToggleTopCastEnabled: () -> Unit,
+    onStashFromMain: (Int?) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onOpenShizukuGuide: () -> Unit,
+    onAppClick: (InstalledLauncherApp) -> Unit,
+    onOpenAppInSide: (InstalledLauncherApp) -> Unit,
+    onTogglePinApp: (InstalledLauncherApp) -> Unit,
+    onHidePrivacyApp: (InstalledLauncherApp) -> Unit,
+    onToggleNativeDirectApp: (InstalledLauncherApp) -> Unit,
+    onOpenPinAppsManager: () -> Unit,
+    onOpenHiddenAppsManager: () -> Unit,
+    onResumeMainApp: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenTransfer: () -> Unit,
+    onExpandCollapsedTopMedia: (() -> Unit)?,
+    onOpenLandscapeSide: (() -> Unit)?,
+    onSearchExpandedChange: (Boolean) -> Unit,
+    onPickSideApp: (InstalledLauncherApp) -> Unit,
+    onMoveMainToPortrait: () -> Unit,
+    onCloseSidePortrait: () -> Unit,
+) {
+    @Composable
+    fun RenderMainStage(portrait: Boolean, mod: Modifier) {
+        OneStepMainStage(
+            modifier = mod,
+            mainSlot = mainSlot,
+            isPortraitLayout = portrait,
+            showingLauncher = showingLauncherInMain || mainSlot == null,
+            hasOverlay = anyOverlayOpen,
+            apps = filteredApps,
+            pinnedPackages = pinnedPackages,
+            nativeDirectPackages = nativeDirectPackages,
+            hiddenAppCount = hiddenAppCount,
+            activePackages = activePackages,
+            searchQuery = searchQuery,
+            onSearchQueryChange = onSearchQueryChange,
+            shizukuStatus = shizukuStatus,
+            vdController = vdController,
+            onOpenShizukuGuide = onOpenShizukuGuide,
+            onAppClick = onAppClick,
+            onOpenAppInSide = onOpenAppInSide,
+            onTogglePinApp = onTogglePinApp,
+            onHidePrivacyApp = onHidePrivacyApp,
+            onToggleNativeDirectApp = onToggleNativeDirectApp,
+            onOpenPinAppsManager = onOpenPinAppsManager,
+            onOpenHiddenAppsManager = onOpenHiddenAppsManager,
+            onResumeMainApp = onResumeMainApp,
+            onOpenSettings = onOpenSettings,
+            onOpenTransfer = onOpenTransfer,
+            transferItemCount = transferItemCount,
+            hideBuiltInAlphabetRail = edgeIndexEnabled,
+            transitionBounds = slotBounds,
+            onExpandCollapsedTopMedia = if (portrait) onExpandCollapsedTopMedia else null,
+            onOpenLandscapeSide = if (!portrait) onOpenLandscapeSide else null,
+            bottomNavAvoidDp = mainEffectiveBottomAvoidDp,
+            launcherBottomPadding = effectiveBottomPad,
+            onSearchExpandedChange = onSearchExpandedChange,
+        )
+    }
+
+    @Composable
+    fun RenderSidePane() {
+        OneStepPortraitSidePane(
+            modifier = Modifier.width(sidePaneWidth).fillMaxHeight(),
+            slot = sidePortraitSlot,
+            paneTitle = "独立竖屏小窗",
+            suggestedApps = sideSuggestedApps,
+            mainHasApp = mainSlot != null,
+            onPickApp = onPickSideApp,
+            onMoveMainToPortrait = onMoveMainToPortrait,
+            onClosePortrait = onCloseSidePortrait,
+            transitionBounds = slotBounds,
+            bottomNavAvoidDp = sideEffectiveBottomAvoidDp,
+            topCastState = topCastState,
+            topCastActions = topCastActions,
+        )
+    }
+
+    @Composable
+    fun RenderLandscapeColumn(mod: Modifier) {
+        LandscapeMainWorkspaceColumn(
+            topRowHeight = topRowHeight,
+            gap = gap,
+            topSubSlots = topSubSlotsList,
+            infiniteWindows = infiniteWindows,
+            mainSlot = mainSlot,
+            showingLauncher = showingLauncherInMain || mainSlot == null,
+            hasOverlay = anyOverlayOpen,
+            filteredApps = filteredApps,
+            pinnedPackages = pinnedPackages,
+            nativeDirectPackages = nativeDirectPackages,
+            hiddenAppCount = hiddenAppCount,
+            activePackages = activePackages,
+            searchQuery = searchQuery,
+            onSearchQueryChange = onSearchQueryChange,
+            shizukuStatus = shizukuStatus,
+            vdController = vdController,
+            onOpenShizukuGuide = onOpenShizukuGuide,
+            onAppClick = onAppClick,
+            onOpenAppInSide = onOpenAppInSide,
+            onTogglePinApp = onTogglePinApp,
+            onHidePrivacyApp = onHidePrivacyApp,
+            onToggleNativeDirectApp = onToggleNativeDirectApp,
+            onOpenPinAppsManager = onOpenPinAppsManager,
+            onOpenHiddenAppsManager = onOpenHiddenAppsManager,
+            onResumeMainApp = onResumeMainApp,
+            onOpenSettings = onOpenSettings,
+            onOpenTransfer = onOpenTransfer,
+            transferItemCount = transferItemCount,
+            hideBuiltInAlphabetRail = edgeIndexEnabled,
+            onStashFromMain = onStashFromMain,
+            slotBounds = slotBounds,
+            topStripScrollState = topStripScrollState,
+            highlightedDropIndex = highlightedDropIndex,
+            onOpenLandscapeSide = onOpenLandscapeSide,
+            bottomNavAvoidDp = mainEffectiveBottomAvoidDp,
+            launcherBottomPadding = effectiveBottomPad,
+            onSearchExpandedChange = onSearchExpandedChange,
+            modifier = mod,
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(top = topSafeInsetDp),
+        verticalArrangement = Arrangement.spacedBy(gap),
+    ) {
+        if (isPortraitLayout) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                OneStepTopMediaStage(
+                    slot = sidePortraitSlot,
+                    collapsed = portraitMediaCollapsed,
+                    totalHeight = animatedTopMediaTotalHeight.coerceAtLeast(0.dp),
+                    barHeight = topMediaBarHeight,
+                    suggestedApps = mediaSuggestedApps,
+                    mainHasApp = mainSlot != null && !showingLauncherInMain,
+                    onPickApp = onPickTopMediaApp,
+                    onMoveMainToMedia = onMoveMainToMedia,
+                    onToggleCollapsed = onTogglePortraitMediaCollapsed,
+                    transitionBounds = slotBounds,
+                    topCastState = topCastState,
+                    topCastEnabled = topCastDlnaEnabled,
+                    onToggleTopCastEnabled = onToggleTopCastEnabled,
+                    topCastActions = topCastActions,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    if (portraitMainOnRight) {
+                        OneStepVerticalSubTaskRail(
+                            width = portraitSideRailWidth,
+                            gap = gap,
+                            slots = topSubSlotsList,
+                            infiniteWindows = infiniteWindows,
+                            mainHasLiveApp = mainSlot != null && !showingLauncherInMain,
+                            onStashFromMain = onStashFromMain,
+                            transitionBounds = slotBounds,
+                            scrollState = topStripScrollState,
+                            highlightedDropIndex = highlightedDropIndex,
+                            modifier = Modifier.fillMaxHeight(),
+                        )
+                        RenderMainStage(portrait = true, mod = Modifier.weight(1f).fillMaxHeight())
+                    } else {
+                        RenderMainStage(portrait = true, mod = Modifier.weight(1f).fillMaxHeight())
+                        OneStepVerticalSubTaskRail(
+                            width = portraitSideRailWidth,
+                            gap = gap,
+                            slots = topSubSlotsList,
+                            infiniteWindows = infiniteWindows,
+                            mainHasLiveApp = mainSlot != null && !showingLauncherInMain,
+                            onStashFromMain = onStashFromMain,
+                            transitionBounds = slotBounds,
+                            scrollState = topStripScrollState,
+                            highlightedDropIndex = highlightedDropIndex,
+                            modifier = Modifier.fillMaxHeight(),
+                        )
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                if (isCompactPhoneLandscape) {
+                    if (!mainOnRight) {
+                        OneStepVerticalSubTaskRail(
+                            width = compactLandscapeRailWidth,
+                            gap = gap,
+                            slots = topSubSlotsList,
+                            infiniteWindows = infiniteWindows,
+                            mainHasLiveApp = mainSlot != null && !showingLauncherInMain,
+                            onStashFromMain = onStashFromMain,
+                            visibleSlotCount = FIXED_TOP_SLOT_COUNT,
+                            transitionBounds = slotBounds,
+                            scrollState = topStripScrollState,
+                            highlightedDropIndex = highlightedDropIndex,
+                            modifier = Modifier.fillMaxHeight(),
+                        )
+                        RenderMainStage(portrait = false, mod = Modifier.weight(1f).fillMaxHeight())
+                        if (showLandscapeSide) RenderSidePane()
+                    } else {
+                        if (showLandscapeSide) RenderSidePane()
+                        RenderMainStage(portrait = false, mod = Modifier.weight(1f).fillMaxHeight())
+                        OneStepVerticalSubTaskRail(
+                            width = compactLandscapeRailWidth,
+                            gap = gap,
+                            slots = topSubSlotsList,
+                            infiniteWindows = infiniteWindows,
+                            mainHasLiveApp = mainSlot != null && !showingLauncherInMain,
+                            onStashFromMain = onStashFromMain,
+                            visibleSlotCount = FIXED_TOP_SLOT_COUNT,
+                            transitionBounds = slotBounds,
+                            scrollState = topStripScrollState,
+                            highlightedDropIndex = highlightedDropIndex,
+                            modifier = Modifier.fillMaxHeight(),
+                        )
+                    }
+                } else if (!showLandscapeSide) {
+                    RenderLandscapeColumn(Modifier.weight(1f).fillMaxHeight())
+                } else if (mainOnRight) {
+                    RenderSidePane()
+                    RenderLandscapeColumn(Modifier.weight(1f).fillMaxHeight())
+                } else {
+                    RenderLandscapeColumn(Modifier.weight(1f).fillMaxHeight())
+                    RenderSidePane()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.WorkspaceBottomNavBackdropOverlay(
+    bottomNavAvoidDp: androidx.compose.ui.unit.Dp,
+    bottomNavBackdropPlan: BottomNavBackdropPlan,
+    mainFullscreen: Boolean,
+    isCompactPhoneLandscape: Boolean,
+    isPortraitLayout: Boolean,
+    mainOnRight: Boolean,
+    showLandscapeSide: Boolean,
+    gap: androidx.compose.ui.unit.Dp,
+    compactLandscapeRailWidth: androidx.compose.ui.unit.Dp,
+    sidePaneWidth: androidx.compose.ui.unit.Dp,
+    mainColumnWidth: androidx.compose.ui.unit.Dp,
+    portraitMainStageWidth: androidx.compose.ui.unit.Dp,
+    animatedMainBottomColor: Color,
+    animatedSideBottomColor: Color,
+) {
+    if (bottomNavAvoidDp <= 0.dp) return
+    if (bottomNavBackdropPlan.showFullWidthBackdrop && mainFullscreen) {
+        if (animatedMainBottomColor.alpha > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(bottomNavAvoidDp)
+                    .background(animatedMainBottomColor)
+                    .zIndex(18f),
+            )
+        }
+    } else if (isCompactPhoneLandscape) {
+        val mainColor = if (bottomNavBackdropPlan.showMainBackdrop || bottomNavBackdropPlan.showFullWidthBackdrop) {
+            animatedMainBottomColor
+        } else {
+            Color.Transparent
+        }
+        val sideColor = if (bottomNavBackdropPlan.showSideBackdrop || bottomNavBackdropPlan.showFullWidthBackdrop) {
+            animatedSideBottomColor
+        } else {
+            Color.Transparent
+        }
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(bottomNavAvoidDp)
+                .zIndex(18f),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            if (!mainOnRight) {
+                Box(modifier = Modifier.width(compactLandscapeRailWidth).fillMaxHeight())
+                Box(modifier = Modifier.weight(1f).fillMaxHeight().background(mainColor))
+                if (showLandscapeSide) {
+                    Box(modifier = Modifier.width(sidePaneWidth).fillMaxHeight().background(sideColor))
+                }
+            } else {
+                if (showLandscapeSide) {
+                    Box(modifier = Modifier.width(sidePaneWidth).fillMaxHeight().background(sideColor))
+                }
+                Box(modifier = Modifier.weight(1f).fillMaxHeight().background(mainColor))
+                Box(modifier = Modifier.width(compactLandscapeRailWidth).fillMaxHeight())
+            }
+        }
+    } else if (bottomNavBackdropPlan.showFullWidthBackdrop) {
+        if (animatedMainBottomColor.alpha > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(if (mainOnRight) Alignment.BottomEnd else Alignment.BottomStart)
+                    .width(mainColumnWidth)
+                    .height(bottomNavAvoidDp)
+                    .background(animatedMainBottomColor)
+                    .zIndex(18f),
+            )
+        }
+        if (animatedSideBottomColor.alpha > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(if (mainOnRight) Alignment.BottomStart else Alignment.BottomEnd)
+                    .width(sidePaneWidth)
+                    .height(bottomNavAvoidDp)
+                    .background(animatedSideBottomColor)
+                    .zIndex(18f),
+            )
+        }
+    } else {
+        if (bottomNavBackdropPlan.showMainBackdrop && animatedMainBottomColor.alpha > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(if (bottomNavBackdropPlan.mainAlignEnd) Alignment.BottomEnd else Alignment.BottomStart)
+                    .width(if (isPortraitLayout) portraitMainStageWidth else mainColumnWidth)
+                    .height(bottomNavAvoidDp)
+                    .background(animatedMainBottomColor)
+                    .zIndex(18f),
+            )
+        }
+        if (bottomNavBackdropPlan.showSideBackdrop && animatedSideBottomColor.alpha > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(if (bottomNavBackdropPlan.sideAlignEnd) Alignment.BottomEnd else Alignment.BottomStart)
+                    .width(sidePaneWidth)
+                    .height(bottomNavAvoidDp)
+                    .background(animatedSideBottomColor)
+                    .zIndex(18f),
+            )
         }
     }
 }
@@ -3188,6 +3853,8 @@ private fun LandscapeMainWorkspaceColumn(
     hasOverlay: Boolean,
     filteredApps: List<InstalledLauncherApp>,
     pinnedPackages: List<String>,
+    nativeDirectPackages: Set<String>,
+    hiddenAppCount: Int,
     activePackages: Set<String>,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
@@ -3195,7 +3862,12 @@ private fun LandscapeMainWorkspaceColumn(
     vdController: VdHostController,
     onOpenShizukuGuide: () -> Unit,
     onAppClick: (InstalledLauncherApp) -> Unit,
-    onAppLongClick: () -> Unit,
+    onOpenAppInSide: (InstalledLauncherApp) -> Unit,
+    onTogglePinApp: (InstalledLauncherApp) -> Unit,
+    onHidePrivacyApp: (InstalledLauncherApp) -> Unit,
+    onToggleNativeDirectApp: (InstalledLauncherApp) -> Unit,
+    onOpenPinAppsManager: () -> Unit,
+    onOpenHiddenAppsManager: () -> Unit,
     onResumeMainApp: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenTransfer: () -> Unit,
@@ -3208,6 +3880,7 @@ private fun LandscapeMainWorkspaceColumn(
     onOpenLandscapeSide: (() -> Unit)? = null,
     bottomNavAvoidDp: androidx.compose.ui.unit.Dp = 0.dp,
     launcherBottomPadding: androidx.compose.ui.unit.Dp = 0.dp,
+    onSearchExpandedChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -3235,6 +3908,8 @@ private fun LandscapeMainWorkspaceColumn(
             hasOverlay = hasOverlay,
             apps = filteredApps,
             pinnedPackages = pinnedPackages,
+            nativeDirectPackages = nativeDirectPackages,
+            hiddenAppCount = hiddenAppCount,
             activePackages = activePackages,
             searchQuery = searchQuery,
             onSearchQueryChange = onSearchQueryChange,
@@ -3242,7 +3917,12 @@ private fun LandscapeMainWorkspaceColumn(
             vdController = vdController,
             onOpenShizukuGuide = onOpenShizukuGuide,
             onAppClick = onAppClick,
-            onAppLongClick = onAppLongClick,
+            onOpenAppInSide = onOpenAppInSide,
+            onTogglePinApp = onTogglePinApp,
+            onHidePrivacyApp = onHidePrivacyApp,
+            onToggleNativeDirectApp = onToggleNativeDirectApp,
+            onOpenPinAppsManager = onOpenPinAppsManager,
+            onOpenHiddenAppsManager = onOpenHiddenAppsManager,
             onResumeMainApp = onResumeMainApp,
             onOpenSettings = onOpenSettings,
             onOpenTransfer = onOpenTransfer,
@@ -3252,6 +3932,7 @@ private fun LandscapeMainWorkspaceColumn(
             onOpenLandscapeSide = onOpenLandscapeSide,
             bottomNavAvoidDp = bottomNavAvoidDp,
             launcherBottomPadding = launcherBottomPadding,
+            onSearchExpandedChange = onSearchExpandedChange,
         )
     }
 }
@@ -3307,4 +3988,31 @@ private fun DiagnosticQuickCapturePill(
             fontWeight = FontWeight.Medium,
         )
     }
+}
+
+/**
+ * 方案 2（adjustResize）键盘高度防抖目标计算：
+ * - `rawImeBottomPx <= 0` 时立刻归零；
+ * - 已稳定弹起时若变化幅度小于 [deadbandPx]（默认 260px，覆盖高 DPI 机型拼音输入条/候选词栏/语音栏展开），
+ *   维持首次稳定高度不触发打字中途二次 `resizeVirtualDisplay`，避免把正在打字的键盘震收起。
+ */
+internal fun computeNextSettledImeBottomPx(
+    currentSettledPx: Int,
+    rawImeBottomPx: Int,
+    deadbandPx: Int = 260,
+): Int {
+    if (rawImeBottomPx <= 0) return 0
+    if (currentSettledPx > 0 && kotlin.math.abs(rawImeBottomPx - currentSettledPx) < deadbandPx) {
+        return currentSettledPx
+    }
+    return rawImeBottomPx
+}
+
+internal fun computeSettledImeAvoidDp(
+    settledImeBottomDp: Float,
+    baseAvoidDp: Float,
+    maxAvoidDp: Float,
+): Float {
+    if (settledImeBottomDp <= 0f) return baseAvoidDp
+    return maxOf(baseAvoidDp, settledImeBottomDp).coerceAtMost(maxOf(baseAvoidDp, maxAvoidDp))
 }

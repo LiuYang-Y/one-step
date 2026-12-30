@@ -143,4 +143,44 @@ interface IHostShell {
      * 内部先注销防逃逸拦截，再调用 moveRootTaskToDisplay(taskId, 0) 并置前聚焦。
      */
     boolean ejectDisplayTasksToDefault(int sourceDisplayId, String packageName, int userId);
+
+    /**
+     * 按目标输入法策略创建受信任虚拟屏：
+     * - imePolicy == 0 (LOCAL)：携带 VIRTUAL_DISPLAY_FLAG_OWN_FOCUS 防止屏内键盘连打重开；
+     * - imePolicy != 0 (FALLBACK_DISPLAY)：省略 VIRTUAL_DISPLAY_FLAG_OWN_FOCUS，避免 AOSP Android 14/15
+     *   在收起键盘或返回设置页后复点已聚焦输入框时无法触发 WINDOW_GAINED_FOCUS 导致 IMMS 拒绝弹键盘。
+     */
+    int createVirtualDisplayWithPolicy(
+        String name,
+        int width,
+        int height,
+        int densityDpi,
+        in Surface surface,
+        int imePolicy
+    );
+
+    /** 将源虚拟屏上的全部运行中任务无损迁移至目标虚拟屏（用于跨 LOCAL/FALLBACK 热切键盘模式不断线）。 */
+    boolean migrateDisplayTasks(int fromDisplayId, int toDisplayId);
+
+    /** 同步宿主 Display #0 物理屏软键盘当前是否可见，用于 FALLBACK_DISPLAY 触摸焦点精确分流。 */
+    oneway void setHostImeVisible(boolean visible);
+
+    /**
+     * 毫秒级读取主物理屏（Display #0）当前最顶层活跃任务信息：
+     * 返回 [packageName, topActivityName, userId, taskId, isHome]；探测失败返回 null。
+     * 用于模式二侧滑悬浮抽屉实时识别原生前台应用（兼容双开 userId，无需 fork dumpsys）。
+     */
+    String[] getTopDefaultDisplayTask();
+
+    /**
+     * 仅在检测到主物理屏（Display #0）软键盘处于可见态时安全收起键盘，
+     * 避免原生应用一步切入多窗分屏时软键盘残留在转场中间（未弹出时绝不误触返回）。
+     */
+    boolean hideDefaultDisplayIme();
+
+    /**
+     * 配置实验性「系统桌面点击图标白名单接管」包名集合（空数组表示关闭）。
+     * 基于现有 ITaskStackListener 零轮询事件驱动，仅在从桌面切入白名单应用时回调宿主。
+     */
+    void setDesktopInterceptPackages(in String[] packages);
 }

@@ -5,16 +5,9 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
-import android.view.Display
 import android.view.MotionEvent
-import android.view.PixelCopy
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.TextureView
 import android.view.VelocityTracker
 import android.view.View
@@ -26,7 +19,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -37,11 +29,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,35 +56,41 @@ import com.qingke.desk.hosting.HostState
 import com.qingke.desk.hosting.SlotAspect
 import com.qingke.desk.hosting.SlotViewportSpec
 import com.qingke.desk.hosting.VdHostController
+import com.qingke.desk.hosting.shouldUseNativePortraitMediaViewport
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private val nextSurfaceToken = AtomicLong(1L)
 
-/**
- * 虚拟屏渲染承载引擎：
- * - [SURFACE_VIEW]：直接走 HWC 硬件叠加，减少离屏合成拷贝与帧延迟，适合主舞台与 9:16 侧窗；
- * - [TEXTURE_VIEW]：完全融入 Compose 视图树，支持复杂圆角/裁切与无限缩略窗横滑，作为兼容回退与顶部副窗引擎。
- */
-enum class SlotRenderMode {
-    TEXTURE_VIEW,
-    SURFACE_VIEW,
-}
-
 object OneStepSlotSnapshotRegistry {
+    private data class SlotFrameTracker(
+        val width: Int,
+        val height: Int,
+        val commitSeq: Long,
+        val renderedSeqAfterCommit: Long,
+    )
+
     private val views = ConcurrentHashMap<String, WeakReference<TextureView>>()
-    private val surfaceViews = ConcurrentHashMap<String, WeakReference<SurfaceView>>()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val frameTrackers = ConcurrentHashMap<String, SlotFrameTracker>()
+    private val seqGenerator = AtomicLong(1L)
+    private val _frameTick = MutableSharedFlow<String>(
+        extraBufferCapacity = 32,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val frameTick: SharedFlow<String> = _frameTick.asSharedFlow()
 
     fun register(slotId: String, view: TextureView) {
         views[slotId] = WeakReference(view)
@@ -105,17 +100,97 @@ object OneStepSlotSnapshotRegistry {
         val current = views[slotId]?.get()
         if (current == null || current === view) {
             views.remove(slotId)
+            frameTrackers.remove(slotId)
         }
     }
 
-    fun registerSurface(slotId: String, view: SurfaceView) {
-        surfaceViews[slotId] = WeakReference(view)
+    /**
+     * 当 `VdHostService` 完成远端或本地 `resizeVirtualDisplay` 后调用，
+     * 标记该槽位正在等待目标分辨率下的新帧提交。
+     */
+    fun markResizeCommitted(slotId: String, logicalWidth: Int, logicalHeight: Int) {
+        val commitSeq = seqGenerator.getAndIncrement()
+        frameTrackers[slotId] = SlotFrameTracker(
+            width = logicalWidth,
+            height = logicalHeight,
+            commitSeq = commitSeq,
+            renderedSeqAfterCommit = 0L,
+        )
+        if (_frameTick.subscriptionCount.value > 0) {
+            _frameTick.tryEmit(slotId)
+        }
     }
 
-    fun unregisterSurface(slotId: String, view: SurfaceView) {
-        val current = surfaceViews[slotId]?.get()
-        if (current == null || current === view) {
-            surfaceViews.remove(slotId)
+    /**
+     * `TextureView.onSurfaceTextureUpdated` 回调入口：
+     * 平时无等待者且尺寸未变时 0 分配快速返回，对 120Hz 正常播放零开销。
+     */
+    internal fun onTextureFrameUpdated(slotId: String, logicalWidth: Int, logicalHeight: Int) {
+        val prev = frameTrackers[slotId]
+        val hasWaiters = _frameTick.subscriptionCount.value > 0
+        if (prev != null &&
+            prev.width == logicalWidth &&
+            prev.height == logicalHeight &&
+            prev.renderedSeqAfterCommit > prev.commitSeq &&
+            !hasWaiters
+        ) {
+            return
+        }
+        val frameSeq = seqGenerator.getAndIncrement()
+        val commitSeq = if (prev != null &&
+            abs(prev.width - logicalWidth) <= 8 &&
+            abs(prev.height - logicalHeight) <= 8
+        ) {
+            prev.commitSeq
+        } else {
+            0L
+        }
+        frameTrackers[slotId] = SlotFrameTracker(
+            width = logicalWidth,
+            height = logicalHeight,
+            commitSeq = commitSeq,
+            renderedSeqAfterCommit = frameSeq,
+        )
+        if (hasWaiters) {
+            _frameTick.tryEmit(slotId)
+        }
+    }
+
+    fun currentFrameSeq(): Long = seqGenerator.get()
+
+    /**
+     * 精准等待目标槽位在新分辨率下完成 `resizeVirtualDisplay` 并至少提交 1 帧新画面，
+     * 配合最短稳定保护 [minHoldMs] 与兜底超时 [maxTimeoutMs]，消除松手瞬间的旧帧拉伸与黑边闪跳。
+     */
+    suspend fun awaitFreshFramesAfterResize(
+        expectedSizes: Map<String, Pair<Int, Int>>,
+        sinceSeq: Long,
+        minHoldMs: Long = 90L,
+        maxTimeoutMs: Long = 440L,
+    ) {
+        if (expectedSizes.isEmpty()) {
+            if (minHoldMs > 0L) delay(minHoldMs)
+            return
+        }
+        val startMs = SystemClock.uptimeMillis()
+
+        fun allReady(): Boolean = expectedSizes.all { (sid, target) ->
+            val tracker = frameTrackers[sid] ?: return@all false
+            val sizeMatches = abs(tracker.width - target.first) <= 8 && abs(tracker.height - target.second) <= 8
+            sizeMatches &&
+                tracker.commitSeq >= sinceSeq &&
+                tracker.renderedSeqAfterCommit > tracker.commitSeq
+        }
+
+        if (!allReady()) {
+            withTimeoutOrNull(maxTimeoutMs) {
+                frameTick.first { allReady() }
+            }
+        }
+        val elapsed = SystemClock.uptimeMillis() - startMs
+        val remainingMin = minHoldMs - elapsed
+        if (remainingMin > 0L) {
+            delay(remainingMin)
         }
     }
 
@@ -139,7 +214,7 @@ object OneStepSlotSnapshotRegistry {
 
     /**
      * 极低开销采样指定槽位最底边像素（16×16 GPU 缩放拷贝，仅 1KB），
-     * 返回用于底部小白条融合的底边 RGBA 像素数组与宽高；若当前槽位由 SurfaceView 承载则返回 null。
+     * 返回用于底部小白条融合的底边 RGBA 像素数组与宽高。
      */
     @MainThread
     fun sampleTinyBitmapPixels(slotId: String, size: Int = 16): Triple<IntArray, Int, Int>? {
@@ -159,84 +234,6 @@ object OneStepSlotSnapshotRegistry {
             runCatching { bmp.recycle() }
         }
     }
-
-    /**
-     * 统一异步截帧接口：
-     * - 若当前槽位由 [TextureView] 承载，直接同步抓帧回调；
-     * - 若当前槽位由 [SurfaceView] 承载，通过 [PixelCopy] 异步抓末帧（带超时兜底），用于 Grace 动画无缝过渡。
-     */
-    @MainThread
-    fun captureBitmapAsync(
-        slotId: String,
-        maxLongEdgePx: Int = 0,
-        timeoutMs: Long = 80L,
-        onResult: (Bitmap?) -> Unit,
-    ) {
-        val texBmp = captureBitmap(slotId, maxLongEdgePx)
-        if (texBmp != null) {
-            onResult(texBmp)
-            return
-        }
-        val sv = surfaceViews[slotId]?.get()
-        val surface = sv?.holder?.surface
-        if (sv == null || surface == null || !surface.isValid || sv.width <= 1 || sv.height <= 1) {
-            onResult(null)
-            return
-        }
-        val vw = sv.width
-        val vh = sv.height
-        val tw: Int
-        val th: Int
-        if (maxLongEdgePx > 0 && maxOf(vw, vh) > maxLongEdgePx) {
-            val scale = maxLongEdgePx.toFloat() / maxOf(vw, vh).toFloat()
-            tw = (vw * scale).roundToInt().coerceAtLeast(1)
-            th = (vh * scale).roundToInt().coerceAtLeast(1)
-        } else {
-            tw = vw
-            th = vh
-        }
-        val bitmap = runCatching {
-            Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
-        }.getOrNull()
-        if (bitmap == null) {
-            onResult(null)
-            return
-        }
-        val completed = AtomicBoolean(false)
-        val timeoutRunnable = Runnable {
-            if (completed.compareAndSet(false, true)) {
-                runCatching { bitmap.recycle() }
-                onResult(null)
-            }
-        }
-        mainHandler.postDelayed(timeoutRunnable, timeoutMs.coerceAtLeast(20L))
-        try {
-            PixelCopy.request(
-                sv,
-                bitmap,
-                { copyResult ->
-                    mainHandler.removeCallbacks(timeoutRunnable)
-                    if (completed.compareAndSet(false, true)) {
-                        if (copyResult == PixelCopy.SUCCESS) {
-                            onResult(bitmap)
-                        } else {
-                            runCatching { bitmap.recycle() }
-                            onResult(null)
-                        }
-                    } else {
-                        runCatching { bitmap.recycle() }
-                    }
-                },
-                mainHandler,
-            )
-        } catch (_: Throwable) {
-            mainHandler.removeCallbacks(timeoutRunnable)
-            if (completed.compareAndSet(false, true)) {
-                runCatching { bitmap.recycle() }
-                onResult(null)
-            }
-        }
-    }
 }
 
 private class SlotTextureView(context: Context) : TextureView(context) {
@@ -246,15 +243,8 @@ private class SlotTextureView(context: Context) : TextureView(context) {
     }
 }
 
-private class SlotSurfaceView(context: Context) : SurfaceView(context) {
-    override fun performClick(): Boolean {
-        super.performClick()
-        return true
-    }
-}
-
 /**
- * 复用在 [SlotTextureView] 与 [SlotSurfaceView] 上的统一触控与手势分发器。
+ * 挂载在 [SlotTextureView] 上的统一触控与手势分发器。
  */
 private class SlotTouchHandler(
     context: Context,
@@ -263,6 +253,7 @@ private class SlotTouchHandler(
     private val interactiveProvider: () -> Boolean,
     private val touchEnabledProvider: () -> Boolean,
     private val viewportProvider: () -> SlotViewportSpec,
+    private val imeBottomAnchoredProvider: () -> Boolean,
     private val onTapCardProvider: () -> (() -> Unit)?,
     private val onSwipeOutProvider: () -> (() -> Unit)?,
     private val onHorizontalScrollDeltaProvider: () -> ((Float) -> Unit)?,
@@ -326,6 +317,7 @@ private class SlotTouchHandler(
             viewHeight = vh,
             bufferWidth = vp.logicalWidth,
             bufferHeight = vp.logicalHeight,
+            bottomAnchorWhenHeightShrunk = imeBottomAnchoredProvider(),
         )
     }
 
@@ -566,7 +558,6 @@ private class SlotTouchHandler(
                 lastRawY = event.rawY
                 if (wasInteractive) {
                     dispatchMultiTouch(view, event)
-                    onSlotTouchedProvider()?.invoke()
                 } else if (longPressDragging) {
                     longPressDragging = false
                     onLongPressDragEndProvider()?.invoke(lastRawX - dragStartRawX, lastRawY - dragStartRawY, false)
@@ -641,10 +632,9 @@ private class SlotTouchHandler(
 }
 
 /**
- * OneStep 虚拟屏单槽位画面组件，支持双渲染引擎无缝切换：
- * - [SlotRenderMode.SURFACE_VIEW]：主舞台 / 9:16 侧窗直接走 HWC 硬件叠加，配合 `Surface.setFrameRate` 锁最高刷新率；
- * - [SlotRenderMode.TEXTURE_VIEW]：顶部副任务栏与兼容模式使用，完美融入圆角/裁切与无限小窗横滑；
- * - 递增 `surfaceToken` 隔离新旧 Surface 生命周期，主副互换与渲染引擎热切换绝不断流。
+ * OneStep 虚拟屏单槽位画面组件：
+ * - 统一采用 [TextureView] 融入 Compose 视图树，支持 120Hz 高刷、复杂圆角/裁切、无限小窗横滑与主副无感切换；
+ * - 递增 `surfaceToken` 隔离新旧 Surface 生命周期，避免主副互换时误解绑。
  */
 @Composable
 fun OneStepSlotView(
@@ -666,13 +656,11 @@ fun OneStepSlotView(
     onLongPressDragEnd: ((dx: Float, dy: Float, cancelled: Boolean) -> Unit)? = null,
     onSlotTouched: (() -> Unit)? = null,
     deferViewportResize: Boolean = false,
+    imeBottomAnchored: Boolean = false,
     clipBoundsInView: Rect? = null,
     clipBoundsProvider: (() -> Rect?)? = null,
     onOpenShizukuGuide: (() -> Unit)? = null,
     compactStatus: Boolean = false,
-    renderMode: SlotRenderMode = SlotRenderMode.TEXTURE_VIEW,
-    hideSurfaceDuringTransition: Boolean = false,
-    onFirstFrameRendered: (() -> Unit)? = null,
 ) {
     val initialSnapshot = remember(controller, slotId) { controller.slotsState.value[slotId] }
     val snapshotState by remember(controller, slotId) {
@@ -684,6 +672,7 @@ fun OneStepSlotView(
     val currentInteractive by rememberUpdatedState(interactive)
     val currentTouchEnabled by rememberUpdatedState(touchEnabled)
     val currentViewport by rememberUpdatedState(viewport)
+    val currentImeBottomAnchored by rememberUpdatedState(imeBottomAnchored)
     val currentOnTapCard by rememberUpdatedState(onTapCard)
     val currentOnSwipeOut by rememberUpdatedState(onSwipeOutDismiss)
     val currentOnHorizontalScrollDelta by rememberUpdatedState(onHorizontalScrollDelta)
@@ -696,23 +685,27 @@ fun OneStepSlotView(
     val currentOnLongPressDragEnd by rememberUpdatedState(onLongPressDragEnd)
     val currentOnSlotTouched by rememberUpdatedState(onSlotTouched)
     val currentDeferViewportResize by rememberUpdatedState(deferViewportResize)
-    val currentOnFirstFrameRendered by rememberUpdatedState(onFirstFrameRendered)
-    val currentHostState by rememberUpdatedState(snapshot?.state)
 
     DisposableEffect(controller) {
         controller.bind()
         onDispose { }
     }
 
+    val slotBgColor = if (shouldUseNativePortraitMediaViewport(snapshot?.target?.packageName)) {
+        Color.Black
+    } else {
+        Color(0xFF070B12)
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .clipToBounds()
-            .background(Color(0xFF070B12)),
+            .background(slotBgColor),
         contentAlignment = Alignment.Center,
     ) {
-        key(slotId, renderMode) {
-            val token = remember(slotId, renderMode) { nextSurfaceToken.getAndIncrement() }
+        key(slotId) {
+            val token = remember(slotId) { nextSurfaceToken.getAndIncrement() }
             val touchHandlerFactory: (Context) -> SlotTouchHandler = { ctx ->
                 SlotTouchHandler(
                     context = ctx,
@@ -721,6 +714,7 @@ fun OneStepSlotView(
                     interactiveProvider = { currentInteractive },
                     touchEnabledProvider = { currentTouchEnabled },
                     viewportProvider = { currentViewport },
+                    imeBottomAnchoredProvider = { currentImeBottomAnchored },
                     onTapCardProvider = { currentOnTapCard },
                     onSwipeOutProvider = { currentOnSwipeOut },
                     onHorizontalScrollDeltaProvider = { currentOnHorizontalScrollDelta },
@@ -735,451 +729,278 @@ fun OneStepSlotView(
                 )
             }
 
-            if (renderMode == SlotRenderMode.SURFACE_VIEW) {
-                val surfaceViewRef = remember(slotId, token) { arrayOfNulls<SurfaceView>(1) }
-                val lastFixedSize = remember(slotId, token) { IntArray(2) }
-                val touchHandlerRef = remember(slotId, token) { arrayOfNulls<SlotTouchHandler>(1) }
-                val holderCallbackRef = remember(slotId, token) { arrayOfNulls<SurfaceHolder.Callback>(1) }
-                var surfaceFirstFrameReady by remember(slotId, token) { mutableStateOf(false) }
-                var probeGeneration by remember(slotId, token) { mutableIntStateOf(0) }
-                val aspectRatio = (viewport.logicalWidth.toFloat() / viewport.logicalHeight.coerceAtLeast(1).toFloat())
-                    .coerceIn(0.25f, 4f)
+            val surfaceHolder = remember(slotId, token) { arrayOfNulls<Surface>(1) }
+            val textureViewRef = remember(slotId, token) { arrayOfNulls<TextureView>(1) }
+            val lastTransformState = remember(slotId, token) { IntArray(5) }
+            val needsResyncOnNextFrame = remember(slotId, token) { booleanArrayOf(false) }
+            val firstTextureFrameDelivered = remember(slotId, token) { booleanArrayOf(false) }
+            val pendingResizeRef = remember(slotId, token) { arrayOfNulls<Runnable>(1) }
+            val pendingNudgeRef = remember(slotId, token) { arrayOfNulls<Runnable>(1) }
+            val touchHandlerRef = remember(slotId, token) { arrayOfNulls<SlotTouchHandler>(1) }
+            val transformMatrix = remember(slotId, token) { Matrix() }
+            val lifecycleOwner = LocalLifecycleOwner.current
 
-                LaunchedEffect(slotId, token, clipBoundsProvider) {
-                    val provider = clipBoundsProvider ?: return@LaunchedEffect
-                    snapshotFlow { provider() }
-                        .distinctUntilChanged()
-                        .collect { rect ->
-                            val sv = surfaceViewRef[0] ?: return@collect
-                            if (sv.clipBounds != rect) {
-                                sv.clipBounds = rect?.let(::Rect)
-                            }
-                        }
-                }
-
-                // 通过轻量 32x32 PixelCopy 确认 SurfaceView 硬件 BufferQueue 已真正收到首帧（非 ERROR_SOURCE_NO_DATA），
-                // 首帧就绪前保持顶层不透明幕布与过渡截图，彻底杜绝 punchHole 挖穿窗口闪出系统壁纸或黑洞。
-                LaunchedEffect(slotId, token, probeGeneration, hideSurfaceDuringTransition) {
-                    if (probeGeneration <= 0 || hideSurfaceDuringTransition || surfaceFirstFrameReady) {
-                        return@LaunchedEffect
-                    }
-                    val probeBitmap = runCatching {
-                        Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
-                    }.getOrNull() ?: run {
-                        delay(80L)
-                        surfaceFirstFrameReady = true
-                        currentOnFirstFrameRendered?.invoke()
-                        return@LaunchedEffect
-                    }
-                    try {
-                        var runningNoDataCount = 0
-                        for (attempt in 1..60) {
-                            delay(
-                                when {
-                                    attempt == 1 -> 20L
-                                    attempt <= 15 -> 26L
-                                    else -> 75L
-                                },
-                            )
-                            val sv = surfaceViewRef[0] ?: break
-                            val surf = sv.holder.surface
-                            if (surf == null || !surf.isValid || sv.width <= 1 || sv.height <= 1) continue
-                            val copyRes = suspendCancellableCoroutine<Int> { cont ->
-                                val handler = sv.handler ?: Handler(Looper.getMainLooper())
-                                try {
-                                    PixelCopy.request(
-                                        sv,
-                                        probeBitmap,
-                                        { res -> if (cont.isActive) cont.resume(res) },
-                                        handler,
-                                    )
-                                } catch (_: Throwable) {
-                                    if (cont.isActive) cont.resume(PixelCopy.ERROR_UNKNOWN)
-                                }
-                            }
-                            if (copyRes == PixelCopy.SUCCESS) {
-                                surfaceFirstFrameReady = true
-                                currentOnFirstFrameRendered?.invoke()
-                                break
-                            }
-                            if (copyRes == PixelCopy.ERROR_SOURCE_NO_DATA) {
-                                if (currentHostState is HostState.Running) {
-                                    runningNoDataCount++
-                                    if (runningNoDataCount == 3 || runningNoDataCount == 7) {
-                                        controller.nudgeSlotSurfaceFrame(slotId, token)
-                                    } else if (runningNoDataCount >= 16) {
-                                        surfaceFirstFrameReady = true
-                                        currentOnFirstFrameRendered?.invoke()
-                                        break
-                                    }
-                                }
-                            } else {
-                                // 如遇 FLAG_SECURE 禁止像素读取，稍等 1~2 帧后直接放行显示
-                                delay(24L)
-                                surfaceFirstFrameReady = true
-                                currentOnFirstFrameRendered?.invoke()
-                                break
-                            }
-                        }
-                    } finally {
-                        runCatching { probeBitmap.recycle() }
-                    }
-                }
-
-                AndroidView(
-                    modifier = Modifier
-                        .aspectRatio(aspectRatio)
-                        .clipToBounds(),
-                    factory = { ctx ->
-                        val touchHandler = touchHandlerFactory(ctx)
-                        touchHandlerRef[0] = touchHandler
-                        SlotSurfaceView(ctx).apply {
-                            surfaceViewRef[0] = this
-                            OneStepSlotSnapshotRegistry.registerSurface(slotId, this)
-                            setZOrderOnTop(false)
-                            setZOrderMediaOverlay(false)
-                            isFocusable = false
-                            isFocusableInTouchMode = false
-                            outlineProvider = ViewOutlineProvider.BOUNDS
-                            clipToOutline = true
-                            val vp = currentViewport
-                            lastFixedSize[0] = vp.logicalWidth
-                            lastFixedSize[1] = vp.logicalHeight
-                            holder.setFixedSize(vp.logicalWidth, vp.logicalHeight)
-                            visibility = if (hideSurfaceDuringTransition) View.INVISIBLE else View.VISIBLE
-
-                            val cb = object : SurfaceHolder.Callback {
-                                override fun surfaceCreated(holder: SurfaceHolder) {
-                                    val s = holder.surface
-                                    if (s == null || !s.isValid) return
-                                    surfaceFirstFrameReady = false
-                                    val latestVp = currentViewport
-                                    if (lastFixedSize[0] != latestVp.logicalWidth || lastFixedSize[1] != latestVp.logicalHeight) {
-                                        lastFixedSize[0] = latestVp.logicalWidth
-                                        lastFixedSize[1] = latestVp.logicalHeight
-                                        holder.setFixedSize(latestVp.logicalWidth, latestVp.logicalHeight)
-                                    }
-                                    controller.attachSlotSurface(slotId, token, s)
-                                    probeGeneration++
-                                }
-
-                                override fun surfaceChanged(
-                                    holder: SurfaceHolder,
-                                    format: Int,
-                                    width: Int,
-                                    height: Int,
-                                ) = Unit
-
-                                override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                    surfaceFirstFrameReady = false
-                                    probeGeneration++
-                                    touchHandler.cancelActiveGesture(this@apply)
-                                    controller.detachSlotSurface(slotId, token)
-                                }
-                            }
-                            holderCallbackRef[0] = cb
-                            holder.addCallback(cb)
-                            setOnTouchListener(touchHandler)
-                        }
-                    },
-                    update = { view ->
-                        if (clipBoundsProvider == null && view.clipBounds != clipBoundsInView) {
-                            view.clipBounds = clipBoundsInView?.let { Rect(it) }
-                        }
-                        val targetVisibility = if (hideSurfaceDuringTransition) View.INVISIBLE else View.VISIBLE
-                        if (view.visibility != targetVisibility) {
-                            view.visibility = targetVisibility
-                        }
-                        val bw = viewport.logicalWidth
-                        val bh = viewport.logicalHeight
-                        if (lastFixedSize[0] != bw || lastFixedSize[1] != bh) {
-                            lastFixedSize[0] = bw
-                            lastFixedSize[1] = bh
-                            view.holder.setFixedSize(bw, bh)
-                        }
-                    },
-                    onRelease = { view ->
-                        OneStepSlotSnapshotRegistry.unregisterSurface(slotId, view)
-                        holderCallbackRef[0]?.let { view.holder.removeCallback(it) }
-                        holderCallbackRef[0] = null
-                        touchHandlerRef[0]?.cancelActiveGesture(view)
-                        touchHandlerRef[0] = null
-                        view.setOnTouchListener(null)
-                        surfaceViewRef[0] = null
-                        controller.detachSlotSurface(slotId, token)
-                    },
-                )
-
-                if (!surfaceFirstFrameReady) {
-                    // SurfaceView 首帧上屏前会执行 punchHole 打穿窗口透明洞，在其上层覆盖不透明深色幕布防壁纸闪烁
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0xFF070B12)),
-                    )
-                }
-            } else {
-                val surfaceHolder = remember(slotId, token) { arrayOfNulls<Surface>(1) }
-                val textureViewRef = remember(slotId, token) { arrayOfNulls<TextureView>(1) }
-                val lastTransformState = remember(slotId, token) { IntArray(5) }
-                val needsResyncOnNextFrame = remember(slotId, token) { booleanArrayOf(false) }
-                val firstTextureFrameDelivered = remember(slotId, token) { booleanArrayOf(false) }
-                val pendingResizeRef = remember(slotId, token) { arrayOfNulls<Runnable>(1) }
-                val pendingNudgeRef = remember(slotId, token) { arrayOfNulls<Runnable>(1) }
-                val touchHandlerRef = remember(slotId, token) { arrayOfNulls<SlotTouchHandler>(1) }
-                val transformMatrix = remember(slotId, token) { Matrix() }
-                val lifecycleOwner = LocalLifecycleOwner.current
-
-                LaunchedEffect(slotId, token, clipBoundsProvider) {
-                    val provider = clipBoundsProvider ?: return@LaunchedEffect
-                    snapshotFlow { provider() }
-                        .distinctUntilChanged()
-                        .collect { rect ->
-                            val tv = textureViewRef[0] ?: return@collect
-                            if (tv.clipBounds != rect) {
-                                tv.clipBounds = rect?.let(::Rect)
-                            }
-                        }
-                }
-
-                LaunchedEffect(deferViewportResize) {
-                    if (!deferViewportResize && currentInteractive) {
-                        val tv = textureViewRef[0] ?: return@LaunchedEffect
-                        val st = tv.surfaceTexture ?: return@LaunchedEffect
-                        if (tv.width > 1 && tv.height > 1) {
-                            val vp = currentViewport
-                            st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
-                            applyTextureTransform(
-                                view = tv,
-                                bufferWidth = vp.logicalWidth,
-                                bufferHeight = vp.logicalHeight,
-                                centerCrop = false,
-                                reusableMatrix = transformMatrix,
-                            )
+            LaunchedEffect(slotId, token, clipBoundsProvider) {
+                val provider = clipBoundsProvider ?: return@LaunchedEffect
+                snapshotFlow { provider() }
+                    .distinctUntilChanged()
+                    .collect { rect ->
+                        val tv = textureViewRef[0] ?: return@collect
+                        if (tv.clipBounds != rect) {
+                            tv.clipBounds = rect?.let(::Rect)
                         }
                     }
-                }
+            }
 
-                DisposableEffect(lifecycleOwner, slotId, token) {
-                    var pendingResync: Runnable? = null
-                    val observer = LifecycleEventObserver { _, event ->
-                        when (event) {
-                            Lifecycle.Event.ON_STOP -> {
+            LaunchedEffect(deferViewportResize) {
+                if (!deferViewportResize && currentInteractive) {
+                    val tv = textureViewRef[0] ?: return@LaunchedEffect
+                    val st = tv.surfaceTexture ?: return@LaunchedEffect
+                    if (tv.width > 1 && tv.height > 1) {
+                        val vp = currentViewport
+                        st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
+                        applyTextureTransform(
+                            view = tv,
+                            bufferWidth = vp.logicalWidth,
+                            bufferHeight = vp.logicalHeight,
+                            centerCrop = false,
+                            bottomAnchorWhenHeightShrunk = currentImeBottomAnchored,
+                            reusableMatrix = transformMatrix,
+                        )
+                    }
+                }
+            }
+
+            DisposableEffect(lifecycleOwner, slotId, token) {
+                var pendingResync: Runnable? = null
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_STOP -> {
+                            needsResyncOnNextFrame[0] = true
+                        }
+                        Lifecycle.Event.ON_RESUME -> {
+                            val tv = textureViewRef[0] ?: return@LifecycleEventObserver
+                            pendingResync?.let { tv.removeCallbacks(it) }
+                            val resync = Runnable {
+                                val st = tv.surfaceTexture ?: return@Runnable
+                                val vp = currentViewport
+                                lastTransformState.fill(0)
+                                st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
+                                applyTextureTransform(
+                                    view = tv,
+                                    bufferWidth = vp.logicalWidth,
+                                    bufferHeight = vp.logicalHeight,
+                                    centerCrop = false,
+                                    bottomAnchorWhenHeightShrunk = currentImeBottomAnchored,
+                                    reusableMatrix = transformMatrix,
+                                )
+                                tv.invalidate()
+                            }
+                            pendingResync = resync
+                            tv.post(resync)
+                        }
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                    pendingResync?.let { textureViewRef[0]?.removeCallbacks(it) }
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                }
+            }
+
+            AndroidView(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds(),
+                factory = { ctx ->
+                    val touchHandler = touchHandlerFactory(ctx)
+                    touchHandlerRef[0] = touchHandler
+                    SlotTextureView(ctx).apply {
+                        textureViewRef[0] = this
+                        OneStepSlotSnapshotRegistry.register(slotId, this)
+                        // 设为非不透明以确保外层深色底板始终绘制，避免空虚拟屏或首帧未就绪时在 FLAG_SHOW_WALLPAPER 窗口上打穿透明洞露出系统壁纸
+                        isOpaque = false
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                        outlineProvider = ViewOutlineProvider.BOUNDS
+                        clipToOutline = true
+
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                val vp = currentViewport
+                                val cropFlag = (if (!currentInteractive) 1 else 0) or (if (currentImeBottomAnchored) 2 else 0)
+                                lastTransformState[0] = vp.logicalWidth
+                                lastTransformState[1] = vp.logicalHeight
+                                lastTransformState[2] = width
+                                lastTransformState[3] = height
+                                lastTransformState[4] = cropFlag
                                 needsResyncOnNextFrame[0] = true
-                            }
-                            Lifecycle.Event.ON_RESUME -> {
-                                val tv = textureViewRef[0] ?: return@LifecycleEventObserver
-                                pendingResync?.let { tv.removeCallbacks(it) }
-                                val resync = Runnable {
-                                    val st = tv.surfaceTexture ?: return@Runnable
-                                    val vp = currentViewport
-                                    lastTransformState.fill(0)
-                                    st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
-                                    applyTextureTransform(
-                                        view = tv,
-                                        bufferWidth = vp.logicalWidth,
-                                        bufferHeight = vp.logicalHeight,
-                                        centerCrop = false,
-                                        reusableMatrix = transformMatrix,
-                                    )
-                                    tv.invalidate()
-                                }
-                                pendingResync = resync
-                                tv.post(resync)
-                            }
-                            else -> Unit
-                        }
-                    }
-                    lifecycleOwner.lifecycle.addObserver(observer)
-                    onDispose {
-                        pendingResync?.let { textureViewRef[0]?.removeCallbacks(it) }
-                        lifecycleOwner.lifecycle.removeObserver(observer)
-                    }
-                }
-
-                AndroidView(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clipToBounds(),
-                    factory = { ctx ->
-                        val touchHandler = touchHandlerFactory(ctx)
-                        touchHandlerRef[0] = touchHandler
-                        SlotTextureView(ctx).apply {
-                            textureViewRef[0] = this
-                            OneStepSlotSnapshotRegistry.register(slotId, this)
-                            // 设为非不透明以确保外层深色底板始终绘制，避免空虚拟屏或首帧未就绪时在 FLAG_SHOW_WALLPAPER 窗口上打穿透明洞露出系统壁纸
-                            isOpaque = false
-                            isFocusable = false
-                            isFocusableInTouchMode = false
-                            outlineProvider = ViewOutlineProvider.BOUNDS
-                            clipToOutline = true
-
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                    val vp = currentViewport
-                                    val cropFlag = if (!currentInteractive) 1 else 0
-                                    lastTransformState[0] = vp.logicalWidth
-                                    lastTransformState[1] = vp.logicalHeight
-                                    lastTransformState[2] = width
-                                    lastTransformState[3] = height
-                                    lastTransformState[4] = cropFlag
-                                    needsResyncOnNextFrame[0] = true
-                                    st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
-                                    applyTextureTransform(
-                                        view = this@apply,
-                                        bufferWidth = vp.logicalWidth,
-                                        bufferHeight = vp.logicalHeight,
-                                        centerCrop = false,
-                                        reusableMatrix = transformMatrix,
-                                        overrideViewWidth = width,
-                                        overrideViewHeight = height,
-                                    )
-                                    val s = Surface(st)
-                                    surfaceHolder[0]?.release()
-                                    surfaceHolder[0] = s
-                                    firstTextureFrameDelivered[0] = false
-                                    controller.attachSlotSurface(slotId, token, s)
-                                    pendingNudgeRef[0]?.let { removeCallbacks(it) }
-                                    val nudge = Runnable {
-                                        if (!firstTextureFrameDelivered[0]) {
-                                            controller.nudgeSlotSurfaceFrame(slotId, token)
-                                        }
+                                st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
+                                applyTextureTransform(
+                                    view = this@apply,
+                                    bufferWidth = vp.logicalWidth,
+                                    bufferHeight = vp.logicalHeight,
+                                    centerCrop = false,
+                                    bottomAnchorWhenHeightShrunk = currentImeBottomAnchored,
+                                    reusableMatrix = transformMatrix,
+                                    overrideViewWidth = width,
+                                    overrideViewHeight = height,
+                                )
+                                val s = Surface(st)
+                                surfaceHolder[0]?.release()
+                                surfaceHolder[0] = s
+                                firstTextureFrameDelivered[0] = false
+                                controller.attachSlotSurface(slotId, token, s)
+                                pendingNudgeRef[0]?.let { removeCallbacks(it) }
+                                val nudge = Runnable {
+                                    if (!firstTextureFrameDelivered[0]) {
+                                        controller.nudgeSlotSurfaceFrame(slotId, token)
                                     }
-                                    pendingNudgeRef[0] = nudge
-                                    postDelayed(nudge, 95L)
                                 }
+                                pendingNudgeRef[0] = nudge
+                                postDelayed(nudge, 95L)
+                            }
 
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                                    val vp = currentViewport
-                                    val cropFlag = if (!currentInteractive) 1 else 0
-                                    lastTransformState[0] = vp.logicalWidth
-                                    lastTransformState[1] = vp.logicalHeight
-                                    lastTransformState[2] = width
-                                    lastTransformState[3] = height
-                                    lastTransformState[4] = cropFlag
-                                    needsResyncOnNextFrame[0] = true
-                                    st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
-                                    applyTextureTransform(
-                                        view = this@apply,
-                                        bufferWidth = vp.logicalWidth,
-                                        bufferHeight = vp.logicalHeight,
-                                        centerCrop = false,
-                                        reusableMatrix = transformMatrix,
-                                        overrideViewWidth = width,
-                                        overrideViewHeight = height,
-                                    )
-                                }
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                val vp = currentViewport
+                                val cropFlag = (if (!currentInteractive) 1 else 0) or (if (currentImeBottomAnchored) 2 else 0)
+                                lastTransformState[0] = vp.logicalWidth
+                                lastTransformState[1] = vp.logicalHeight
+                                lastTransformState[2] = width
+                                lastTransformState[3] = height
+                                lastTransformState[4] = cropFlag
+                                // Android TextureView.updateLayer() 会在每次 View 尺寸变化时把 SurfaceTexture 的
+                                // defaultBufferSize 自动覆写为 (viewWidth, viewHeight)；必须无条件立刻写回虚拟屏真实分辨率，
+                                // 否则方案 1 底锚或小窗切主屏时会叠加二次拉伸/局部放大变形。
+                                needsResyncOnNextFrame[0] = true
+                                st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
+                                applyTextureTransform(
+                                    view = this@apply,
+                                    bufferWidth = vp.logicalWidth,
+                                    bufferHeight = vp.logicalHeight,
+                                    centerCrop = false,
+                                    bottomAnchorWhenHeightShrunk = currentImeBottomAnchored,
+                                    reusableMatrix = transformMatrix,
+                                    overrideViewWidth = width,
+                                    overrideViewHeight = height,
+                                )
+                            }
 
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    pendingResizeRef[0]?.let { removeCallbacks(it) }
-                                    pendingResizeRef[0] = null
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                pendingResizeRef[0]?.let { removeCallbacks(it) }
+                                pendingResizeRef[0] = null
+                                pendingNudgeRef[0]?.let { removeCallbacks(it) }
+                                pendingNudgeRef[0] = null
+                                touchHandler.cancelActiveGesture(this@apply)
+                                controller.detachSlotSurface(slotId, token)
+                                surfaceHolder[0]?.release()
+                                surfaceHolder[0] = null
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                if (!firstTextureFrameDelivered[0]) {
+                                    firstTextureFrameDelivered[0] = true
                                     pendingNudgeRef[0]?.let { removeCallbacks(it) }
                                     pendingNudgeRef[0] = null
-                                    touchHandler.cancelActiveGesture(this@apply)
-                                    controller.detachSlotSurface(slotId, token)
-                                    surfaceHolder[0]?.release()
-                                    surfaceHolder[0] = null
-                                    return true
                                 }
-
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                                    if (!firstTextureFrameDelivered[0]) {
-                                        firstTextureFrameDelivered[0] = true
-                                        pendingNudgeRef[0]?.let { removeCallbacks(it) }
-                                        pendingNudgeRef[0] = null
-                                        currentOnFirstFrameRendered?.invoke()
-                                    }
-                                    if (needsResyncOnNextFrame[0]) {
-                                        needsResyncOnNextFrame[0] = false
-                                        val vp = currentViewport
-                                        val cropFlag = if (!currentInteractive) 1 else 0
-                                        lastTransformState[0] = vp.logicalWidth
-                                        lastTransformState[1] = vp.logicalHeight
-                                        lastTransformState[2] = width
-                                        lastTransformState[3] = height
-                                        lastTransformState[4] = cropFlag
-                                        st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
-                                        applyTextureTransform(
-                                            view = this@apply,
-                                            bufferWidth = vp.logicalWidth,
-                                            bufferHeight = vp.logicalHeight,
-                                            centerCrop = false,
-                                            reusableMatrix = transformMatrix,
-                                        )
-                                    }
-                                }
-                            }
-
-                            setOnTouchListener(touchHandler)
-                        }
-                    },
-                    update = { view ->
-                        if (clipBoundsProvider == null && view.clipBounds != clipBoundsInView) {
-                            view.clipBounds = clipBoundsInView?.let { Rect(it) }
-                        }
-                        val bw = viewport.logicalWidth
-                        val bh = viewport.logicalHeight
-                        val vw = view.width
-                        val vh = view.height
-                        val cropFlag = if (!interactive) 1 else 0
-                        val bufferSizeChanged = lastTransformState[0] != bw || lastTransformState[1] != bh
-                        if (bufferSizeChanged ||
-                            lastTransformState[2] != vw ||
-                            lastTransformState[3] != vh ||
-                            lastTransformState[4] != cropFlag
-                        ) {
-                            lastTransformState[0] = bw
-                            lastTransformState[1] = bh
-                            lastTransformState[2] = vw
-                            lastTransformState[3] = vh
-                            lastTransformState[4] = cropFlag
-                            view.surfaceTexture?.setDefaultBufferSize(bw, bh)
-                            applyTextureTransform(
-                                view = view,
-                                bufferWidth = bw,
-                                bufferHeight = bh,
-                                centerCrop = false,
-                                reusableMatrix = transformMatrix,
-                            )
-                            if (bufferSizeChanged) {
-                                view.invalidate()
-                                needsResyncOnNextFrame[0] = true
-                                pendingResizeRef[0]?.let { view.removeCallbacks(it) }
-                                val resync = Runnable {
-                                    val st = view.surfaceTexture ?: return@Runnable
-                                    val vp = currentViewport
+                                val vp = currentViewport
+                                if (needsResyncOnNextFrame[0]) {
+                                    needsResyncOnNextFrame[0] = false
+                                    pendingResizeRef[0]?.let { removeCallbacks(it) }
+                                    pendingResizeRef[0] = null
+                                    val cropFlag = (if (!currentInteractive) 1 else 0) or (if (currentImeBottomAnchored) 2 else 0)
+                                    lastTransformState[0] = vp.logicalWidth
+                                    lastTransformState[1] = vp.logicalHeight
+                                    lastTransformState[2] = width
+                                    lastTransformState[3] = height
+                                    lastTransformState[4] = cropFlag
                                     st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
                                     applyTextureTransform(
-                                        view = view,
+                                        view = this@apply,
                                         bufferWidth = vp.logicalWidth,
                                         bufferHeight = vp.logicalHeight,
                                         centerCrop = false,
+                                        bottomAnchorWhenHeightShrunk = currentImeBottomAnchored,
                                         reusableMatrix = transformMatrix,
                                     )
-                                    view.invalidate()
                                 }
-                                pendingResizeRef[0] = resync
-                                view.postDelayed(resync, 120L)
+                                OneStepSlotSnapshotRegistry.onTextureFrameUpdated(slotId, vp.logicalWidth, vp.logicalHeight)
                             }
                         }
-                    },
-                    onRelease = { view ->
-                        OneStepSlotSnapshotRegistry.unregister(slotId, view)
-                        pendingResizeRef[0]?.let { view.removeCallbacks(it) }
-                        pendingResizeRef[0] = null
-                        pendingNudgeRef[0]?.let { view.removeCallbacks(it) }
-                        pendingNudgeRef[0] = null
-                        touchHandlerRef[0]?.cancelActiveGesture(view)
-                        touchHandlerRef[0] = null
-                        view.setOnTouchListener(null)
-                        view.surfaceTextureListener = null
-                        textureViewRef[0] = null
-                        controller.detachSlotSurface(slotId, token)
-                        surfaceHolder[0]?.release()
-                        surfaceHolder[0] = null
-                    },
-                )
-            }
+
+                        setOnTouchListener(touchHandler)
+                    }
+                },
+                update = { view ->
+                    if (clipBoundsProvider == null && view.clipBounds != clipBoundsInView) {
+                        view.clipBounds = clipBoundsInView?.let { Rect(it) }
+                    }
+                    val bw = viewport.logicalWidth
+                    val bh = viewport.logicalHeight
+                    val vw = view.width
+                    val vh = view.height
+                    val cropFlag = (if (!interactive) 1 else 0) or (if (imeBottomAnchored) 2 else 0)
+                    val bufferSizeChanged = lastTransformState[0] != bw || lastTransformState[1] != bh
+                    if (bufferSizeChanged ||
+                        lastTransformState[2] != vw ||
+                        lastTransformState[3] != vh ||
+                        lastTransformState[4] != cropFlag
+                    ) {
+                        lastTransformState[0] = bw
+                        lastTransformState[1] = bh
+                        lastTransformState[2] = vw
+                        lastTransformState[3] = vh
+                        lastTransformState[4] = cropFlag
+                        view.surfaceTexture?.setDefaultBufferSize(bw, bh)
+                        applyTextureTransform(
+                            view = view,
+                            bufferWidth = bw,
+                            bufferHeight = bh,
+                            centerCrop = false,
+                            bottomAnchorWhenHeightShrunk = imeBottomAnchored,
+                            reusableMatrix = transformMatrix,
+                        )
+                        if (bufferSizeChanged) {
+                            view.invalidate()
+                            needsResyncOnNextFrame[0] = true
+                            pendingResizeRef[0]?.let { view.removeCallbacks(it) }
+                            val resync = Runnable {
+                                val st = view.surfaceTexture ?: return@Runnable
+                                val vp = currentViewport
+                                st.setDefaultBufferSize(vp.logicalWidth, vp.logicalHeight)
+                                applyTextureTransform(
+                                    view = view,
+                                    bufferWidth = vp.logicalWidth,
+                                    bufferHeight = vp.logicalHeight,
+                                    centerCrop = false,
+                                    bottomAnchorWhenHeightShrunk = currentImeBottomAnchored,
+                                    reusableMatrix = transformMatrix,
+                                )
+                                view.invalidate()
+                            }
+                            pendingResizeRef[0] = resync
+                            view.postDelayed(resync, 120L)
+                        }
+                    }
+                },
+                onRelease = { view ->
+                    OneStepSlotSnapshotRegistry.unregister(slotId, view)
+                    pendingResizeRef[0]?.let { view.removeCallbacks(it) }
+                    pendingResizeRef[0] = null
+                    pendingNudgeRef[0]?.let { view.removeCallbacks(it) }
+                    pendingNudgeRef[0] = null
+                    touchHandlerRef[0]?.cancelActiveGesture(view)
+                    touchHandlerRef[0] = null
+                    view.setOnTouchListener(null)
+                    view.surfaceTextureListener = null
+                    textureViewRef[0] = null
+                    controller.detachSlotSurface(slotId, token)
+                    surfaceHolder[0]?.release()
+                    surfaceHolder[0] = null
+                },
+            )
         }
 
         // 状态覆盖提示（建屏中 / 休眠中 / 需要授权 / 失败）
@@ -1320,6 +1141,8 @@ private fun fmtPx(v: Float): String = java.lang.String.format(java.util.Locale.R
 internal data class SlotTextureProjection(
     val scaleX: Float,
     val scaleY: Float,
+    val translateY: Float = 0f,
+    val bottomAnchored: Boolean = false,
 )
 
 internal fun computeSlotTextureProjection(
@@ -1328,9 +1151,23 @@ internal fun computeSlotTextureProjection(
     bufferWidth: Int,
     bufferHeight: Int,
     centerCrop: Boolean,
+    bottomAnchorWhenHeightShrunk: Boolean = false,
 ): SlotTextureProjection {
     val viewAspect = viewWidth / viewHeight
     val bufAspect = bufferWidth.toFloat() / bufferHeight.toFloat()
+    // 方案 1（底部锚定抬升 adjustPan）：当物理屏键盘把容器高度压矮（viewAspect > bufAspect）时，
+    // 横向维持等比满宽（scaleX = 1），纵向按原比例放大（scaleY = viewAspect / bufAspect > 1），
+    // 并将画面底边精准对齐到容器底边（translateY = viewHeight * (1 - scaleY)），把打字栏 1:1 抬升到键盘正上方。
+    if (!centerCrop && bottomAnchorWhenHeightShrunk && viewAspect > bufAspect * 1.005f) {
+        val scaleY = viewAspect / bufAspect
+        val translateY = viewHeight * (1f - scaleY)
+        return SlotTextureProjection(
+            scaleX = 1f,
+            scaleY = scaleY,
+            translateY = translateY,
+            bottomAnchored = true,
+        )
+    }
     val scaleX: Float
     val scaleY: Float
     if (centerCrop) {
@@ -1353,6 +1190,8 @@ internal fun computeSlotTextureProjection(
     return SlotTextureProjection(
         scaleX = scaleX,
         scaleY = scaleY,
+        translateY = 0f,
+        bottomAnchored = false,
     )
 }
 
@@ -1361,6 +1200,7 @@ private fun applyTextureTransform(
     bufferWidth: Int,
     bufferHeight: Int,
     centerCrop: Boolean,
+    bottomAnchorWhenHeightShrunk: Boolean = false,
     reusableMatrix: Matrix = Matrix(),
     overrideViewWidth: Int = 0,
     overrideViewHeight: Int = 0,
@@ -1369,29 +1209,21 @@ private fun applyTextureTransform(
     val vh = (if (overrideViewHeight > 0) overrideViewHeight else view.height).toFloat()
     if (vw <= 1f || vh <= 1f || bufferWidth <= 0 || bufferHeight <= 0) return
 
-    val viewAspect = vw / vh
-    val bufAspect = bufferWidth.toFloat() / bufferHeight.toFloat()
-    val scaleX: Float
-    val scaleY: Float
-    if (centerCrop) {
-        if (viewAspect > bufAspect) {
-            scaleX = 1f
-            scaleY = viewAspect / bufAspect
-        } else {
-            scaleX = bufAspect / viewAspect
-            scaleY = 1f
-        }
-    } else {
-        if (viewAspect > bufAspect) {
-            scaleX = bufAspect / viewAspect
-            scaleY = 1f
-        } else {
-            scaleX = 1f
-            scaleY = viewAspect / bufAspect
-        }
-    }
+    val proj = computeSlotTextureProjection(
+        viewWidth = vw,
+        viewHeight = vh,
+        bufferWidth = bufferWidth,
+        bufferHeight = bufferHeight,
+        centerCrop = centerCrop,
+        bottomAnchorWhenHeightShrunk = bottomAnchorWhenHeightShrunk,
+    )
     reusableMatrix.reset()
-    reusableMatrix.setScale(scaleX, scaleY, vw * 0.5f, vh * 0.5f)
+    if (proj.bottomAnchored) {
+        reusableMatrix.setScale(proj.scaleX, proj.scaleY, 0f, 0f)
+        reusableMatrix.postTranslate(0f, proj.translateY)
+    } else {
+        reusableMatrix.setScale(proj.scaleX, proj.scaleY, vw * 0.5f, vh * 0.5f)
+    }
     view.setTransform(reusableMatrix)
     view.invalidate()
 }
@@ -1404,6 +1236,7 @@ internal fun mapViewPointToVirtualDisplayInto(
     viewHeight: Float,
     bufferWidth: Int,
     bufferHeight: Int,
+    bottomAnchorWhenHeightShrunk: Boolean = false,
 ) {
     val vw = viewWidth.coerceAtLeast(1f)
     val vh = viewHeight.coerceAtLeast(1f)
@@ -1421,7 +1254,12 @@ internal fun mapViewPointToVirtualDisplayInto(
     } else {
         val viewAspect = vw / vh
         val bufAspect = bw.toFloat() / bh.toFloat()
-        if (viewAspect > bufAspect) {
+        if (bottomAnchorWhenHeightShrunk && viewAspect > bufAspect * 1.005f) {
+            contentW = vw
+            contentH = vw / bufAspect
+            left = 0f
+            top = vh - contentH
+        } else if (viewAspect > bufAspect) {
             contentW = vw * (bufAspect / viewAspect)
             contentH = vh
             left = (vw - contentW) * 0.5f
@@ -1446,6 +1284,7 @@ internal fun mapViewPointToVirtualDisplay(
     viewHeight: Float,
     bufferWidth: Int,
     bufferHeight: Int,
+    bottomAnchorWhenHeightShrunk: Boolean = false,
 ): Pair<Float, Float> {
     val out = FloatArray(2)
     mapViewPointToVirtualDisplayInto(
@@ -1456,6 +1295,7 @@ internal fun mapViewPointToVirtualDisplay(
         viewHeight = viewHeight,
         bufferWidth = bufferWidth,
         bufferHeight = bufferHeight,
+        bottomAnchorWhenHeightShrunk = bottomAnchorWhenHeightShrunk,
     )
     return out[0] to out[1]
 }
