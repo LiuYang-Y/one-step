@@ -4,9 +4,9 @@
 
 # One Step
 
-### Turn Android multitasking into one continuous workspace
+### Turn Android multitasking into one continuous dual-mode workspace
 
-A multi-window workspace for Android built on Virtual Display: run apps side by side · route touch across windows · drag content between them
+A rootless multi-window workspace for Android built on Virtual Display & Shizuku: **Theater Workbench (Mode 1)** · **BSP Tiling Multi-Window (Mode 2)** · **DLNA TV Casting** · **Cross-window Touch & Drag-and-Drop**
 
 [简体中文](README.md) · **English**
 
@@ -20,6 +20,7 @@ A multi-window workspace for Android built on Virtual Display: run apps side by 
 [![Release](https://img.shields.io/github/v/release/LiuYang-Y/one-step?style=flat-square)](https://github.com/LiuYang-Y/one-step/releases)
 
 
+[Dual Modes](#-dual-mode-workspace-v200) ·
 [Features](#-features) ·
 [Architecture](#-architecture) ·
 [Quick Start](#-quick-start) ·
@@ -44,23 +45,34 @@ A multi-window workspace for Android built on Virtual Display: run apps side by 
 
 ## 💡 Why One Step
 
-Android apps are usually organized around separate tasks and windows. One Step explores organizing several apps into a **single, manageable workspace**:
+Android apps are usually organized around separate tasks and windows. One Step brings multiple apps into a **single, rootless, continuously managed workspace**:
 
-- The host app manages **window slots (Slots)**
-- The **Hosting module** carries the display of target apps
-- The workspace coordinates **touch input, focus and content flow**
+- The host app manages **window slots (Slots)** and a **dual-mode layout engine**
+- The **Hosting module** (trusted `VirtualDisplay` via Shizuku) renders live apps smoothly
+- The workspace coordinates **120Hz touch injection, IME focus, DLNA top-screen casting, and cross-app content flow**
+
+## 🪟 Dual-Mode Workspace (v2.0.0)
+
+Switch seamlessly between two tailored workspace paradigms via the new **Mode Control Hub** while keeping live sessions intact:
+
+| Mode | Best For | Highlights |
+| --- | --- | --- |
+| **Mode 1 · Theater / Workbench** | Watching landscape videos while chatting, tablet multi-tasking | Collapsible 16:9 top media zone (auto-promote landscape playback + **DLNA TV Cast receiver**) + sub-task rail + main stage; 1:4 phone landscape rail + 9:16 portrait side pane; home quick-action menu, pinyin initial search & adaptive bottom bar color matching |
+| **Mode 2 · Progressive BSP Tiling** | Side-by-side multi-app workflows & stepless layout resizing | **BSP binary space partitioning** for 1–4+ tiled panes with automatic axis transpose on rotation/foldables; drag title bar to rearrange + **Win11 Snap templates**, 120Hz 1:1 divider resizing with **per-pane frosted Gaussian blur masks**, double-tap 50/50 split, global edge swipe "one-step split", saved combo presets & floating virtual proxy input |
 
 ## ✨ Features
 
-| | Capability | Approach |
+| | Capability | Details |
 | :-: | --- | --- |
-| 🪟 | **Multi-app workspace** | Slots as the management unit, tracking target app, display parameters and Surface state |
-| 🖥 | **Virtual Display** | The Hosting module creates, updates and releases display resources |
-| 👆 | **Multi-touch forwarding** | Input validation, per-pointer state tracking and event injection |
-| 📦 | **Content transfer** | Receives system shares (images / text / files), resolves drop targets (Quick App, main / side / top Slot) and builds target-display commands |
-| 🔌 | **ADB / Shizuku** | System capability gating, wireless ADB service discovery and connection |
-| ♻️ | **Resource management** | Live Slot budget; reclaims display resources from non-protected Slots |
-| ⚡ | **Quick trigger** | A foreground service provides a diagonal-swipe hot zone at a screen corner for fast entry |
+| 🪟 | **Dual-mode multi-window** | Mode 1 Theater Workbench + Mode 2 BSP stepless tiling; automatic orientation & foldable transposition without dropping live streams |
+| 📺 | **DLNA / UPnP TV Cast** | Built-in MediaRenderer server + Media3 ExoPlayer hardware decoding (MP4 / HLS / DASH / FLV / MKV), supporting both on-device and LAN casting |
+| ⌨️ | **3 IME modes + Proxy input** | Switch between bottom-anchored pan (`adjustPan`), virtual display resize (`adjustResize`), and local display IME (`DISPLAY_IME_POLICY_LOCAL`) with interactive previews, plus a floating proxy input bar |
+| 🫧 | **Smooth frosted resize masks** | 120Hz zero-lag divider dragging with over-drag drift prevention, 3-pass blurred frosted glass masks per pane, and frame-synced cross-dissolve on release |
+| 🙈 | **Privacy hiding & clone apps** | Unified privacy app hiding across Mode 1 & Mode 2 (home, search, A–Z picker & edge drawer); detects and launches hidden clone apps (e.g. `userId=999`) accurately |
+| 👆 | **120Hz TextureView & async touch** | `TextureView` full-refresh pipeline with `oneway` async touch dispatch (`ACTION_MOVE` coalescing), background stream suspension & idle pane auto-freeze |
+| 📦 | **Transfer shelf & drag-and-drop** | Receive system shares (images / text / files) and clipboard snippets, then drop directly into any live window |
+| ⚡ | **Global edge swipe drawer** | Gaussian wave A–Z alphabet rail accessible from outside the app for instant launching, one-step native split & live refresh for newly installed / clone apps |
+| 🛡 | **Native fallback & rootless setup** | Native-display allowlist for payment/banking/camera apps + one-tap "eject to native display"; works via Shizuku or built-in Wireless ADB auto-pairing |
 
 ## 🧩 Architecture
 
@@ -84,8 +96,8 @@ flowchart TB
 
 | Module | Responsibility |
 | --- | --- |
-| `:app` | App entry, Compose workspace UI, Slot presentation and state, drag-and-drop and content transfer |
-| `:hosting` | Host services, display slot lifecycle, Surface management, touch injection and resource release |
+| `:app` | App entry, Mode Control Hub, Mode 1 & Mode 2 Compose workspaces, BSP tiling engine, global edge drawer, transfer shelf, and DLNA top-screen player |
+| `:hosting` | Shizuku host service, trusted virtual display lifecycle, Surface snapshot/color sampling, async multi-touch/key injection, Wireless ADB pairing, and self-healing |
 
 > `:hosting` is currently an Android library module referenced by `:app`. It is not a general-purpose SDK with compatibility guarantees.
 
@@ -114,9 +126,9 @@ stateDiagram-v2
 
 No build required — install the APK directly:
 
-1. Download and install the latest APK from [Releases](https://github.com/LiuYang-Y/one-step/releases) (requires Android 8.0 / API 26 or higher).
-2. Start [Shizuku](https://shizuku.rikka.app/) (via Wireless Debugging or Root) and grant permission to **One Step**.
-3. Open the app, grant the overlay permission ("Display over other apps") and required interaction permissions, then swipe diagonally from the top corner to open the multi-window workspace.
+1. Download and install the latest APK from [Releases](https://github.com/LiuYang-Y/one-step/releases) (latest: **[v2.0.0](https://github.com/LiuYang-Y/one-step/releases/tag/v2.0.0)**, requires Android 8.0 / API 26+; signed with the same certificate as `v1.0.3` / `v1.0.4` for seamless in-place upgrades).
+2. Start [Shizuku](https://shizuku.rikka.app/) (via Wireless Debugging or Root) and grant permission to **One Step**, or use the in-app Wireless Debugging auto-pairing guide.
+3. Open the app, grant the overlay permission ("Display over other apps") and required interaction permissions, choose Mode 1 or Mode 2 in the **Mode Control Hub**, and swipe from the screen edge to summon your workspace.
 
 ### Build from Source
 
@@ -150,7 +162,7 @@ The debug APK is written to `app/build/outputs/apk/debug/`.
 ./gradlew testDebugUnitTest
 ```
 
-The repository contains unit test files for `:app` (4) and `:hosting` (12). Passing tests do not imply that device compatibility has been verified.
+The repository contains 22 unit test suites across `:app` (8) and `:hosting` (14). Passing unit tests do not imply compatibility across every device or custom ROM.
 
 ## 🛠 Tech Stack
 
@@ -158,6 +170,7 @@ The repository contains unit test files for `:app` (4) and `:hosting` (12). Pass
 | --- | --- |
 | Language / build | Kotlin 2.4.20 · Android Gradle Plugin 9.5.1 · Gradle 9.6.0 · Java 17 |
 | UI | Jetpack Compose (BOM 2026.09.00) · Material 3 · Activity Compose |
+| Media & casting | Media3 ExoPlayer 1.11.1 (HLS / DASH / MP4 hardware decoding) · Pure-Kotlin UPnP / DLNA MediaRenderer |
 | System access | Shizuku API 13.1.5 · libadb-android 3.1.1 · Conscrypt 2.5.3 · AndroidHiddenApiBypass 6.1 |
 | SDK levels | minSdk 26 · targetSdk 36 · compileSdk 37 |
 
@@ -167,10 +180,15 @@ The repository contains unit test files for `:app` (4) and `:hosting` (12). Pass
 
 ```text
 .
-├── app/                    # Android app and workspace UI
-├── hosting/                # Display hosting and host services
-├── docs/                   # Technical docs and image assets
-│   └── images/
+├── app/                    # Android app & dual-mode workspace UI
+│   └── src/main/java/com/qingke/desk/
+│       ├── cast/           # DLNA / UPnP top-screen receiver & Media3 player
+│       ├── onestep/        # App entry, Mode Control Hub & global edge drawer
+│       └── shell/          # Mode 1/2 workspaces, BSP engine, transfer shelf & updater
+├── hosting/                # Trusted Virtual Display hosting, async input & Wireless ADB
+├── docs/                   # Technical docs and real-device demo media
+│   ├── images/
+│   └── videos/
 ├── .github/                # Issue / PR templates
 ├── CONTRIBUTING.md
 └── CHANGELOG.md
@@ -213,16 +231,20 @@ Debugging and authorization features change a device's system access boundary. *
 
 ## 🧭 Roadmap
 
-- [x] Add real-device screenshots and a demo GIF
-- [x] Publish the first installable Release (APK)
-- [x] Verify compatibility across Android versions and vendor ROMs
-- [x] Stress-test Slot rebuild and resource reclamation
-- [x] Test input handling with multi-finger, rapid switching and abnormal interruptions
-- [x] Verify wireless ADB connection across different network environments
+- [x] Add real-device screenshots and demo GIFs
+- [x] Publish installable Releases (APK) and in-app update checker
+- [x] Mode 1: DLNA / UPnP top-screen TV casting with LAN support
+- [x] Mode 2: BSP progressive tiling, Win11 Snap templates & frosted glass resize masks
+- [x] Unified privacy app hiding & hidden clone-app support
+- [x] 3 selectable IME modes & ROM compatibility fixes (ColorOS / HyperOS / One UI)
+- [ ] Per-app preference memory (orientation preference / keep-live lock)
+- [ ] Separate split-ratio memory for folded vs. unfolded foldable states
+- [ ] Customizable edge-trigger bar style, opacity & haptics
 
-## 🤝 Contributing
+## 🤝 Contributing & Community
 
-[Issues](https://github.com/LiuYang-Y/one-step/issues/new/choose) and Pull Requests are welcome. Please read the [contributing guide](CONTRIBUTING.md) first.
+- [Issues](https://github.com/LiuYang-Y/one-step/issues/new/choose) and Pull Requests are welcome. Please read the [contributing guide](CONTRIBUTING.md) first.
+- Official QQ Group: `1139672822` (also accessible directly in-app via Settings → Updates & Community).
 
 If this project gave you some ideas, a ⭐ is the best way to say thanks.
 
@@ -231,6 +253,7 @@ Released under the [GPL-3.0 License](LICENSE).
 ## 🙏 Acknowledgements
 
 - [Shizuku](https://github.com/RikkaApps/Shizuku) / [Shizuku-API](https://github.com/RikkaApps/Shizuku-API)
+- [AndroidX Media3](https://github.com/androidx/media)
 - [libadb-android](https://github.com/MuntashirAkon/libadb-android)
 - [AndroidHiddenApiBypass](https://github.com/LSPosed/AndroidHiddenApiBypass)
 - [Conscrypt](https://github.com/google/conscrypt)
